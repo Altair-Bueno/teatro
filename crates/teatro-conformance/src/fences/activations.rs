@@ -121,8 +121,8 @@ pub(crate) async fn reply<B: Binding, T: 'static>(
 /// as that ended after the silo's claims lapsed, its caller gets no reply.
 pub async fn fenced_activations_hand_their_queued_requests_on<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let right = &Client::new(silo);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&silo);
+    advertised(&binding, &Client::new(&left)).await;
     assert_eq!(count(right, NEAR).await, Ok(0));
     let held = GrainId::<CounterApi>::new(HELD);
     let plod = Plod {
@@ -139,7 +139,7 @@ pub async fn fenced_activations_hand_their_queued_requests_on<H: Harness>(bindin
         queued.push(right.request_local(&held, Add(1)).await.ok());
     }
     running.fencer().fence();
-    let_go(&binding, &Client::new(left), NEAR).await;
+    let_go(&binding, &Client::new(&left), NEAR).await;
     drop(release);
     assert_eq!(reply(plodding).await, Err(CallError::NoReply));
     for asked in queued {
@@ -167,8 +167,8 @@ pub async fn fenced_activations_finish_reads_and_save_deferred_turns<H: Harness>
     binding: H::Binding,
 ) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let right = &Client::new(silo);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&silo);
+    advertised(&binding, &Client::new(&left)).await;
     let held = GrainId::<CounterApi>::new(HELD);
     assert_eq!(
         ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,
@@ -212,8 +212,8 @@ pub async fn fenced_activations_finish_reads_and_save_deferred_turns<H: Harness>
 /// be handed on, and its caller gets its reply.
 pub async fn fenced_activations_finish_the_reads_they_run<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), _gated) = gated_cluster::<H>(binding.clone());
-    let right = &Client::new(silo);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&silo);
+    advertised(&binding, &Client::new(&left)).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     let slow = Slow {
         duration: RESPONSE_TIMEOUT / 2,
@@ -255,8 +255,8 @@ pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H
         Tuning::LOOSE,
         gates,
     );
-    let right = &Client::new(silo);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&silo);
+    advertised(&binding, &Client::new(&left)).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     // The next task of the silo is the one that reads the claim's answer.
     assert!(<H::Binding as Binding>::Channels::try_send(&holds, ()).is_ok());
@@ -302,8 +302,8 @@ pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H
 /// fenced one saved last.
 pub async fn fenced_grains_are_served_again_once_claimed<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), _gated) = gated_cluster::<H>(binding.clone());
-    let right = &Client::new(silo);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&silo);
+    advertised(&binding, &Client::new(&left)).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, 12, Note { n: 1 }).await,
         Ok(1)
@@ -317,8 +317,8 @@ pub async fn fenced_grains_are_served_again_once_claimed<H: Harness>(binding: H:
 /// nothing: neither its `Activated` turn nor the requests queued for it.
 pub async fn activations_fenced_while_starting_serve_nothing<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let right = &Client::new(silo);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&silo);
+    advertised(&binding, &Client::new(&left)).await;
     let starting = GrainId::<CounterApi>::new(STARTING);
     let adding = right.request_local(&starting, Add(1)).await.ok();
     assert_eq!(
@@ -372,12 +372,12 @@ pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
     let roles = (Role::Host, Role::Host);
     let (left, silo, running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
     binding.sleep(Duration::from_millis(50)).await;
-    while spawned_at_once(silo, Box::pin(async {})) {}
+    while spawned_at_once(&silo, Box::pin(async {})) {}
     let counter = GrainId::<CounterApi>::new(12);
     let asking = pin!(right.request_local(&counter, Get));
     let asked = asking.poll(&mut Context::from_waker(Waker::noop()));
@@ -396,8 +396,8 @@ pub async fn fenced_activations_serve_their_queue_within_the_window<H: Harness>(
     binding: H::Binding,
 ) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let right = &Client::new(silo);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&silo);
+    advertised(&binding, &Client::new(&left)).await;
     let held = GrainId::<CounterApi>::new(HELD);
     let plod = Plod {
         duration: Duration::ZERO,
@@ -444,8 +444,8 @@ pub async fn fenced_activations_finish_their_reads_within_the_window<H: Harness>
     binding: H::Binding,
 ) {
     let ((left, silo, running), _gated) = gated_cluster::<H>(binding.clone());
-    let right = &Client::new(silo);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&silo);
+    advertised(&binding, &Client::new(&left)).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     let window = RESPONSE_TIMEOUT / 2;
     let slow = Slow {
@@ -475,8 +475,8 @@ pub async fn fenced_activations_stop_serving_at_the_deadline<H: Harness>(binding
         .build();
     let (left, silo, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let right = &Client::new(silo);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&silo);
+    advertised(&binding, &Client::new(&left)).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     let counter = GrainId::<CounterApi>::new(12);
     let mut plodding = Vec::new();

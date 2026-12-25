@@ -52,6 +52,7 @@ use teatro_silo::Cx;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
@@ -379,8 +380,8 @@ impl<B: Binding> Silo for Stage<B> {
         &self.config
     }
 
-    fn undelivered(&'static self, _: &Undeliverable<Infallible>) {
-        let _test_gone = B::Channels::try_send(&self.told, Said::Told(Told::Lost));
+    fn undelivered(silo: &Held<Self>, _: &Undeliverable<Infallible>) {
+        let _test_gone = B::Channels::try_send(&silo.told, Said::Told(Told::Lost));
     }
 }
 
@@ -519,7 +520,7 @@ impl<B: Binding + SpawnLocal> House<B> {
             .mailbox(mailbox)
             .build();
         let (telling, said) = B::Channels::channel(Capacity::Unbounded);
-        let silo: &'static Stage<B> = Box::leak(Box::new(Stage {
+        let silo = Stage {
             binding,
             config: SiloConfig::builder()
                 .response_timeout(RESPONSE_TIMEOUT)
@@ -531,10 +532,11 @@ impl<B: Binding + SpawnLocal> House<B> {
             leads: local::pin(&mut boot, config(), [(HERE, Lead::default())]),
             choruses: local::pool::<Chorus, _>(&mut boot, pool, [HERE]),
             told: telling.clone(),
-        }));
+        };
+        let running = started(boot.start(silo));
         Self {
-            client: Client::new(silo),
-            running: started(boot.start(silo)),
+            client: running.client(),
+            running,
             tell: Rc::new(move |said| {
                 let _test_gone = B::Channels::try_send(&telling, said);
             }),
@@ -783,7 +785,7 @@ pub async fn stops_refuse_callers_waiting_for_room<H: Harness>(binding: H::Bindi
 pub async fn stops_refuse_callers_waiting_for_a_claim<H: Harness>(binding: H::Binding) {
     let ((_left, silo, running), (mut claiming, _claim)) =
         claiming_cluster::<H>(binding.clone(), Duration::from_millis(10), None);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let waiting = ask::<_, CounterApi, _>(client, CLAIMED, Get);
     let waiting = ended_within(&binding, RESPONSE_TIMEOUT * 2, waiting);
     let stopping = async {
@@ -967,8 +969,8 @@ pub async fn stops_cut_short_let_their_claims_lapse<H: Harness>(binding: H::Bind
     let (lease, renew_every) = LEASE;
     let ((left, silo, running), (mut entering, release)) =
         leased_cluster::<H>(&binding, lease, renew_every).await;
-    let left = &Client::new(left);
-    let held = held_turn(&binding, &Client::new(silo), &mut entering).await;
+    let left = &Client::new(&left);
+    let held = held_turn(&binding, &Client::new(&silo), &mut entering).await;
     let began = binding.now();
     let drained = running.stop(WINDOW).await;
     assert!(drained.cut_short, "{drained:?}");
@@ -995,7 +997,7 @@ pub async fn clean_stops_free_their_grains_at_once<H: Harness>(binding: H::Bindi
     const UNKNOWN: u32 = 63;
     let long = Duration::from_secs(60);
     let ((left, silo, running), _gate) = leased_cluster::<H>(&binding, long, long / 3).await;
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     let add = |client, key| ask::<_, CounterApi, _>(client, key, Add(2));
     assert_eq!(add(right, MOVED).await, Ok(2));
     assert_eq!(add(left, ELSEWHERE).await, Ok(2));
@@ -1028,7 +1030,7 @@ pub async fn stops_give_up_messages_kept_for_a_full_grain_once<H: Harness>(bindi
         Tuning::LOOSE,
         gates,
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     claim_as(left, RIGHT, FULL).await;
     let full = GrainId::<CounterApi>::new(FULL);
     assert!(left.post_local(&full, Add(1)).await.is_ok());
@@ -1067,7 +1069,7 @@ pub async fn messages_a_stopped_silo_gets_back_are_reported_once<H: Harness>(bin
         id: u64::MAX,
         until: Duration::MAX,
     });
-    let client = Client::new(left);
+    let client = Client::new(&left);
     let settling = client.settle_local(RIGHT, late, Fate::Full, Duration::ZERO);
     let settled = ended_within(&binding, RESPONSE_TIMEOUT / 2, settling).await;
     assert_eq!(settled, Some(()), "the link waits for the stopped silo");

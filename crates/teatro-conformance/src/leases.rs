@@ -87,7 +87,7 @@ pub async fn drained_silos_are_named_no_more<H: Harness>(binding: H::Binding) {
         None,
         ClusterConfig::default(),
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     advertised(&binding, left).await;
     drain_fully(&running).await;
     assert_eq!(hosts(left).await, Ok(Located::Nowhere));
@@ -105,7 +105,7 @@ pub async fn drains_begun_during_a_directory_outage_show_once_it_answers<H: Harn
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let key = 59;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
@@ -141,7 +141,7 @@ pub async fn drains_past_their_window_still_leave_the_directory<H: Harness>(bind
         None,
         ClusterConfig::default(),
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     advertised(&binding, left).await;
     assert_eq!(directory(left, Leases).await, Ok(2));
     let _cut_short_or_not = running
@@ -168,7 +168,7 @@ pub async fn drains_during_a_directory_outage_leave_once_it_answers<H: Harness>(
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let key = 59;
     let window = RETIRING * 2;
@@ -209,7 +209,7 @@ pub async fn silos_that_lose_their_lease_fence_their_grains<H: Harness>(binding:
         .build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     assert_eq!(directory(left, Outage(true)).await, Ok(()));
@@ -230,7 +230,7 @@ pub async fn silos_whose_renewals_hang_fence_in_time<H: Harness>(binding: H::Bin
         .build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
@@ -257,7 +257,7 @@ pub(crate) async fn leased_cluster<H: Harness>(
         .fenced_retry(FENCE_MARGIN)
         .build();
     let ((left, right, running), gated) = gated_cluster_with::<H>(binding.clone(), config);
-    advertised(binding, &Client::new(left)).await;
+    advertised(binding, &Client::new(&left)).await;
     ((left, right, running), gated)
 }
 
@@ -300,7 +300,7 @@ pub async fn draining_silos_whose_directory_hangs_fence_in_time<H: Harness>(bind
     let renew_every = RESPONSE_TIMEOUT / 10;
     let ((left, right, running), (mut entering, release)) =
         leased_cluster::<H>(&binding, renew_every * 4, renew_every).await;
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     assert_eq!(count(right, NEAR).await, Ok(0));
     let held = held_turn(&binding, right, &mut entering).await;
     assert_eq!(
@@ -328,8 +328,8 @@ pub async fn drains_past_their_window_stop_asking_a_directory_that_hangs<H: Harn
 ) {
     let ((left, right, running), (mut entering, _release)) =
         leased_cluster::<H>(&binding, Duration::from_secs(60), Duration::from_secs(20)).await;
-    let left = &Client::new(left);
-    let _held = held_turn(&binding, &Client::new(right), &mut entering).await;
+    let left = &Client::new(&left);
+    let _held = held_turn(&binding, &Client::new(&right), &mut entering).await;
     assert_eq!(
         directory(left, HangFrom(RIGHT, Asked::CountersDraining)).await,
         Ok(())
@@ -356,8 +356,8 @@ pub async fn draining_silos_renew_their_lease_while_the_word_of_it_hangs<H: Harn
     let renew_every = RESPONSE_TIMEOUT / 50;
     let ((left, right, running), (mut entering, release)) =
         leased_cluster::<H>(&binding, renew_every * 10, renew_every).await;
-    let left = &Client::new(left);
-    let held = held_turn(&binding, &Client::new(right), &mut entering).await;
+    let left = &Client::new(&left);
+    let held = held_turn(&binding, &Client::new(&right), &mut entering).await;
     assert_eq!(
         directory(left, HangFrom(RIGHT, Asked::Draining)).await,
         Ok(())
@@ -393,8 +393,8 @@ pub(crate) async fn renewing_while_advertisements_hang<H: Harness>(
     let renew_every = RESPONSE_TIMEOUT / 50;
     let ((left, right, running), (mut entering, release)) =
         leased_cluster::<H>(&binding, renew_every * 10, renew_every).await;
-    let left = &Client::new(left);
-    let held = held_turn(&binding, &Client::new(right), &mut entering).await;
+    let left = &Client::new(&left);
+    let held = held_turn(&binding, &Client::new(&right), &mut entering).await;
     assert_eq!(
         directory(left, HangFrom(RIGHT, Asked::Advert)).await,
         Ok(())
@@ -456,7 +456,7 @@ pub async fn silos_whose_lease_lapsed_are_found_again_at_once<H: Harness>(bindin
         .build();
     let (left, _right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     advertised(&binding, left).await;
     assert_eq!(
         directory(left, HangFrom(RIGHT, Asked::Advert)).await,
@@ -496,7 +496,7 @@ pub async fn drains_return_while_the_word_of_them_hangs<H: Harness>(binding: H::
     let renew_every = RESPONSE_TIMEOUT / 50;
     let ((left, _right, running), _gated) =
         leased_cluster::<H>(&binding, renew_every * 10, renew_every).await;
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     assert_eq!(
         directory(left, HangFrom(RIGHT, Asked::Draining)).await,
         Ok(())
@@ -528,7 +528,7 @@ pub async fn silos_renewing_as_their_lease_ends_serve_again<H: Harness>(binding:
         .build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let renewed = eventually(&binding, || async {
         matches!(directory(left, Renewals(RIGHT)).await, Ok(renewals) if renewals >= 3)
@@ -548,7 +548,7 @@ pub async fn silos_whose_lease_lapsed_fence_at_once<H: Harness>(binding: H::Bind
         .build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     assert_eq!(directory(left, Lapse(LEFT)).await, Ok(()));
@@ -564,8 +564,8 @@ pub async fn silos_whose_lease_lapsed_fence_at_once<H: Harness>(binding: H::Bind
 pub async fn silos_whose_lease_lapsed_fence_before_they_advertise<H: Harness>(binding: H::Binding) {
     let ((left, right, _running), (mut entering, release)) =
         leased_cluster::<H>(&binding, Duration::from_secs(60), RESPONSE_TIMEOUT / 25).await;
-    let left = &Client::new(left);
-    let held = held_turn(&binding, &Client::new(right), &mut entering).await;
+    let left = &Client::new(&left);
+    let held = held_turn(&binding, &Client::new(&right), &mut entering).await;
     assert_eq!(directory(left, LapseThenHang(RIGHT)).await, Ok(()));
     let advertising = eventually(&binding, || async {
         matches!(directory(left, Unanswered(RIGHT)).await, Ok(hanging) if hanging > 0)
@@ -589,7 +589,7 @@ pub async fn silos_that_miss_the_answer_about_a_lapse_fence_with_the_next<H: Har
         .build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     assert_eq!(directory(left, LapseUnheard(RIGHT)).await, Ok(()));
@@ -642,7 +642,7 @@ pub async fn superseded_silos_stay_fenced_until_the_later_run_left<H: Harness>(
         None,
         config.clone(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     supersede(left, &config).await;
@@ -678,7 +678,7 @@ pub async fn drains_of_superseded_silos_end<H: Harness>(binding: H::Binding) {
     let config = fenced_config(FENCE_MARGIN);
     let ((left, right, running), (mut entering, release)) =
         gated_cluster_with::<H>(binding.clone(), config.clone());
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(count(right, 12).await, Ok(0));
     let held = held_turn(&binding, right, &mut entering).await;
@@ -710,7 +710,7 @@ pub async fn fenced_silos_serve_nothing_more<H: Harness>(binding: H::Binding) {
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
@@ -756,7 +756,7 @@ pub async fn fenced_silos_claim_again_before_following_closed_activations<H: Har
         Some(gate),
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,

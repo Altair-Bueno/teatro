@@ -85,7 +85,8 @@ duplicate! {
     ]
     impl<B: Binding> Query<message, Asking<B>> for SlowDirectory {
         async fn query(&self, msg: message, cx: &mut Asking<B>) -> Result<answer, NoReply> {
-            let binding = cx.share_silo().binding();
+            let silo = cx.share_silo();
+            let binding = silo.binding();
             binding.sleep(before).await;
             let answered = Handle::handle(&mut KitDirectory::new(self.me), msg, cx).await;
             binding.sleep(after).await;
@@ -131,7 +132,7 @@ pub async fn calls_that_claimed_as_a_drain_began_are_answered_elsewhere<H: Harne
         None,
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let key = 44;
     let (called, ()) = join(

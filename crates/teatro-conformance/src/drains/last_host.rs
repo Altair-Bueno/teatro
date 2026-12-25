@@ -77,6 +77,7 @@ use crate::lone;
 use crate::raw;
 use crate::reply;
 use crate::save_gate;
+use crate::started;
 use crate::tuned_cluster;
 use crate::watched_as;
 use crate::wired_cluster;
@@ -94,7 +95,7 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let key = 51;
     assert_eq!(ask::<_, CounterApi, _>(left, key, Add(1)).await, Ok(1));
@@ -147,7 +148,7 @@ pub async fn new_callers_of_a_drained_last_host_fail_at_once<H: Harness>(binding
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let key = 60;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
@@ -193,7 +194,7 @@ pub(crate) async fn fails_at_once<B: Binding + SpawnLocal>(
 pub async fn senders_to_grains_nothing_ever_hosted_fail_at_once<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Remote, None);
     for silo in [left, right] {
-        let client = &Client::new(silo);
+        let client = &Client::new(&silo);
         fails_at_once(&binding, client, 70).await;
         let (measured, waited) =
             timed(&binding, ask::<_, MeterApi, _>(client, BUS + 1, Measure)).await;
@@ -218,7 +219,7 @@ pub async fn senders_to_grains_whose_key_fits_no_frame_fail_at_once<H: Harness>(
     let roles = (Role::Host, Role::Remote);
     let config = ClusterConfig::default();
     let (left, ..) = tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     fails_at_once(&binding, left, 71).await;
     fails_at_once(&binding, left, 71).await;
 }
@@ -230,7 +231,7 @@ pub async fn frames_from_peers_to_grains_nothing_hosts_are_declined_at_once<H: H
     binding: H::Binding,
 ) {
     let (left, _to_right) = lone::<H>(binding.clone());
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     let peek = Fingerprint::message::<Peek>();
     for kind in [Kind::Call(5), Kind::Send] {
         let frame = raw::<MeterApi>(BUS + 1, peek, kind, Vec::new());
@@ -250,7 +251,7 @@ pub async fn senders_fail_at_once_while_the_directory_does_not_answer<H: Harness
     binding: H::Binding,
 ) {
     let (left, _right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     advertised(&binding, left).await;
     assert_eq!(directory(left, Outage(true)).await, Ok(()));
     fails_at_once(&binding, left, 71).await;
@@ -290,7 +291,7 @@ pub(crate) async fn forgotten<H: Harness>(binding: H::Binding, draining: bool) {
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let busy = Busy {
         duration: RESPONSE_TIMEOUT * 2,
@@ -342,7 +343,7 @@ pub async fn callers_wait_out_an_unreachable_holder_the_directory_still_names<H:
         .build();
     let (left, _right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Remote, None, config);
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     let key = 79;
     claim_as(left, GONE, key).await;
     let (added, waited) = timed(&binding, ask::<_, CounterApi, _>(left, key, Add(1))).await;
@@ -376,7 +377,7 @@ pub async fn new_callers_of_a_draining_last_host_fail_only_at_the_deadline<H: Ha
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let busy = Busy {
         duration: RESPONSE_TIMEOUT * 2,
@@ -473,7 +474,7 @@ pub(crate) async fn outlive_a_drain<B: Binding + SpawnLocal, F: Future>(
     sending: F,
     then: impl AsyncFnOnce(),
 ) -> F::Output {
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(binding, left).await;
     let held = GrainId::<CounterApi>::new(HELD);
     assert!(right.post_local(&held, Add(1)).await.is_ok());
@@ -505,7 +506,7 @@ pub async fn senders_waiting_out_a_drain_fail_only_at_the_deadline<H: Harness>(
     binding: H::Binding,
 ) {
     let LastHost { pair, gated, .. } = last_host::<H>(binding.clone());
-    let left = &Client::new(pair.0);
+    let left = &Client::new(&pair.0);
     let (called, told) = (77, 78);
     let grain = GrainId::<CounterApi>::new(told);
     let sending = join(
@@ -539,8 +540,8 @@ pub async fn messages_waiting_out_a_drain_reach_the_next_host_once<H: Harness>(
         wires,
         third,
     } = last_host::<H>(binding.clone());
-    let silo = pair.0;
-    let left = &Client::new(silo);
+    let silo = pair.0.clone();
+    let left = &Client::new(&silo);
     let (called, told) = (80, 81);
     let grain = GrainId::<CounterApi>::new(told);
     let sending = join(
@@ -562,15 +563,11 @@ pub async fn messages_waiting_out_a_drain_reach_the_next_host_once<H: Harness>(
             THIRD,
             Role::Host,
             None,
-            Some(silo),
+            Some(&silo),
             &joint,
             gates,
         );
-        assert!(
-            boot.start(next).is_ok(),
-            "the binding refused a suite grain"
-        );
-        Kit::read(next, third, None);
+        Kit::read(&started(boot.start(next)).handle(), third, None);
     };
     let (added, posted) =
         outlive_a_drain(&binding, pair, gated, [called, told], sending, starting).await;
@@ -612,7 +609,7 @@ pub(crate) async fn declined_by_a_host_that_left<H: Harness>(
         Tuning::LOOSE,
         (None, None, None, None, None),
     );
-    let left = &Client::new(silo);
+    let left = &Client::new(&silo);
     let (interface, key) = match role {
         Role::Host => (Fingerprint::interface::<MeterApi>(), BUS + 1),
         Role::Remote => (Fingerprint::interface::<CounterApi>(), 82),
@@ -716,11 +713,11 @@ pub async fn senders_waiting_out_a_drain_hear_as_their_silo_ends<H: Harness>(bin
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    advertised(&binding, &Client::new(left)).await;
+    advertised(&binding, &Client::new(&left)).await;
     drain_fully(&running).await;
     let started = binding.now();
     let counter = GrainId::<CounterApi>::new(6);
-    let client = Client::new(right);
+    let client = Client::new(&right);
     let sending = client.post_local(&counter, Add(1));
     let ending = async {
         binding.sleep(RESPONSE_TIMEOUT / 8).await;

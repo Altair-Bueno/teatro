@@ -27,6 +27,7 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
+use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::Silo;
 use teatro_silo::SpawnLocal;
@@ -110,7 +111,7 @@ where
             let silo = cx.share_silo();
             let (queue, queued) = B::Channels::channel(Capacity::Unbounded);
             let (from, peers) = (self.link.me, self.link.peers.clone());
-            let pumping: LocalTask = Box::pin(pump(silo, from, peers, self.slots, queued));
+            let pumping: LocalTask = Box::pin(pump(silo.clone(), from, peers, self.slots, queued));
             if silo.binding().offer_local(pumping).await.is_err() {
                 return Ok(Err(Refused));
             }
@@ -131,7 +132,7 @@ where
 
 /// Send the frames of `queued` as slots come free, and settle each.
 async fn pump<B, S>(
-    silo: &'static S,
+    silo: Held<S>,
     from: KitPeer,
     peers: Vec<(KitPeer, KitFrames<B>)>,
     slots: Slots,
@@ -152,7 +153,8 @@ async fn pump<B, S>(
                     break;
                 };
                 let wire = peers.iter().find(|(peer, _)| *peer == to);
-                let started = silo.binding().now();
+                let binding = silo.binding();
+                let started = binding.now();
                 take_off(&mut frame.header, started.saturating_sub(since));
                 let refused = frame.clone();
                 let Ok((answer, kept)) =
@@ -160,7 +162,7 @@ async fn pump<B, S>(
                 else {
                     // The peer's reader is gone, with its silo.
                     settling.push(settle(
-                        silo,
+                        &silo,
                         to,
                         refused,
                         Err(Fate::Unknown),
@@ -171,7 +173,7 @@ async fn pump<B, S>(
                 taken[kind] += 1;
                 flying.push(async move {
                     let answered = kit_answered::<B>(answer).await;
-                    let elapsed = silo.binding().now().saturating_sub(started);
+                    let elapsed = binding.now().saturating_sub(started);
                     (kind, to, kept, answered, elapsed)
                 });
             }
@@ -204,7 +206,7 @@ async fn pump<B, S>(
         if let Some((kind, to, kept, answered, elapsed)) = landed {
             taken[kind] -= 1;
             // Settling may wait, and no slot is to be kept meanwhile.
-            settling.push(settle(silo, to, kept, answered, elapsed));
+            settling.push(settle(&silo, to, kept, answered, elapsed));
         }
     }
 }
@@ -219,7 +221,7 @@ fn take_off(header: &mut Header, waited: Duration) {
 
 /// Hand back `frame`, which was answered with a reply or fared as said.
 async fn settle<B, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     to: KitPeer,
     frame: KitFrame,
     answered: Result<Box<KitFrame>, Fate>,

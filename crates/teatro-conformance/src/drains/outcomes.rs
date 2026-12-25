@@ -1,7 +1,6 @@
 //! What the drain of a silo without a network does with the outcomes of
 //! calls made with `call_into`.
 
-use alloc::boxed::Box;
 use core::convert::Infallible;
 use core::fmt;
 use core::pin::pin;
@@ -34,6 +33,7 @@ use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
@@ -217,8 +217,8 @@ impl<B: Binding> Silo for Mill<B> {
         &self.config
     }
 
-    fn undelivered(&'static self, _: &Undeliverable<Infallible>) {
-        let _test_gone = B::Channels::try_send(&self.lost, ());
+    fn undelivered(silo: &Held<Self>, _: &Undeliverable<Infallible>) {
+        let _test_gone = B::Channels::try_send(&silo.lost, ());
     }
 }
 
@@ -248,7 +248,7 @@ impl<B: Binding + SpawnLocal> Yard<B> {
             .defer_for(None)
             .build();
         let (lost, losses) = B::Channels::channel(Capacity::Unbounded);
-        let silo: &'static Mill<B> = Box::leak(Box::new(Mill {
+        let silo = Mill {
             binding,
             config: kit_config(),
             spawner: local::spawner(&mut boot, config()),
@@ -256,10 +256,11 @@ impl<B: Binding + SpawnLocal> Yard<B> {
             millers: local::host_virtual::<Miller, _>(&mut boot, millers),
             store: local::pin_all(&mut boot, config(), KitStore::default()),
             lost,
-        }));
+        };
+        let running = started(boot.start(silo));
         Self {
-            client: Client::new(silo),
-            running: started(boot.start(silo)),
+            client: running.client(),
+            running,
             lost: losses,
         }
     }

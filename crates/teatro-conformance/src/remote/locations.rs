@@ -93,7 +93,7 @@ pub(crate) fn counter_key(key: u32) -> Vec<u8> {
 pub async fn stale_locations_are_forwarded<H: Harness>(binding: H::Binding) {
     let idle = Duration::from_millis(20);
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle));
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     assert_eq!(ask::<_, CounterApi, _>(right, 11, Add(4)).await, Ok(4));
     assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Ok(5));
     binding.sleep(idle * 10).await;
@@ -121,7 +121,7 @@ pub async fn calls_leave_a_hung_holder_once_its_location_lapsed<H: Harness>(bind
         tuning,
         (None, None, None, None, None),
     );
-    let left = &Client::new(silo);
+    let left = &Client::new(&silo);
     advertised(&binding, left).await;
     let key = 83;
     claim_as(left, RIGHT, key).await;
@@ -137,7 +137,7 @@ pub async fn calls_leave_a_hung_holder_once_its_location_lapsed<H: Harness>(bind
         let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
         let add = Fingerprint::message::<Add>();
         let answer = raw::<CounterApi>(key, add, Kind::Reply(id), 4_u32.to_le_bytes().to_vec());
-        from_right(silo, answer).await;
+        from_right(&silo, answer).await;
     };
     let (known, ()) = join(ask::<_, CounterApi, _>(left, key, Add(1)), knowing).await;
     assert_eq!(known, Ok(4));
@@ -167,7 +167,7 @@ pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Bin
     let config = ClusterConfig::builder().max_forwards(0).build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle), config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     assert_eq!(ask::<_, CounterApi, _>(right, 11, Add(4)).await, Ok(4));
     assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Ok(5));
     binding.sleep(idle * 10).await;
@@ -217,7 +217,7 @@ pub(crate) async fn claim_as<B: Binding>(client: &Client<Kit<B>>, holder: KitPee
 /// comes back as a message to the caller.
 pub async fn outcomes_cross_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     assert_eq!(ask::<_, CounterApi, _>(left, 21, Add(1)).await, Ok(1));
     assert_eq!(ask::<_, CounterApi, _>(right, 22, Add(5)).await, Ok(5));
     assert_eq!(
@@ -239,7 +239,7 @@ pub async fn calls_into_grains_that_cannot_start_elsewhere_are_refused<H: Harnes
     binding: H::Binding,
 ) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     assert_eq!(ask::<_, CounterApi, _>(left, 23, Add(1)).await, Ok(1));
     claim_as(right, RIGHT, UNREADABLE).await;
     assert_eq!(
@@ -259,7 +259,7 @@ pub async fn calls_into_grains_that_cannot_start_elsewhere_are_refused<H: Harnes
 /// silo reaches the grain it is for on another silo.
 pub async fn outcomes_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (mut left, right) = (Client::new(left), &Client::new(right));
+    let (mut left, right) = (Client::new(&left), &Client::new(&right));
     assert_eq!(ask::<_, CounterApi, _>(&left, 25, Add(3)).await, Ok(3));
     assert_eq!(ask::<_, CounterApi, _>(right, 26, Add(1)).await, Ok(1));
     let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(

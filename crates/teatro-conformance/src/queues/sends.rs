@@ -290,7 +290,7 @@ pub async fn waiting_sends_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
         let gates = (Some(saves), None, None, None, None);
         let (left, mut right, _third) =
             watched_as::<H>(binding.clone(), Role::Host, offering(1), TIGHT, gates);
-        let left = &Client::new(left);
+        let left = &Client::new(&left);
         claim_as(left, RIGHT, HELD).await;
         assert!(sends(left, HELD, 1).await);
         told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -331,7 +331,7 @@ pub async fn drains_wait_for_sends_to_a_full_grain<H: Harness>(binding: H::Bindi
             Tuning::LOOSE,
             gates,
         );
-        let left = &Client::new(left);
+        let left = &Client::new(&left);
         claim_as(left, RIGHT, key).await;
         for n in 1..=2 {
             assert!(sends(left, key, n).await);
@@ -377,7 +377,7 @@ pub async fn drains_give_up_firings_that_wait_for_a_full_grain<H: Harness>(bindi
         Tuning::LOOSE,
         gates,
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     claim_as(left, RIGHT, HELD).await;
     assert!(sends(left, HELD, 1).await);
     told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -412,7 +412,7 @@ pub async fn sends_whose_receipt_is_late_are_reported_once<H: Harness>(binding: 
         let gates = (None, None, None, None, None);
         let ((left, mut right, _third), running) =
             watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
-        let left = &Client::new(left);
+        let left = &Client::new(&left);
         claim_as(left, RIGHT, key).await;
         assert!(sends(left, key, 1).await);
         told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -489,7 +489,7 @@ pub async fn offers_overdue_in_the_spawner_give_their_turn_back<H: Harness>(bind
         Tuning::LOOSE,
         (None, None, None, None, None),
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     claim_as(left, RIGHT, key).await;
     let mut first = expiring(add_one(key, Kind::Send));
     first.id = Some(OneWayId {
@@ -601,7 +601,7 @@ pub async fn drains_wait_for_sends_their_links_still_have<H: Harness>(binding: H
             Tuning::LOOSE,
             gates,
         );
-        let left = &Client::new(left);
+        let left = &Client::new(&left);
         claim_as(left, RIGHT, key).await;
         assert!(sends(left, key, 1).await);
         told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -692,7 +692,7 @@ pub async fn offers_answered_with_an_outcome_give_their_turn_back<H: Harness>(bi
         Tuning::LOOSE,
         gates,
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     claim_as(left, RIGHT, key).await;
     let mut from = left.clone();
     let (to, reply_to) = (GrainId::new(key), GrainId::new(ASKER));
@@ -740,7 +740,7 @@ pub async fn sends_wait_one_response_timeout_in_all<H: Harness>(binding: H::Bind
         gates,
         links,
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     claim_as(left, RIGHT, key).await;
     let mut first = Box::pin(sends(left, key, 1));
     let reaching = Box::pin(reaches_link(&binding, &mut held));
@@ -838,7 +838,7 @@ pub async fn firings_a_full_grain_elsewhere_refuses_are_reported_once<H: Harness
         None,
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let held = GrainId::<CounterApi>::new(HELD);
     let duration = RESPONSE_TIMEOUT * 10;
     for duration in [duration, Duration::ZERO] {

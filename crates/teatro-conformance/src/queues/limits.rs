@@ -143,8 +143,8 @@ pub async fn requests_past_the_limit_of_an_ingress_wait_or_are_refused<H: Harnes
         Tuning::LOOSE,
         (None, (None, None), None, Some(claims), None),
     );
-    let right = &Client::new(right);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&right);
+    advertised(&binding, &Client::new(&left)).await;
     assert_eq!(count(right, IDLE).await, Ok(0));
     let holder = add_one(CLAIMED, Kind::Call(900));
     holds_the_only_place(&binding, right, holder, release).await;
@@ -182,7 +182,7 @@ pub async fn requests_sent_on_count_until_they_left<H: Harness>(binding: H::Bind
         (None, None, None, None, None),
         Some(Holding::Abreast(gate)),
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     claim_as(left, RIGHT, key).await;
     assert_eq!(count(left, IDLE).await, Ok(0));
     let sent_on = left.receive_local(THIRD, add_one(key, Kind::Send));
@@ -275,8 +275,8 @@ pub async fn messages_let_through_by_an_ingress_wait_one_response_timeout_in_all
         Tuning::LOOSE,
         (None, (None, None), None, Some(claims), None),
     );
-    let right = &Client::new(right);
-    advertised(&binding, &Client::new(left)).await;
+    let right = &Client::new(&right);
+    advertised(&binding, &Client::new(&left)).await;
     assert_eq!(count(right, IDLE).await, Ok(0));
     waits_out_the_timeout(&binding, right, || add_one(CLAIMED, Kind::Send)).await;
 }
@@ -328,7 +328,7 @@ pub async fn messages_let_through_to_another_silo_leave_within_one_response_time
             (None, None, None, None, None),
             Some(Holding::Abreast(gate)),
         );
-        let left = &Client::new(left);
+        let left = &Client::new(&left);
         claim_as(left, RIGHT, own).await;
         claim_as(left, RIGHT, sent_on).await;
         let mut first = pin!(sends(left, own, 1));
@@ -436,7 +436,7 @@ pub async fn messages_past_the_limit_of_an_ingress_leave_with_its_drain<H: Harne
         (None, None, None, None, None),
         Some(Holding::Abreast(gate)),
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     claim_as(left, RIGHT, key).await;
     let sent_on = left.receive_local(THIRD, add_one(key, Kind::Send));
     assert_eq!(in_time(&binding, "sending on", sent_on).await, Ok(()));
@@ -491,7 +491,7 @@ async fn set_aside_by_the_last_host<H: Harness>(
         (Some(saves), None, None, None, None),
         Some(Holding::Abreast(gate)),
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     claim_as(left, RIGHT, key).await;
     let sent_on = left.receive_local(THIRD, add_one(key, Kind::Send));
     assert_eq!(in_time(binding, "sending on", sent_on).await, Ok(()));

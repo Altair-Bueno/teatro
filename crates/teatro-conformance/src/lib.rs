@@ -365,7 +365,7 @@ pub use kit::interfaces::CounterMail;
 pub use kit::interfaces::Ticks;
 pub use kit::interfaces::*;
 use kit::links::FailingLink;
-use kit::links::Held;
+use kit::links::HeldSend;
 pub use kit::links::HeldSpawner;
 pub use kit::links::KitDecision;
 pub use kit::links::KitFrame;

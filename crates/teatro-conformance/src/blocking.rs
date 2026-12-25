@@ -1,7 +1,6 @@
 //! Work that holds its thread, handed to the silo's pool for it. How much of
 //! it runs at once differs between bindings: teatro-tokio tests its own.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 use core::num::NonZeroUsize;
@@ -40,6 +39,7 @@ use teatro_silo::StoredConfig;
 use teatro_silo::local;
 
 use crate::Harness;
+use crate::started;
 
 /// Grains that hand work to the pool of their silo.
 #[teatro::interface(
@@ -108,19 +108,20 @@ teatro_silo::routes!(impl<B: Binding> Quarry<B> {
 impl<B: Binding + SpawnLocal> Quarry<B> {
     /// A silo on `binding`, whose pool is set by `config`, and what starting it
     /// came to.
-    pub fn start(
-        binding: B,
-        config: PoolConfig,
-    ) -> (Client<Self>, Result<Running<Self>, NotStarted>) {
+    ///
+    /// # Errors
+    ///
+    /// Why the silo did not start.
+    pub fn start(binding: B, config: PoolConfig) -> Result<Running<Self>, NotStarted> {
         let mut boot = Boot::new();
-        let silo: &'static Self = Box::leak(Box::new(Self {
+        let silo = Self {
             binding,
             config: SiloConfig::default(),
             spawner: local::spawner(&mut boot, HostConfig::default()),
             pool: local::blocking(&mut boot, config),
             diggers: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-        }));
-        (Client::new(silo), boot.start(silo))
+        };
+        boot.start(silo)
     }
 }
 
@@ -146,7 +147,8 @@ fn lone(mailbox: Capacity) -> PoolConfig {
 
 /// Clients and grains get the value of their work, whatever its type.
 pub async fn blocking_work_gives_its_value<H: Harness>(binding: H::Binding) {
-    let (mut client, _running) = Quarry::start(binding, lone(Capacity::Unbounded));
+    let running = started(Quarry::start(binding, lone(Capacity::Unbounded)));
+    let mut client = running.client();
     assert_eq!(dig(&client, 7).await, Ok(7));
     assert_eq!(client.blocking(|| "done").await, Ok("done"));
     assert_eq!(client.blocking(|| ()).await, Ok(()));
@@ -154,7 +156,8 @@ pub async fn blocking_work_gives_its_value<H: Harness>(binding: H::Binding) {
 
 /// Work that finds the pool busy and its mailbox full waits for room.
 pub async fn blocking_work_beyond_the_pool_waits_its_turn<H: Harness>(binding: H::Binding) {
-    let (ref client, _running) = Quarry::start(binding, lone(Capacity::ONE));
+    let running = started(Quarry::start(binding, lone(Capacity::ONE)));
+    let client = &running.client();
     let dug = join_all((0..8).map(|n| dig(client, n))).await;
     assert_eq!(dug, (0..8).map(Ok).collect::<Vec<_>>());
 }
@@ -162,13 +165,14 @@ pub async fn blocking_work_beyond_the_pool_waits_its_turn<H: Harness>(binding: H
 /// The pool goes on while its silo drains: work running, queued, and waiting
 /// for room still gives its value.
 pub async fn blocking_work_goes_on_while_its_silo_drains<H: Harness>(binding: H::Binding) {
-    let (client, running) = Quarry::start(binding, lone(Capacity::ONE));
+    let running = started(Quarry::start(binding, lone(Capacity::ONE)));
+    let client = running.client();
     let digs = join_all((0..4).map(|n| {
         let mut client = client.clone();
         async move { client.blocking(move || n).await }
     }));
-    let drain = async { Ok::<_, NotStarted>(running?.drain(DrainConfig::default()).await) };
+    let drain = running.drain(DrainConfig::default());
     let (dug, drained) = join(digs, drain).await;
     assert_eq!(dug, (0..4).map(Ok).collect::<Vec<_>>());
-    assert!(drained.is_ok_and(|drained| drained.is_clean()));
+    assert!(drained.is_clean());
 }

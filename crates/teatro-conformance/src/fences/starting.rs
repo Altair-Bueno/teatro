@@ -15,6 +15,7 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::Running;
 use teatro_silo::SpawnLocal;
@@ -70,7 +71,7 @@ use crate::stored;
 /// lapsed.
 pub async fn leftovers_reach_the_next_activation_on_another_silo<H: Harness>(binding: H::Binding) {
     let ((l, silo, _running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let (left, right) = (&Client::new(l), &Client::new(silo));
+    let (left, right) = (&Client::new(&l), &Client::new(&silo));
     advertised(&binding, left).await;
     let held = GrainId::<CounterApi>::new(HELD);
     let plod = Plod {
@@ -133,7 +134,7 @@ pub async fn leftovers_reach_the_next_activation_on_another_silo<H: Harness>(bin
 /// undelivered hooks hear of a one-way message.
 pub async fn leftovers_given_up_while_cut_off_are_reported<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     let held = GrainId::<CounterApi>::new(HELD);
     let plod = Plod {
@@ -179,7 +180,7 @@ pub async fn senders_wait_out_the_fence_of_the_silo_holding_their_grain<H: Harne
         .build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     assert_eq!(count(left, 12).await, Ok(1));
@@ -228,8 +229,8 @@ pub(crate) const UNCLAIMED: u32 = 71;
 /// that it holds one, and lets it go; and where it learns which claim
 /// reached the directory of [`RIGHT`], and lets each through.
 pub(crate) struct Succession<B: Binding> {
-    left: &'static Kit<B>,
-    pub(crate) right: &'static Kit<B>,
+    left: Held<Kit<B>>,
+    pub(crate) right: Held<Kit<B>>,
     running: Running<Kit<B>>,
     saves: Gated<B>,
     holds: <B::Channels as Channels>::Sender<()>,
@@ -279,7 +280,7 @@ pub(crate) async fn succession<H: Harness>(
     let roles = (Role::Host, Role::Host);
     let (left, right, running) =
         steered_cluster::<H>(binding.clone(), roles, Some(IDLE), config, tuning, gates);
-    advertised(&binding, &Client::new(left)).await;
+    advertised(&binding, &Client::new(&left)).await;
     Succession {
         left,
         right,
@@ -296,7 +297,7 @@ pub(crate) async fn succession<H: Harness>(
 /// as `holds` asks it to, and fill its mailbox, so that the next task
 /// waits for room, or is refused when given without waiting.
 pub(crate) async fn hold_the_spawner<B: Binding + SpawnLocal>(
-    silo: &'static Kit<B>,
+    silo: &Held<Kit<B>>,
     holds: &<B::Channels as Channels>::Sender<()>,
     held: &mut <B::Channels as Channels>::Receiver<()>,
 ) {
@@ -328,7 +329,7 @@ impl<B: Binding + SpawnLocal> Succession<B> {
     /// store.
     async fn retire_held(&mut self) {
         assert_eq!(
-            ask::<_, CounterApi, _>(&Client::new(self.right), HELD, Note { n: 1 }).await,
+            ask::<_, CounterApi, _>(&Client::new(&self.right), HELD, Note { n: 1 }).await,
             Ok(1)
         );
         assert_eq!(
@@ -341,7 +342,7 @@ impl<B: Binding + SpawnLocal> Succession<B> {
     /// Make the spawner of [`RIGHT`], whose mailbox holds one task, hold a
     /// task, and fill its mailbox, so that the next task waits for room.
     pub(crate) async fn hold_the_spawner(&mut self) {
-        hold_the_spawner(self.right, &self.holds, &mut self.held).await;
+        hold_the_spawner(&self.right, &self.holds, &mut self.held).await;
     }
 
     /// Let the spawner of [`RIGHT`] go, and every save through.
@@ -372,7 +373,10 @@ pub(crate) async fn started_while_fenced<H: Harness>(
     };
     let capacities = (spawner, Capacity::Unbounded);
     let mut succession = succession::<H>(binding.clone(), capacities).await;
-    let (ref left, ref right) = (Client::new(succession.left), Client::new(succession.right));
+    let (ref left, ref right) = (
+        Client::new(&succession.left),
+        Client::new(&succession.right),
+    );
     succession.retire_held().await;
     if !lifted {
         assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
@@ -459,8 +463,8 @@ pub(crate) async fn fenced_while_the_activator_waits<H: Harness>(
         (Capacity::Unbounded, Capacity::ONE)
     };
     let mut succession = succession::<H>(binding.clone(), capacities).await;
-    let silo = succession.right;
-    let right = &Client::new(silo);
+    let silo = succession.right.clone();
+    let right = &Client::new(&silo);
     assert_eq!(
         ask::<_, CounterApi, _>(right, QUEUEING, Add(1)).await,
         Ok(1)

@@ -24,6 +24,7 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
 use teatro_silo::Silo as _;
@@ -106,7 +107,7 @@ async fn held_store<H: Harness>(binding: &H::Binding) -> (Pair<H::Binding>, Save
         Some(gate),
         None,
     );
-    advertised(binding, &Client::new(pair.0)).await;
+    advertised(binding, &Client::new(&pair.0)).await;
     (pair, SaveHold { entering, release })
 }
 
@@ -144,7 +145,7 @@ async fn queued_behind_a_refusal<H: Harness>(
     (answered, kept): (Result<u32, CallError>, u32),
 ) {
     let ((left, right, _running), hold) = held_store::<H>(&binding).await;
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     before(right).await;
     let release = hold.close(left).await;
     let grain = GrainId::<CounterApi>::new(key);
@@ -219,7 +220,7 @@ pub async fn requests_behind_a_refused_flush_run_once<H: Harness>(binding: H::Bi
 /// caller queued with them is refused.
 async fn queued_for_a_grain_that_cannot_start<H: Harness>(binding: H::Binding, key: u32) {
     let ((left, right, _running), hold) = held_store::<H>(&binding).await;
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let release = hold.close(left).await;
     let grain = GrainId::<CounterApi>::new(key);
     for _ in 0..2 {
@@ -279,7 +280,7 @@ async fn taken_over<H: Harness>(binding: &H::Binding, retry: Duration) -> TakenO
         Tuning::LOOSE,
         gates,
     );
-    let (ref left, ref right) = (Client::new(pair.0), Client::new(pair.1));
+    let (ref left, ref right) = (Client::new(&pair.0), Client::new(&pair.1));
     advertised(binding, left).await;
     let other = 20;
     assert_eq!(count(left, other).await, Ok(0));
@@ -361,7 +362,7 @@ pub async fn requests_behind_a_save_lost_to_a_takeover_reach_the_new_holder<H: H
         asked,
         mut frames,
     } = taken_over::<H>(&binding, FENCE_MARGIN).await;
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     while_taking::<H::Binding, _>(&mut frames, async {
         let answered = reply(asked).await;
         assert!(
@@ -390,7 +391,7 @@ pub async fn messages_handed_on_and_never_confirmed_are_reported_lost<H: Harness
         asked,
         mut frames,
     } = taken_over::<H>(&binding, FENCE_MARGIN).await;
-    let right = &Client::new(right);
+    let right = &Client::new(&right);
     let undecided = leaving(&binding, &mut frames).await;
     while_taking::<H::Binding, _>(&mut frames, async {
         assert_eq!(reply(asked).await, Err(CallError::NoReply));
@@ -419,7 +420,7 @@ async fn drained_between_attempts<H: Harness>(binding: H::Binding, given_up: usi
         asked,
         mut frames,
     } = taken_over::<H>(&binding, BETWEEN).await;
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     for _ in 0..2 {
         let refused = leaving(&binding, &mut frames).await;
         let _link_gone =
@@ -474,7 +475,7 @@ pub async fn drains_of_a_lone_silo_give_up_what_a_refused_save_left<H: Harness>(
     binding: H::Binding,
 ) {
     let (silo, running): (_, Running<Kit<H::Binding>>) = drainable(binding);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(count(client, CONFLICTING).await, Ok(0));
     let grain = GrainId::<CounterApi>::new(CONFLICTING);
     let busy = Busy {
@@ -543,7 +544,7 @@ pub async fn messages_a_fence_keeps_after_a_refused_save_are_reported_fenced<H: 
         Tuning::LOOSE,
         (Some(saves), (None, None), None, Some(claims), None),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert!(<H::Binding as Binding>::Channels::try_send(&claim, ()).is_ok());
     assert_eq!(count(right, CONFLICTING).await, Ok(0));
@@ -603,7 +604,7 @@ pub async fn requests_behind_a_refused_save_outlast_activations_that_never_start
         HostConfig::default(),
         (Some(gate), config, None),
     );
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert!(<H::Binding as Binding>::Channels::try_send(&release, ()).is_ok());
     assert_eq!(
         ask::<_, CounterApi, _>(client, RELAPSING, Note { n: 1 }).await,
@@ -640,7 +641,7 @@ const BURST_REFUSED: u32 = 93;
 
 /// Tally a message `undeliverable` was refused, at once.
 fn tally_refused<B: Binding + SpawnLocal>(
-    silo: &'static Kit<B>,
+    silo: &Held<Kit<B>>,
     undeliverable: &Undeliverable<KitPeer>,
 ) {
     if undeliverable.loss == Loss::Refused {
@@ -671,7 +672,7 @@ pub async fn bursts_for_grains_that_cannot_be_loaded_are_all_reported<H: Harness
         gates,
         (None, Some(Ear::Hook(tally_refused::<H::Binding>)), |_| {}),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let release = SaveHold { entering, release }.close(left).await;
     for key in [UNREADABLE, ALSO_UNREADABLE] {

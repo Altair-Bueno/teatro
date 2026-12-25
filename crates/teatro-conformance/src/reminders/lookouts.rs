@@ -64,6 +64,7 @@ use teatro_silo::Told;
 use teatro_silo::WakeAt;
 
 use super::BELL;
+use super::Belfry;
 use super::BellReminders;
 use super::Elsewhere;
 use super::Hosts;
@@ -73,7 +74,6 @@ use super::SETTLED;
 use super::Tower;
 use super::let_go;
 use crate::CounterReminders;
-use crate::Kit;
 use crate::KitStore;
 use crate::Mishap;
 use crate::RESPONSE_TIMEOUT;
@@ -130,7 +130,7 @@ where
                 break;
             }
             let id = GrainId::<StoreApi<G>>::new(GrainId::new(key));
-            let loaded = Client::new(cx.share_silo())
+            let loaded = Client::new(&cx.share_silo())
                 .request_local(&id, Load::new())
                 .await;
             let loaded = loaded.map_err(|_undelivered| NoReply)?.reply().await;
@@ -155,7 +155,7 @@ fn start<G>(scan: &Scan<G>) -> u32 {
 
 /// From which key on a page waits, and over what the test is sent what lets it
 /// go.
-type Held<B> = (
+type HeldLookout<B> = (
     u32,
     <<B as Binding>::Channels as Channels>::Sender<super::Release<B>>,
 );
@@ -178,7 +178,7 @@ pub struct ToldScanner<B: Binding> {
     asked: <B::Channels as Channels>::Sender<Asked>,
     /// From which key on pages fail, and how many more of them do.
     failing: (u32, u32),
-    held: Option<Held<B>>,
+    held: Option<HeldLookout<B>>,
 }
 
 impl<B: Binding> fmt::Debug for ToldScanner<B> {
@@ -231,7 +231,7 @@ pub(super) struct LeftBehind<B: Binding> {
     tables: Vec<(u32, BellReminders)>,
     asked: <B::Channels as Channels>::Sender<Asked>,
     failing: (u32, u32),
-    held: Option<Held<B>>,
+    held: Option<HeldLookout<B>>,
     outlives_silo: bool,
 }
 
@@ -327,7 +327,7 @@ fn tower<B: Binding + SpawnLocal>(
     reminders: &RemindersConfig,
     clock: ClockConfig,
     stores: LeftBehind<B>,
-) -> (&'static Tower<B>, Running<Tower<B>>) {
+) -> (Belfry<B>, Running<Tower<B>>) {
     let config = SiloConfig::builder()
         .response_timeout(RESPONSE_TIMEOUT)
         .build();
@@ -485,7 +485,7 @@ pub async fn silos_whose_clock_is_full_as_they_start_go_on_looking<H: ReminderHa
     let clock = ClockConfig::builder().entries(Capacity::ONE).build();
     let (silo, _running) = tower(binding, &looking(SETTLED / 2), clock, stores);
     // Asked before the silo's first turn, and so ahead of the lookout.
-    let _asked = super::scripted(silo, 1).await;
+    let _asked = super::scripted(&silo, 1).await;
     next::<H::Binding>(&mut pages).await;
     silo.reaches(BELL, 1).await;
     assert_eq!(silo.slots().await, 1, "the clock took another entry");
@@ -493,7 +493,7 @@ pub async fn silos_whose_clock_is_full_as_they_start_go_on_looking<H: ReminderHa
         at: None,
         wake: super::namesake::<H::Binding>(1),
     };
-    assert_eq!(super::ask_clock(silo, forget).await, Ok(Ok(())));
+    assert_eq!(super::ask_clock(&silo, forget).await, Ok(Ok(())));
     silo.slots_reach(1).await;
 }
 
@@ -545,10 +545,10 @@ pub async fn draining_silos_stop_looking<H: ReminderHarness>(binding: H::Binding
 
 /// A binding that hands the test the first task a silo starts, that of its
 /// spawner, which then takes nothing until the test [runs](Self::release) it.
-#[derive(Clone)]
-struct Withheld<B: Binding> {
-    inner: B,
-    first: <B::Channels as Channels>::Sender<LocalTask>,
+#[derive_where(Clone; B: Clone)]
+pub(crate) struct Withheld<B: Binding> {
+    pub(crate) inner: B,
+    pub(crate) first: <B::Channels as Channels>::Sender<LocalTask>,
 }
 
 impl<B: Binding> fmt::Debug for Withheld<B> {
@@ -559,6 +559,7 @@ impl<B: Binding> fmt::Debug for Withheld<B> {
 
 impl<B: Binding> Binding for Withheld<B> {
     type Channels = B::Channels;
+    type Handles = B::Handles;
     type Sleep = B::Sleep;
 
     fn now(&self) -> Duration {
@@ -591,11 +592,7 @@ impl<B: SpawnLocal> SpawnLocal for Withheld<B> {
 }
 
 /// A silo that runs, and the task of its spawner, which does not yet.
-type Crammed<B> = (
-    &'static Tower<Withheld<B>>,
-    Running<Tower<Withheld<B>>>,
-    LocalTask,
-);
+type Crammed<B> = (Belfry<Withheld<B>>, Running<Tower<Withheld<B>>>, LocalTask);
 
 /// A silo whose spawner is full from before its first turn, and makes room
 /// once its task runs.
@@ -624,7 +621,7 @@ fn crammed<B: Binding + SpawnLocal>(
     let hand = || {
         let idle: LocalTask = alloc::boxed::Box::pin(ready(()));
         let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
-        let client = Client::new(silo);
+        let client = Client::new(&silo);
         let handing = client.post_local(&spawner, Spawn(idle));
         handing.now_or_never().is_some_and(|handed| handed.is_ok())
     };
@@ -635,7 +632,7 @@ fn crammed<B: Binding + SpawnLocal>(
 
 /// Have the lookout of `silo` look, and wait until it did, whatever it
 /// answers.
-async fn looked<B: Binding + SpawnLocal>(silo: &'static Tower<B>) {
+async fn looked<B: Binding + SpawnLocal>(silo: &Belfry<B>) {
     let lookout = GrainId::<LookoutApi<super::BellApi, super::BellMail>>::new(());
     let looking = Client::new(silo).request_local(&lookout, Look).await;
     assert!(looking.is_ok(), "the silo has no lookout");
@@ -654,7 +651,7 @@ pub async fn silos_whose_spawner_is_full_at_their_first_look_look_again<H: Remin
     let (stores, _pages) = LeftBehind::new(tables);
     let clock = ClockConfig::default();
     let (silo, _running, spawner) = crammed(binding, &looking(SETTLED / 2), clock, stores);
-    looked(silo).await;
+    looked(&silo).await;
     let room = silo.binding.inner.spawn_local(spawner);
     assert!(room.is_ok(), "the binding took no task");
     silo.reaches(BELL, 1).await;
@@ -673,7 +670,7 @@ pub async fn looks_refused_by_a_full_spawner_hold_up_no_drain<H: ReminderHarness
     reminders.scan.retry_max = ONCE;
     let clock = ClockConfig::default();
     let (silo, running, spawner) = crammed(binding, &reminders, clock, stores);
-    looked(silo).await;
+    looked(&silo).await;
     let room = silo.binding.inner.spawn_local(spawner);
     assert!(room.is_ok(), "the binding took no task");
     let drain = running.drain(DrainConfig::default());
@@ -702,7 +699,7 @@ pub async fn draining_silos_whose_clock_is_full_stop_looking<H: ReminderHarness>
     let clock = ClockConfig::builder().entries(Capacity::ONE).build();
     let (silo, running) = tower(binding, &looking(ONCE), clock, stores);
     // Asked before the silo's first turn, and so ahead of the lookout.
-    let mut asked = super::scripted(silo, 1).await;
+    let mut asked = super::scripted(&silo, 1).await;
     let page = <H::Binding as Binding>::Channels::recv(&mut holds).await;
     let drain = running.drain(DrainConfig::default());
     let drain = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain);
@@ -867,7 +864,7 @@ pub async fn silos_looking_through_one_store_fire_a_reminder_once<H: ReminderHar
     let config = ClusterConfig::default();
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let due = SETTLED * 4;
     let armed = binding.now();
@@ -910,7 +907,7 @@ pub async fn silos_that_cannot_host_the_grains_do_not_look<H: ReminderHarness>(
     let config = ClusterConfig::default();
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let looks = eventually(&binding, || async { clock_slots(right).await == Ok(1) });
     assert!(looks.await, "the silo that hosts the grains does not look");
@@ -944,14 +941,10 @@ pub async fn drains_do_not_wait_for_the_grains_a_look_woke<H: ReminderHarness>(
     time(right, 285, "beat", adding(ONCE / 2, None, 1)).await;
     let planned = <H::Binding as Binding>::Channels::try_send(&plan, Mishap::Keep);
     assert!(planned.is_ok(), "the other silo reads no frames");
-    let running = late.boot.start(late.silo);
-    assert!(running.is_ok(), "the binding refused a suite grain");
-    Kit::read(late.silo, late.frames, None);
+    let (_left, running) = late.join_draining();
     let woken = <H::Binding as Binding>::Channels::recv(&mut asked).await;
     assert!(woken.is_some(), "the look woke nobody");
-    if let Ok(running) = running {
-        let drain = running.drain(DrainConfig::default());
-        let drained = ended_within(&binding, RESPONSE_TIMEOUT * 10, drain).await;
-        assert_eq!(drained, Some(Drained::default()));
-    }
+    let drain = running.drain(DrainConfig::default());
+    let drained = ended_within(&binding, RESPONSE_TIMEOUT * 10, drain).await;
+    assert_eq!(drained, Some(Drained::default()));
 }

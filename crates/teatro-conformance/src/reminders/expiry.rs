@@ -19,6 +19,7 @@ use teatro_silo::Running;
 use teatro_silo::SpawnLocal;
 
 use super::BELL;
+use super::Belfry;
 use super::Bell;
 use super::BellApi;
 use super::BellMail;
@@ -50,7 +51,7 @@ fn listened<B: Binding + SpawnLocal>(
     binding: B,
     mailbox: Capacity,
     outlives_silo: bool,
-) -> (&'static Tower<B>, Running<Tower<B>>, Hearing<B>) {
+) -> (Belfry<B>, Running<Tower<B>>, Hearing<B>) {
     let (ears, hearing) = Ears::open();
     let bells = Hosts::of(HostConfig::builder().mailbox(mailbox).build());
     let clock = ClockConfig::default();
@@ -79,7 +80,7 @@ fn strike(schedule: Schedule, ttl: Option<Duration>, n: u32) -> Start<BellApi, B
 /// Keep [`BELL`] in a turn, which adds nothing to its strikes, until what
 /// this returns is let go.
 async fn held<B: Binding + SpawnLocal>(
-    silo: &'static Tower<B>,
+    silo: &Belfry<B>,
     hearing: &mut Hearing<B>,
 ) -> Option<Release<B>> {
     silo.once_mail(BELL, "hold", Duration::ZERO, Bell::mail(Toll { n: 0 }))
@@ -90,10 +91,7 @@ async fn held<B: Binding + SpawnLocal>(
 }
 
 /// The next loss `silo` tells, or `None` when it tells none in a long time.
-async fn told<B: Binding + SpawnLocal>(
-    silo: &'static Tower<B>,
-    hearing: &mut Hearing<B>,
-) -> Option<Loss> {
+async fn told<B: Binding + SpawnLocal>(silo: &Belfry<B>, hearing: &mut Hearing<B>) -> Option<Loss> {
     let told = B::Channels::recv(&mut hearing.told);
     let told = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, told).await;
     told.flatten().map(|lost| lost.loss)
@@ -102,7 +100,7 @@ async fn told<B: Binding + SpawnLocal>(
 /// Check that `silo` ends without giving up anything more, all of its reminders
 /// having ended.
 async fn ends_cleanly<B: Binding + SpawnLocal>(
-    silo: &'static Tower<B>,
+    silo: &Belfry<B>,
     running: &Running<Tower<B>>,
     mut hearing: Hearing<B>,
 ) {
@@ -127,7 +125,7 @@ pub async fn one_shots_that_expire_as_their_grain_is_busy_are_given_up_once<H: R
             Capacity::Unbounded
         };
         let (silo, running, mut hearing) = listened(binding.clone(), mailbox, outlives_silo);
-        let turn = held(silo, &mut hearing).await;
+        let turn = held(&silo, &mut hearing).await;
         if full {
             silo.plod(BELL, Duration::ZERO).await;
         }
@@ -136,10 +134,10 @@ pub async fn one_shots_that_expire_as_their_grain_is_busy_are_given_up_once<H: R
         let expired = silo.binding.now() + PERIOD * 4;
         silo.sleep_until(expired).await;
         let_go::<H::Binding>(turn);
-        let lost = told(silo, &mut hearing).await;
+        let lost = told(&silo, &mut hearing).await;
         assert_eq!(lost, Some(Loss::Refused), "full: {full}");
         assert_eq!(silo.silent(BELL).await, 0, "handled an expired message");
-        ends_cleanly(silo, &running, hearing).await;
+        ends_cleanly(&silo, &running, hearing).await;
     }
 }
 
@@ -158,7 +156,7 @@ pub async fn periodic_reminders_skip_a_period_that_expires_as_their_grain_is_bus
             Capacity::Unbounded
         };
         let (silo, _running, mut hearing) = listened(binding.clone(), mailbox, true);
-        let turn = held(silo, &mut hearing).await;
+        let turn = held(&silo, &mut hearing).await;
         if full {
             silo.plod(BELL, Duration::ZERO).await;
         }
@@ -200,7 +198,7 @@ pub async fn one_shots_taken_before_they_expire_are_no_loss<H: ReminderHarness>(
         assert_eq!(lost, None, "given up while its firing ran");
         let_go::<H::Binding>(turn);
         assert_eq!(silo.silent(BELL).await, 1);
-        ends_cleanly(silo, &running, hearing).await;
+        ends_cleanly(&silo, &running, hearing).await;
     }
 }
 
@@ -257,7 +255,7 @@ pub async fn one_shots_that_ran_are_never_told_as_refused<H: ReminderHarness>(bi
         assert_eq!(lost.loss, Loss::Lost, "told otherwise after a lost save");
     }
     assert_eq!(silo.silent(BELL).await, 1, "ran again");
-    ends_cleanly(silo, &running, hearing).await;
+    ends_cleanly(&silo, &running, hearing).await;
 }
 
 /// A one-shot reminder whose message has no time to live is delivered, however
@@ -266,13 +264,13 @@ pub async fn messages_without_a_time_to_live_are_delivered_late<H: ReminderHarne
     binding: H::Binding,
 ) {
     let (silo, running, mut hearing) = listened(binding, Capacity::Unbounded, true);
-    let turn = held(silo, &mut hearing).await;
+    let turn = held(&silo, &mut hearing).await;
     let start = strike(Schedule::once(PERIOD), None, 1);
     silo.reminder(BELL, "once", start).await;
     silo.settle().await;
     let_go::<H::Binding>(turn);
     silo.reaches(BELL, 1).await;
-    ends_cleanly(silo, &running, hearing).await;
+    ends_cleanly(&silo, &running, hearing).await;
 }
 
 /// A reminder takes the time to live of its message from the message: one
@@ -284,10 +282,10 @@ pub async fn reminders_expire_by_the_time_to_live_of_their_message<H: ReminderHa
     let (silo, running, mut hearing) = listened(binding, Capacity::Unbounded, true);
     let rung = silo.ask(BELL, RingMoot { period: None }).await;
     assert_eq!(rung, Ok(Ok(())));
-    assert_eq!(told(silo, &mut hearing).await, Some(Loss::Refused));
+    assert_eq!(told(&silo, &mut hearing).await, Some(Loss::Refused));
     let period = Some(PERIOD);
     assert_eq!(silo.ask(BELL, RingMoot { period }).await, Ok(Ok(())));
     assert_eq!(silo.silent(BELL).await, 0, "handled an expired message");
     silo.reminder(BELL, "moot", Stop).await;
-    ends_cleanly(silo, &running, hearing).await;
+    ends_cleanly(&silo, &running, hearing).await;
 }

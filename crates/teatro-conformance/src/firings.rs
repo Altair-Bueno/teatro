@@ -114,7 +114,7 @@ pub async fn one_shots_whose_reply_exceeds_the_frame_limit_fire_once<H: Harness>
     binding: H::Binding,
 ) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     time_apart((left, right), 260, once(Counter::mail(Swell { n: 1 }))).await;
     assert!(eventually(&binding, || async { count(right, 260).await == Ok(1) }).await);
     ends(&binding, left, 260).await;
@@ -128,7 +128,7 @@ pub async fn firings_whose_turn_outlasts_the_response_timeout_run_once<H: Harnes
     binding: H::Binding,
 ) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let duration = RESPONSE_TIMEOUT * 2;
     let plod = once(Counter::mail(Plod { duration }));
     time_apart((left, right), 261, plod).await;
@@ -190,7 +190,7 @@ pub async fn firings_that_expire_on_another_silo_are_not_handled<H: Harness>(bin
 /// due is given up there, which is told once, and never delivered.
 pub async fn reminders_started_from_another_silo_expire<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let start = adding(REMINDER_PERIOD, None, 1).with_ttl(Some(Duration::ZERO));
     time(left, 269, "once", start).await;
@@ -230,7 +230,7 @@ fn steered<H: Harness>(
         tuning,
         (saves, (None, None), Some(steer), None, None),
     );
-    ((Client::new(left), Client::new(right)), plan, firings)
+    ((Client::new(&left), Client::new(&right)), plan, firings)
 }
 
 /// A firing whose link never told whether it arrived may still be running,
@@ -303,7 +303,7 @@ pub async fn messages_a_silo_cannot_decode_wait_for_one_that_can<H: Harness>(bin
     let config = ClusterConfig::default();
     let (left, right, running) =
         tuned_cluster::<H>(binding.clone(), HOSTS, None, config, tuning, None, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     assert_eq!(count(left, 264).await, Ok(0));
     time(right, 264, "once", once(Counter::mail(Chime { n: 1 }))).await;
     assert_eq!(reminders_held(left, 264).await, Some(RIGHT));
@@ -353,7 +353,7 @@ pub async fn reminders_given_up_are_reported_by_silos_that_cannot_decode_them<H:
     let config = ClusterConfig::default();
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), HOSTS, None, config, tuning, None, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     assert_eq!(count(left, 265).await, Ok(0));
     let duration = RESPONSE_TIMEOUT * 3;
     let counter = GrainId::<CounterApi>::new(265);
@@ -385,7 +385,7 @@ pub async fn silos_that_only_reach_a_grain_never_hold_its_reminders<H: Harness>(
     binding: H::Binding,
 ) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     time(left, 266, "once", adding(REMINDER_PERIOD, None, 1)).await;
     time(left, 266, "stopped", adding(RETRY * 2, None, 1000)).await;
@@ -422,7 +422,7 @@ pub async fn drains_end_when_only_silos_that_reach_a_grain_are_left<H: Harness>(
         None,
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     time(left, 267, "once", adding(DRAINED * 100, None, 1)).await;
     let drain = running.drain(DrainConfig::default());
@@ -439,7 +439,7 @@ pub async fn drains_end_when_only_silos_that_reach_a_grain_are_left<H: Harness>(
 /// kept as a reminder that can never fire.
 pub async fn starts_for_grains_no_silo_hosts_are_refused<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     let reminder = GrainId::<CounterFront>::new((GrainId::new(268), ReminderName::new("once")));
     let started = match left
         .request_local(&reminder, adding(REMINDER_PERIOD, None, 1))
@@ -456,7 +456,7 @@ pub async fn starts_for_grains_no_silo_hosts_are_refused<H: Harness>(binding: H:
 /// next to a bus that each silo pins for one key.
 pub async fn grains_placed_as_others_live_only_where_those_may<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     let gauges = Fingerprint::interface::<GaugeApi>();
     assert!(eventually(&binding, || hosted(left, gauges, BUS)).await);
     assert!(!hosted(left, gauges, BUS + 1).await, "advertised any key");

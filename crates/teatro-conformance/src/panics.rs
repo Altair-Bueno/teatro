@@ -36,23 +36,23 @@ use super::watched;
 /// and so is the next one.
 pub async fn replies_that_panic_on_decoding_cost_only_their_call<H: Harness>(binding: H::Binding) {
     let (left, mut right, mut third) = watched::<H>(binding.clone());
-    located_on_right(&binding, left, (&mut right, &mut third), 80).await;
-    let (beside, first) = calling(&binding, left, (&mut right, &mut third), 80).await;
+    located_on_right(&binding, &left, (&mut right, &mut third), 80).await;
+    let (beside, first) = calling(&binding, &left, (&mut right, &mut third), 80).await;
     let mut beside = pin!(beside.reply());
     assert!(once(&mut beside).await.is_pending());
-    let (broken, second) = calling(&binding, left, (&mut right, &mut third), 80).await;
+    let (broken, second) = calling(&binding, &left, (&mut right, &mut third), 80).await;
     let (Some(readable), Some(panicking)) =
         (reply_to(&first, 0, 8), reply_to(&second, 0, PANICKING))
     else {
         unreachable!("both frames are calls");
     };
-    from_right(left, panicking).await;
+    from_right(&left, panicking).await;
     assert_eq!(broken.reply().await, Err(CallError::NoReply));
-    from_right(left, readable).await;
+    from_right(&left, readable).await;
     assert_eq!(beside.await, Ok(8), "the call beside it was lost");
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let asked = ask::<_, CounterApi, _>(client, 80, Add(1));
-    let answered = answer_next(&binding, left, (&mut right, &mut third), 9);
+    let answered = answer_next(&binding, &left, (&mut right, &mut third), 9);
     assert_eq!(join(asked, answered).await, (Ok(9), Some(RIGHT)));
 }
 
@@ -62,8 +62,8 @@ pub async fn moved_notices_that_panic_on_decoding_cost_only_themselves<H: Harnes
     binding: H::Binding,
 ) {
     let (left, mut right, mut third) = watched::<H>(binding.clone());
-    moved_notice(&binding, left, HOSTILE, PANICKING, RIGHT).await;
-    from_right(left, add_one(81, Kind::Call(3))).await;
+    moved_notice(&binding, &left, HOSTILE, PANICKING, RIGHT).await;
+    from_right(&left, add_one(81, Kind::Call(3))).await;
     let answer = next_call(&binding, &mut right, &mut third).await;
     assert_eq!(
         answer.map(|(peer, frame)| (peer, frame.header.kind, frame.payload)),

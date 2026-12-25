@@ -40,7 +40,7 @@ pub async fn calls_are_answered_only_to_their_sender<H: Harness>(binding: H::Bin
     let (left, mut right, _third) = watched::<H>(binding.clone());
     let mut call = raw::<CounterApi>(70, Fingerprint::message::<Get>(), Kind::Call(7), Vec::new());
     call.peer = Some(RIGHT);
-    let received = Client::new(left).receive_local(HOSTILE, call).await;
+    let received = Client::new(&left).receive_local(HOSTILE, call).await;
     assert!(received.is_ok());
     let mut nowhere = <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::ONE).1;
     let seen = next_call(&binding, &mut right, &mut nowhere).await;
@@ -55,20 +55,20 @@ pub async fn calls_are_answered_only_to_their_sender<H: Harness>(binding: H::Bin
 /// call, does not complete it: the reply of the peer called does.
 pub async fn replies_come_only_from_the_peer_called<H: Harness>(binding: H::Binding) {
     let (left, mut right, _third) = watched::<H>(binding.clone());
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     claim_as(client, RIGHT, 71).await;
     let asked = ask::<_, CounterApi, _>(client, 71, Add(1));
     let answered = async {
         let mut nowhere = <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::ONE).1;
         let (_, call) = next_call(&binding, &mut right, &mut nowhere).await?;
         let forged = reply_to(&call, 0, 99)?;
-        Client::new(left)
+        Client::new(&left)
             .receive_local(HOSTILE, forged)
             .await
             .ok()?;
         binding.sleep(Duration::from_millis(20)).await;
         let reply = reply_to(&call, 0, 7)?;
-        Client::new(left).receive_local(RIGHT, reply).await.ok()
+        Client::new(&left).receive_local(RIGHT, reply).await.ok()
     };
     assert_eq!(
         join(asked, answered).await,
@@ -92,7 +92,7 @@ pub(crate) fn reported_to(key: u32, context: u32) -> Continuation<Vec<u8>> {
 /// An outcome frame from a peer reaches no grain that made no call.
 pub async fn outcomes_nobody_awaits_are_dropped<H: Harness>(binding: H::Binding) {
     let (left, _right, _third) = watched::<H>(binding.clone());
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     assert_eq!(count(client, 72).await, Ok(0));
     let mut payload = alloc::vec![0; 4];
     assert_eq!(42_u32.write(&mut payload), Some(4));
@@ -117,7 +117,7 @@ pub async fn outcomes_nobody_awaits_are_dropped<H: Harness>(binding: H::Binding)
 /// deliver one grain's reply to another grain as an outcome.
 pub async fn continuations_of_strangers_are_not_followed<H: Harness>(binding: H::Binding) {
     let (left, _right, _third) = watched::<H>(binding.clone());
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     assert_eq!(ask::<_, CounterApi, _>(client, 74, Add(3)).await, Ok(3));
     assert_eq!(count(client, 75).await, Ok(0));
     let mut frame = raw::<CounterApi>(74, Fingerprint::message::<Get>(), Kind::Send, Vec::new());
@@ -135,7 +135,7 @@ pub async fn continuations_of_strangers_are_not_followed<H: Harness>(binding: H:
 /// A frame a peer sends twice runs once: a one-way message, and a call.
 pub async fn replayed_frames_run_once<H: Harness>(binding: H::Binding) {
     let (left, _right, _third) = watched::<H>(binding.clone());
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let mut payload = alloc::vec![0; 4];
     assert_eq!(Add(1).write(&mut payload), Some(4));
     let add = Fingerprint::message::<Add>();

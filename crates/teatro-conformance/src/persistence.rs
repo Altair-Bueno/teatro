@@ -8,6 +8,7 @@ use teatro::system::Load;
 use teatro::system::StoreApi;
 use teatro_silo::Binding;
 use teatro_silo::Client;
+use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::Silo as _;
 use teatro_silo::SpawnLocal;
@@ -38,7 +39,7 @@ use crate::drainable;
 pub async fn virtual_grains_start_from_default_and_keep_writes<B: Binding + SpawnLocal>(
     binding: B,
 ) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     assert_eq!(count(client, 1).await, Ok(0));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(2)).await, Ok(2));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(5));
@@ -49,7 +50,7 @@ pub async fn virtual_grains_start_from_default_and_keep_writes<B: Binding + Spaw
 /// first in every activation.
 pub async fn retired_grains_reload_their_saved_state<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, Some(Duration::from_millis(50)));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(7)).await, Ok(7));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Activations).await, Ok(1));
     silo.binding().sleep(Duration::from_millis(200)).await;
@@ -61,7 +62,7 @@ pub async fn retired_grains_reload_their_saved_state<B: Binding + SpawnLocal>(bi
 /// save, and its caller gets no reply.
 pub async fn failed_write_turns_are_saved_without_a_reply<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, Some(Duration::from_millis(50)));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Fail).await,
         Err(CallError::NoReply)
@@ -74,7 +75,7 @@ pub async fn failed_write_turns_are_saved_without_a_reply<B: Binding + SpawnLoca
 /// A write turn that skips its save replies without storing its change.
 pub async fn skipped_saves_store_nothing<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, Some(Duration::from_millis(50)));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Stash { n: 5 }).await,
@@ -89,7 +90,7 @@ pub async fn skipped_saves_store_nothing<B: Binding + SpawnLocal>(binding: B) {
 /// skipped change along with its own.
 pub async fn skipped_saves_keep_the_entity_tag<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, Some(Duration::from_millis(50)));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Stash { n: 2 }).await,
@@ -103,7 +104,7 @@ pub async fn skipped_saves_keep_the_entity_tag<B: Binding + SpawnLocal>(binding:
 /// A grain never stored that skips its first save is stored as new by the
 /// next saved turn.
 pub async fn skipped_saves_of_new_grains_stay_new<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     assert_eq!(ask::<B, MeterApi, _>(client, BUS, Peek).await, Ok(0));
     assert_eq!(ask::<B, MeterApi, _>(client, BUS, Measure).await, Ok(10));
     assert_eq!(ask::<B, MeterApi, _>(client, BUS, Peek).await, Ok(10));
@@ -111,7 +112,7 @@ pub async fn skipped_saves_of_new_grains_stay_new<B: Binding + SpawnLocal>(bindi
 
 /// A grain whose stored value cannot be read is never activated.
 pub async fn unreadable_grains_are_never_activated<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     let added = ask::<B, CounterApi, _>(client, UNREADABLE, Add(1)).await;
     assert!(added.is_err(), "{added:?}");
     assert!(count(client, UNREADABLE).await.is_err());
@@ -120,7 +121,7 @@ pub async fn unreadable_grains_are_never_activated<B: Binding + SpawnLocal>(bind
 /// A write that cannot be saved is not answered, and the next request
 /// starts over from the store.
 pub async fn conflicting_saves_discard_the_turn<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     assert_eq!(
         ask::<B, CounterApi, _>(client, CONFLICTING, Add(1)).await,
         Err(CallError::NoReply)
@@ -157,7 +158,7 @@ pub(crate) fn deferring<B: Binding + SpawnLocal>(
     idle: Option<Duration>,
     turns: usize,
     within: Option<Duration>,
-) -> &'static Kit<B> {
+) -> Held<Kit<B>> {
     Kit::with(
         binding,
         counters(idle, turns, within),
@@ -168,7 +169,7 @@ pub(crate) fn deferring<B: Binding + SpawnLocal>(
 /// Deferred turns reply before they are saved, and are saved once enough
 /// of them are unsaved.
 pub async fn deferred_turns_are_saved_after_enough_turns<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(deferring(binding, None, 3, None));
+    let client = &Client::new(&deferring(binding, None, 3, None));
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Note { n: 1 }).await,
         Ok(1)
@@ -188,7 +189,7 @@ pub async fn deferred_turns_are_saved_after_enough_turns<B: Binding + SpawnLocal
 /// Deferred turns are saved once the first of them waited long enough.
 pub async fn deferred_turns_are_saved_after_waiting<B: Binding + SpawnLocal>(binding: B) {
     let silo = deferring(binding, None, 0, Some(Duration::from_millis(50)));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Note { n: 4 }).await,
         Ok(4)
@@ -201,7 +202,7 @@ pub async fn deferred_turns_are_saved_after_waiting<B: Binding + SpawnLocal>(bin
 /// A stream of deferred turns does not hold back their save.
 pub async fn busy_grains_save_deferred_turns_in_time<B: Binding + SpawnLocal>(binding: B) {
     let silo = deferring(binding, None, 0, Some(Duration::from_millis(50)));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     for _ in 0..20 {
         assert!(
             ask::<B, CounterApi, _>(client, 1, Note { n: 1 })
@@ -215,7 +216,7 @@ pub async fn busy_grains_save_deferred_turns_in_time<B: Binding + SpawnLocal>(bi
 
 /// A turn that saves stores the deferred turns before it.
 pub async fn saved_turns_store_deferred_ones<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(deferring(binding, None, 10, None));
+    let client = &Client::new(&deferring(binding, None, 10, None));
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
         Ok(2)
@@ -227,7 +228,7 @@ pub async fn saved_turns_store_deferred_ones<B: Binding + SpawnLocal>(binding: B
 /// Deferred turns are saved before their activation retires.
 pub async fn retiring_activations_save_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
     let silo = deferring(binding, Some(Duration::from_millis(50)), 10, None);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
         Ok(2)
@@ -240,7 +241,7 @@ pub async fn retiring_activations_save_deferred_turns<B: Binding + SpawnLocal>(b
 /// Deferred turns whose save fails are lost, although their callers saw
 /// them succeed, and the activation ends.
 pub async fn failed_saves_lose_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(deferring(binding, None, 2, None));
+    let client = &Client::new(&deferring(binding, None, 2, None));
     assert_eq!(
         ask::<B, CounterApi, _>(client, CONFLICTING, Note { n: 1 }).await,
         Ok(1)
@@ -258,7 +259,7 @@ pub async fn failed_saves_lose_deferred_turns<B: Binding + SpawnLocal>(binding: 
 
 /// Without bounds on deferring, a deferred turn is saved like any other.
 pub async fn unbounded_hosts_save_deferred_turns_at_once<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
         Ok(2)
@@ -271,7 +272,7 @@ pub async fn unbounded_hosts_save_deferred_turns_at_once<B: Binding + SpawnLocal
 /// starts over from `Default`, as one never stored.
 pub async fn cleared_grains_leave_no_stored_value<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, Some(Duration::from_millis(50)));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(3));
     assert_eq!(stored(client, 1).await, Some(3));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(3));
@@ -286,7 +287,7 @@ pub async fn cleared_grains_leave_no_stored_value<B: Binding + SpawnLocal>(bindi
 /// Clearing a grain the store no longer holds succeeds, and the activation
 /// stays.
 pub async fn clearing_cleared_grains_again_replies<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(3));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(3));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(3));
@@ -297,7 +298,7 @@ pub async fn clearing_cleared_grains_again_replies<B: Binding + SpawnLocal>(bind
 /// A turn that saves after a clear stores the grain again, as a new one.
 pub async fn saves_after_a_clear_store_the_grain_again<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, Some(Duration::from_millis(50)));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(3)).await, Ok(3));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(3));
     assert_eq!(stored(client, 1).await, None);
@@ -317,7 +318,7 @@ pub async fn clears_supersede_deferred_turns<B: Binding + SpawnLocal>(binding: B
         counters(None, 10, Some(Duration::from_millis(50))),
         HostConfig::default(),
     );
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
@@ -337,7 +338,7 @@ pub async fn deferred_turns_after_a_clear_store_the_grain_again<B: Binding + Spa
     binding: B,
 ) {
     let (silo, running) = drainable(binding);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Erase).await, Ok(1));
     assert_eq!(
@@ -352,7 +353,7 @@ pub async fn deferred_turns_after_a_clear_store_the_grain_again<B: Binding + Spa
 /// A clear the store refuses is reported as a failed save is: its caller
 /// gets no reply, the activation ends, and the store keeps the grain.
 pub async fn failed_clears_are_reported_like_failed_saves<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     assert_eq!(
         ask::<B, CounterApi, _>(client, UNCLEARABLE, Add(1)).await,
         Ok(1)

@@ -116,8 +116,8 @@ fn searching_dock<H: Harness>(
         (Some(saves), (None, hold), None, lookups, None),
     );
     Dock {
-        left: Client::new(left),
-        right: Client::new(right),
+        left: Client::new(&left),
+        right: Client::new(&right),
         running,
         entering,
         release,

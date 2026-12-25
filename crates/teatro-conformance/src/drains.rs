@@ -553,7 +553,7 @@ impl<B: Binding + SpawnLocal> Port<B> {
         let config = HostConfig::default;
         let pool = PoolConfig::builder().members(NonZeroUsize::MIN).build();
         let (shore, ashore) = B::Channels::channel(Capacity::Unbounded);
-        let silo: &'static Quay<B> = Box::leak(Box::new(Quay {
+        let silo = Quay {
             binding,
             config: SiloConfig::builder()
                 .response_timeout(RESPONSE_TIMEOUT)
@@ -569,11 +569,11 @@ impl<B: Binding + SpawnLocal> Port<B> {
             buoys: local::host_virtual::<Buoy, _>(&mut boot, config()),
             store: local::pin_all(&mut boot, config(), MemoryStore::default()),
             shore,
-        }));
+        };
         let running = started(boot.start(silo));
         let (telling, begun) = B::Channels::channel(Capacity::Unbounded);
         Self {
-            client: Client::new(silo),
+            client: running.client(),
             running,
             telling,
             begun,
@@ -853,7 +853,7 @@ pub async fn idle_silos_drain_cleanly<H: Harness>(binding: H::Binding) {
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let first = 700;
     for key in first..first + REMINDERS {
@@ -902,7 +902,7 @@ async fn outbound_with<H: Harness>(
     let role = Role::Host;
     let ((left, right, third), running) =
         watched_draining::<H>(binding.clone(), role, config, tuning, gates);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     claim_as(client, RIGHT, AWAY).await;
     (client.clone(), running, right, third)
 }
@@ -1092,7 +1092,7 @@ pub async fn drains_return_although_an_activator_was_busy_as_a_grain_retired<H: 
         tuning,
         (None, (None, None), None, None, Some(spawns)),
     );
-    let right = &Client::new(right);
+    let right = &Client::new(&right);
     assert_eq!(ask::<_, CounterApi, _>(right, 740, Add(1)).await, Ok(1));
     let _spawner_gone = <H::Binding as Binding>::Channels::try_send(&holds, ());
     let ids: Vec<_> = (741..750).map(GrainId::<CounterApi>::new).collect();
@@ -1208,7 +1208,7 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
     let gates = (None, None, Some(spawns), None, None);
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding, Role::Host, config, tuning, gates);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     claim_as(client, RIGHT, AWAY).await;
     assert_eq!(ask::<_, CounterApi, _>(client, NEAR, Add(3)).await, Ok(3));
     // The silo learns where the counter lives while its spawner is free.
@@ -1217,7 +1217,7 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
         unreachable!("no frame left");
     };
     let _sender_gone = <H::Binding as Binding>::Channels::try_send(&learnt, Ok(None));
-    hold_the_spawner(left, &holds, &mut held).await;
+    hold_the_spawner(&left, &holds, &mut held).await;
     survey(client).await;
     let mut drain = pin!(running.drain(DrainConfig::default()));
     let leaves = pin!(async {
@@ -1362,9 +1362,9 @@ pub async fn drains_wait_for_replies_the_spawner_had_no_room_for<H: Harness>(bin
     let gates = (Some(saves), None, Some(spawns), None, None);
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding, Role::Host, config, tuning, gates);
-    assert_eq!(count(&Client::new(left), HELD).await, Ok(0));
-    hold_the_spawner(left, &holds, &mut held).await;
-    from_right(left, add_one(HELD, FrameKind::Call(9))).await;
+    assert_eq!(count(&Client::new(&left), HELD).await, Ok(0));
+    hold_the_spawner(&left, &holds, &mut held).await;
+    from_right(&left, add_one(HELD, FrameKind::Call(9))).await;
     let turn = <H::Binding as Binding>::Channels::recv(&mut saving).await;
     assert_eq!(turn, Some(HELD), "the call never ran");
     let mut drain = pin!(running.drain(DrainConfig::default()));
@@ -1505,7 +1505,7 @@ pub async fn drains_past_their_window_keep_the_claims_of_running_turns<H: Harnes
 ) {
     let (lease, renew_every) = LONG_LEASE;
     let ((left, silo, running), _gate) = leased_cluster::<H>(&binding, lease, renew_every).await;
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     assert_eq!(count(right, RETIRED).await, Ok(0));
     let busy = Busy { duration: lease };
     let grain = GrainId::<CounterApi>::new(HELD);
@@ -1530,8 +1530,8 @@ pub async fn drains_past_their_window_withdraw_what_they_advertise<H: Harness>(
     let (lease, renew_every) = LONG_LEASE;
     let ((left, silo, running), (mut entering, _release)) =
         leased_cluster::<H>(&binding, lease, renew_every).await;
-    let left = &Client::new(left);
-    let _held = held_turn(&binding, &Client::new(silo), &mut entering).await;
+    let left = &Client::new(&left);
+    let _held = held_turn(&binding, &Client::new(&silo), &mut entering).await;
     let counters = Fingerprint::interface::<CounterApi>();
     let before = directory(left, Advertises(RIGHT, counters)).await;
     assert_eq!(before, Ok(Some(Hosting::Open)));
@@ -1554,7 +1554,7 @@ pub async fn grains_whose_turn_outlasts_a_drain_move_once_their_claim_lapsed<H: 
     let (lease, renew_every) = SHORT_LEASE;
     let ((left, silo, running), (mut entering, release)) =
         leased_cluster::<H>(&binding, lease, renew_every).await;
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     let held = held_turn(&binding, right, &mut entering).await;
     let drained = running.drain(OUTLASTED).await;
     assert!(drained.cut_short, "the drain ended {drained:?}");
@@ -1578,7 +1578,7 @@ pub async fn drains_past_their_window_fence_without_their_directory<H: Harness>(
     let (lease, renew_every) = SHORT_LEASE;
     let ((left, silo, running), (mut entering, release)) =
         leased_cluster::<H>(&binding, lease, renew_every).await;
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     let held = held_turn(&binding, right, &mut entering).await;
     let started = binding.now();
     let hanging = async {
@@ -1608,7 +1608,7 @@ pub async fn drains_past_their_window_fence_without_their_directory<H: Harness>(
 pub async fn drains_after_one_that_a_turn_outlasted_wait_for_it<H: Harness>(binding: H::Binding) {
     let (lease, renew_every) = LONG_LEASE;
     let ((left, silo, running), _gate) = leased_cluster::<H>(&binding, lease, renew_every).await;
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     let busy = Busy { duration: lease };
     let grain = GrainId::<CounterApi>::new(HELD);
     assert!(right.post_local(&grain, busy).await.is_ok());
@@ -1643,7 +1643,7 @@ async fn sent_to_the_last_host<H: Harness, T>(
         tuning,
         (Some(saves), (None, None), None, None, None),
     );
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let noted = ask::<_, CounterApi, _>(client, HELD, Note { n: 1 }).await;
     assert_eq!(noted, Ok(1));
     join(running.drain(DrainConfig::default()), async {
@@ -1711,7 +1711,7 @@ async fn drained_while_retiring<H: Harness>(
         tuning,
         (Some(saves), (None, None), None, None, None),
     );
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let noted = ask::<_, CounterApi, _>(client, HELD, Note { n: 1 }).await;
     assert_eq!(noted, Ok(1));
     let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
@@ -1823,7 +1823,7 @@ async fn sent_to_the_last_host_from_afar<H: Harness>(
         SAVING_LATER,
         (Some(saves), (None, None), None, None, None),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(binding, left).await;
     let send = async || send(left, right).await;
     drained_while_held_retires(binding, right, &running, gated, send).await
@@ -1924,7 +1924,7 @@ pub async fn calls_into_for_a_retiring_grain_run_on_its_next_silo<H: Harness>(bi
         Some(saves),
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,
@@ -1994,7 +1994,7 @@ async fn outcome_waits_out_a_drain<H: Harness>(
     let gates = (None, None, None, None, None);
     let ((left, mut right, mut third), _running) =
         watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let (interface, key) = (Fingerprint::interface::<DockApi>(), counter_key(740));
     let claim = Claim::new(interface, key.clone(), ClaimNumber(1));
     let claimed = directory_as(client, RIGHT, claim).await;
@@ -2008,7 +2008,7 @@ async fn outcome_waits_out_a_drain<H: Harness>(
         wanted,
         context: Vec::new(),
     });
-    from_right(left, asked).await;
+    from_right(&left, asked).await;
     let Some(declined) = next_of::<H::Binding>(&mut right, FrameKind::Outcome).await else {
         unreachable!("no outcome left");
     };
@@ -2080,7 +2080,7 @@ async fn declined_by_the_last_host<H: Harness, T>(
     let gates = (call.then_some(saves), None, None, None, None);
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding.clone(), Role::Host, config, tuning, gates);
-    let (ref left, key) = (Client::new(left), counter_key(HELD));
+    let (ref left, key) = (Client::new(&left), counter_key(HELD));
     if call {
         let noted = ask::<_, CounterApi, _>(left, HELD, Note { n: 1 }).await;
         assert_eq!(noted, Ok(1));
@@ -2201,7 +2201,7 @@ async fn acknowledged_while_draining<H: Harness>(
     let (interface, key) = (Fingerprint::interface::<DockApi>(), counter_key(740));
     if reminders != Reminders::Nowhere {
         let claim = Claim::new(interface, key.clone(), ClaimNumber(1));
-        let claimed = directory_as(&Client::new(left), RIGHT, claim).await;
+        let claimed = directory_as(&Client::new(&left), RIGHT, claim).await;
         assert_eq!(claimed, Ok(Ok(())));
     }
     let mut firing = add_one(HELD, FrameKind::Send);
@@ -2213,7 +2213,7 @@ async fn acknowledged_while_draining<H: Harness>(
         wanted: Wanted::Acknowledgement,
         context: Vec::new(),
     });
-    from_right(left, firing).await;
+    from_right(&left, firing).await;
     let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
     assert_eq!(saving, Some(HELD), "the firing's turn never saved");
     let (drained, started) = join(running.drain(DrainConfig::default()), async {
@@ -2224,7 +2224,7 @@ async fn acknowledged_while_draining<H: Harness>(
                 unreachable!("the acknowledgement never left");
             };
             let answer = if reminders == Reminders::Leaving {
-                lets_go(&Client::new(left), interface, key).await;
+                lets_go(&Client::new(&left), interface, key).await;
                 Err(Declined::Fenced(Duration::from_millis(1)))
             } else {
                 Ok(None)
@@ -2303,7 +2303,7 @@ async fn looked_up_under_a_fence<H: Harness>(
         tuning,
         (Some(saves), (None, None), None, Some(lookups), None),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let there = ask::<_, CounterApi, _>(left, LOOKED_UP, Add(4)).await;
     assert_eq!(there, Ok(4));
     let noted = ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await;

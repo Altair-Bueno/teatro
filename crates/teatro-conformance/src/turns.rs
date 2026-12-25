@@ -17,6 +17,7 @@ use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
+use teatro_silo::Held;
 use teatro_silo::Loss;
 use teatro_silo::Silo as _;
 use teatro_silo::SpawnLocal;
@@ -47,7 +48,7 @@ use crate::told;
 /// Read turns run alongside each other.
 pub async fn reads_interleave<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(count(client, 1).await, Ok(0));
     let slow = ask::<B, CounterApi, _>(
         client,
@@ -75,10 +76,11 @@ pub async fn reads_interleave<B: Binding + SpawnLocal>(binding: B) {
 /// alongside the reads that joined it, and a write waits for all of them.
 pub async fn reads_join_a_batch_until_a_write<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(count(client, 1).await, Ok(0));
+    let binding = silo.binding();
     let slow = |after, duration| async move {
-        silo.binding().sleep(Duration::from_millis(after)).await;
+        binding.sleep(Duration::from_millis(after)).await;
         let duration = Duration::from_millis(duration);
         ask::<B, CounterApi, _>(client, 1, Slow { duration }).await
     };
@@ -104,7 +106,7 @@ pub async fn reads_join_a_batch_until_a_write<B: Binding + SpawnLocal>(binding: 
 /// A grain pinned for every key knows in each read turn which grain it is
 /// asked as, whatever the turns running alongside.
 pub async fn overlapping_reads_know_their_grain<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     let name = |key, after| {
         ask::<B, EchoApi, _>(
             client,
@@ -134,7 +136,7 @@ pub(crate) async fn recv_within<B: Binding, T: 'static>(
 /// The next request a member of `silo`'s pool reports it started, within
 /// the response timeout.
 pub(crate) async fn next_start<B: Binding>(
-    silo: &'static Kit<B>,
+    silo: &Held<Kit<B>>,
     starts: &mut <B::Channels as Channels>::Receiver<usize>,
 ) -> usize {
     let started = recv_within(silo.binding(), starts, RESPONSE_TIMEOUT).await;
@@ -150,7 +152,7 @@ pub(crate) async fn next_start<B: Binding>(
 /// the next request without starting again.
 pub async fn pools_take_one_request_per_member<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let (started, mut starts) = B::Channels::channel::<usize>(Capacity::Unbounded);
     let mut releases = Vec::new();
     let waits = (0..=MEMBERS.get())
@@ -164,7 +166,7 @@ pub async fn pools_take_one_request_per_member<B: Binding + SpawnLocal>(binding:
     let steer = async {
         let mut running = Vec::new();
         for _ in 0..MEMBERS.get() {
-            running.push(next_start(silo, &mut starts).await);
+            running.push(next_start(&silo, &mut starts).await);
         }
         silo.binding().sleep(SETTLE).await;
         assert!(
@@ -172,7 +174,7 @@ pub async fn pools_take_one_request_per_member<B: Binding + SpawnLocal>(binding:
             "a request started while every member was busy"
         );
         let _released = B::Channels::try_send(&releases[running[0]], ());
-        let last = next_start(silo, &mut starts).await;
+        let last = next_start(&silo, &mut starts).await;
         assert!(!running.contains(&last), "a request started twice");
         for request in running.iter().skip(1).chain([&last]) {
             let _released = B::Channels::try_send(&releases[*request], ());
@@ -189,7 +191,7 @@ pub async fn pools_take_one_request_per_member<B: Binding + SpawnLocal>(binding:
 /// A member whose turn fails answers no reply and stays in its pool, with
 /// what it holds.
 pub async fn pool_members_outlast_failed_turns<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     assert_eq!(
         ask::<B, PoolApi, _>(client, POOL, Refuse).await,
         Err(CallError::NoReply)
@@ -205,7 +207,7 @@ pub async fn pool_members_outlast_failed_turns<B: Binding + SpawnLocal>(binding:
 /// which no turn ran, and leaves its place free, so the next request starts
 /// another.
 pub async fn pools_start_members_again_after_failed_starts<B: Binding + SpawnLocal>(binding: B) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     let ping = || ask::<B, FlakyPoolApi, _>(client, POOL, Ping);
     for _ in 0..=MEMBERS.get() {
         assert_eq!(ping().await, Err(CallError::Refused(Refusal::Other)));
@@ -220,7 +222,7 @@ pub async fn lone_silos_hear_of_messages_no_pool_member_started_for<B: Binding +
     binding: B,
 ) {
     let (silo, mut hearing) = lone_hearing(binding);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let pool = GrainId::<FlakyPoolApi>::new(POOL);
     assert!(client.post_local(&pool, Ping).await.is_ok());
     let lost = told(silo.binding(), &mut hearing).await;

@@ -45,7 +45,7 @@ use super::CounterApi;
 use super::FULL;
 use super::HELD;
 use super::Harness;
-use super::Held;
+use super::HeldSend;
 use super::Holding;
 use super::Kind;
 use super::Kit;
@@ -174,8 +174,8 @@ impl<B: Binding + SpawnLocal + Clone> Full<B> {
             (Some(saves), (None, None), Some(steer), None, None),
         );
         let mut full = Self {
-            left: Client::new(left),
-            right: Client::new(right),
+            left: Client::new(&left),
+            right: Client::new(&right),
             running,
             seen,
             release,
@@ -383,7 +383,7 @@ pub async fn grains_that_call_each_other_while_full_go_on_after_their_deadline<H
         None,
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     for (near, far, back) in [(131, 132, false), (133, 134, true)] {
         assert_eq!(count(left, near).await, Ok(0));
         assert_eq!(count(right, far).await, Ok(0));
@@ -538,7 +538,7 @@ async fn wired<H: Harness>(
 ) {
     let gates = (None, None, None, None, None);
     let (left, right, third) = watched_as::<H>(binding.clone(), role, config, Tuning::LOOSE, gates);
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     claim_as(left, RIGHT, key).await;
     (left.clone(), right, third)
 }
@@ -751,7 +751,7 @@ pub async fn waiting_calls_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
         let gates = (Some(saves), None, None, None, None);
         let (left, mut right, _third) =
             watched_as::<H>(binding.clone(), Role::Host, offering(1), TIGHT, gates);
-        let left = &Client::new(left);
+        let left = &Client::new(&left);
         claim_as(left, RIGHT, HELD).await;
         let asked = all_ask(left, HELD, 1);
         let playing = async {
@@ -927,7 +927,7 @@ impl<B: Binding + SpawnLocal + Clone> SentOn<B> {
             (None, (None, hold), None, None, None),
             (Some(to_third), None, |_| {}),
         );
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(binding, left).await;
         assert_eq!(count(left, key).await, Ok(0));
         let moved = eventually(binding, || async {
@@ -1071,7 +1071,7 @@ pub async fn drains_wait_for_offers_whose_receipt_is_late<H: Harness>(binding: H
 }
 
 /// The next request that a link of a silo holds.
-async fn reaches_link<B: Binding>(binding: &B, held: &mut Receiver<B, Held<B>>) -> Held<B> {
+async fn reaches_link<B: Binding>(binding: &B, held: &mut Receiver<B, HeldSend<B>>) -> HeldSend<B> {
     let Some(held) = in_time(binding, "a request", B::Channels::recv(held)).await else {
         unreachable!("the silo outlives the scenario");
     };
@@ -1079,7 +1079,7 @@ async fn reaches_link<B: Binding>(binding: &B, held: &mut Receiver<B, Held<B>>) 
 }
 
 /// Whether the link that holds `held` takes it.
-fn decided<B: Binding>(held: &Held<B>, taken: bool) {
+fn decided<B: Binding>(held: &HeldSend<B>, taken: bool) {
     assert!(B::Channels::try_send(&held.decide, taken).is_ok());
 }
 
@@ -1156,7 +1156,7 @@ pub async fn offers_a_link_refuses_keep_their_place<H: Harness>(binding: H::Bind
 struct Own<B: Binding> {
     binding: B,
     on: SentOn<B>,
-    held: Receiver<B, Held<B>>,
+    held: Receiver<B, HeldSend<B>>,
     key: u32,
     other: u32,
 }
@@ -1188,12 +1188,12 @@ impl<B: Binding + SpawnLocal + Clone> Own<B> {
     }
 
     /// The next request the link is handed.
-    async fn offer(&mut self) -> Held<B> {
+    async fn offer(&mut self) -> HeldSend<B> {
         reaches_link(&self.binding, &mut self.held).await
     }
 
     /// The link takes `offer`, and its grain answers `value`.
-    async fn serve(&mut self, offer: &Held<B>, value: u32) {
+    async fn serve(&mut self, offer: &HeldSend<B>, value: u32) {
         decided(offer, true);
         let came = comes(&self.binding, &mut self.on.third).await;
         let frame = told::<B>(came, Ok(()));
@@ -1217,7 +1217,7 @@ impl<B: Binding + SpawnLocal + Clone> Own<B> {
     }
 
     /// The first call comes back from the full counter, and is offered again.
-    async fn comes_back(&mut self) -> Held<B> {
+    async fn comes_back(&mut self) -> HeldSend<B> {
         decided(&self.offer().await, true);
         let came = comes(&self.binding, &mut self.on.third).await;
         told::<B>(came, Err(Declined::Full));

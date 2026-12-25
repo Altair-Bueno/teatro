@@ -55,6 +55,7 @@ use teatro_silo::Channels as _;
 use teatro_silo::Client;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -140,6 +141,7 @@ impl<B: Binding> fmt::Debug for Mortal<B> {
 
 impl<B: Binding> Binding for Mortal<B> {
     type Channels = B::Channels;
+    type Handles = B::Handles;
     type Sleep = B::Sleep;
 
     fn now(&self) -> Duration {
@@ -393,8 +395,8 @@ impl<B: Binding> Silo for Office<B> {
         self.codec.as_ref()
     }
 
-    fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
-        self.tell(KEY, Event::Lost(lost.loss, lost.position));
+    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+        silo.tell(KEY, Event::Lost(lost.loss, lost.position));
     }
 }
 
@@ -520,7 +522,7 @@ impl Terms {
 
 /// A silo of a scenario, which ends once this is dropped.
 struct Life<B: Binding> {
-    silo: &'static Office<B>,
+    silo: Held<Office<B>>,
     client: Client<Office<B>>,
     running: Running<Office<B>>,
     /// Each value sent has the silo miss one reply from another silo.
@@ -584,7 +586,7 @@ type Given = (Loss, Option<u64>);
 /// What the silos of a scenario share, and what the test hears of them.
 struct Books<B: Binding> {
     reading: Reading<B>,
-    keeper: &'static Office<B>,
+    keeper: Held<Office<B>>,
     /// Keeps the keeper running.
     _kept: Life<B>,
     storing: Sender<B, Storing>,
@@ -612,7 +614,7 @@ async fn live<B: Binding>(
 /// Hand every frame arriving on `frames` to `silo`, but the replies it is to
 /// miss.
 fn read<B: Binding + SpawnLocal>(
-    silo: &'static Office<B>,
+    silo: &Held<Office<B>>,
     frames: KitInbox<B>,
     mut deaf: Receiver<B, ()>,
 ) {
@@ -655,7 +657,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             hushed,
         };
         let claims = KitClaims::new(super::claiming().renew_every);
-        let keeper: &'static Office<B> = Box::leak(Box::new(Office {
+        let keeper = Office {
             binding: binding_of,
             config: SiloConfig::default(),
             spawner: Host::nothing(),
@@ -669,7 +671,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             codec: None,
             events: events.clone(),
             paused: pausing.clone(),
-        }));
+        };
         let (deaf, _) = B::Channels::channel(Capacity::ONE);
         let Ok(kept) = begin(&binding, keeper, boot, executor, deaf) else {
             unreachable!("the keeper starts");
@@ -683,7 +685,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
                 paused,
                 orders,
             },
-            keeper,
+            keeper: kept.silo.clone(),
             _kept: kept,
             storing,
             replace,
@@ -736,7 +738,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             Ledgers::Hosted => local::host_virtual::<Ledger, _>(&mut boot, hosting),
             Ledgers::Reached => local::host_remote::<LedgerApi, _>(&mut boot, hosting),
         };
-        let silo: &'static Office<B> = Box::leak(Box::new(Office {
+        let silo = Office {
             binding,
             config: SiloConfig::builder()
                 .response_timeout(terms.patience)
@@ -757,12 +759,12 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             codec: (terms.setup != Setup::Codeless).then_some(codec),
             events: self.events.clone(),
             paused: self.paused.clone(),
-        }));
+        };
         let (deaf, misses) = B::Channels::channel(Capacity::ONE);
         let life = begin(&self.reading.binding, silo, boot, executor, deaf)?;
         let mine = self.inboxes.iter().position(|(peer, _)| *peer == me);
         if let Some(mine) = mine {
-            read(silo, self.inboxes.swap_remove(mine).1, misses);
+            read(&life.silo, self.inboxes.swap_remove(mine).1, misses);
         }
         Ok(life)
     }
@@ -781,7 +783,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             after: None,
             limit: NonZeroUsize::MAX,
         };
-        let Ok(asked) = Client::new(self.keeper).request_local(&log, lines).await else {
+        let Ok(asked) = Client::new(&self.keeper).request_local(&log, lines).await else {
             unreachable!("the log has room");
         };
         let Ok(page) = asked.reply().await else {
@@ -811,7 +813,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             loop {
                 let key = KEY.to_le_bytes().to_vec();
                 let locate = Locate::new(interface, LedgerApi::VERSION, key);
-                let client = Client::new(self.keeper);
+                let client = Client::new(&self.keeper);
                 let asked = client.request_local(&claims, locate);
                 let Ok(asked) = asked.await else {
                     unreachable!("the directory has room");
@@ -890,7 +892,7 @@ fn mortal<B: Binding + Clone>(binding: &B, wall: Option<Duration>) -> (Mortal<B>
 /// Start `silo`, whose tasks run on `binding` until its life ends.
 fn begin<B: Binding + SpawnLocal>(
     binding: &B,
-    silo: &'static Office<B>,
+    silo: Office<B>,
     boot: Boot<Office<B>>,
     executor: Executor<B>,
     deaf: Sender<B, ()>,
@@ -901,8 +903,8 @@ fn begin<B: Binding + SpawnLocal>(
     let living: LocalTask = Box::pin(live::<B>(executor.tasks, until, ending));
     assert!(binding.spawn_local(living).is_ok());
     Ok(Life {
-        silo,
-        client: Client::new(silo),
+        silo: running.handle(),
+        client: running.client(),
         running,
         deaf,
         alive,

@@ -17,6 +17,7 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
 use teatro_silo::Silo as _;
@@ -66,7 +67,7 @@ pub(crate) fn counters(
 
 /// A silo whose counters never retire and defer up to ten turns, with the
 /// handle that drains it.
-pub(crate) fn drainable<B: Binding + SpawnLocal>(binding: B) -> (&'static Kit<B>, Running<Kit<B>>) {
+pub(crate) fn drainable<B: Binding + SpawnLocal>(binding: B) -> (Held<Kit<B>>, Running<Kit<B>>) {
     Kit::running(binding, counters(None, 10, None), HostConfig::default())
 }
 
@@ -75,7 +76,7 @@ pub(crate) fn drainable<B: Binding + SpawnLocal>(binding: B) -> (&'static Kit<B>
 /// activations save theirs.
 pub async fn drains_report_failed_final_saves<H: Harness>(binding: H::Binding) {
     let (silo, running) = drainable(binding);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(
         ask::<_, CounterApi, _>(client, CONFLICTING, Note { n: 1 }).await,
         Ok(1)
@@ -129,7 +130,7 @@ pub(crate) async fn refused_during_a_drain<H: Harness>(
         Some(gate),
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(count(right, key).await, Ok(0));
     for n in 1..=notes {
@@ -223,7 +224,7 @@ pub async fn drains_do_not_report_refused_turns_without_deferred_ones<H: Harness
 /// reached.
 pub async fn draining_saves_deferred_turns<B: Binding + SpawnLocal>(binding: B) {
     let (silo, running) = drainable(binding);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
         Ok(2)
@@ -236,7 +237,7 @@ pub async fn draining_saves_deferred_turns<B: Binding + SpawnLocal>(binding: B) 
 /// Requests queued when draining starts are all handled.
 pub async fn draining_handles_queued_requests<B: Binding + SpawnLocal>(binding: B) {
     let (silo, running) = drainable(binding);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(count(client, 1).await, Ok(0));
     let (busy, (added, ())) = join(
         ask::<B, CounterApi, _>(
@@ -266,7 +267,7 @@ pub async fn draining_handles_queued_requests<B: Binding + SpawnLocal>(binding: 
 /// Draining waits for a turn outlasting the response timeout.
 pub async fn draining_outlasts_the_response_timeout<B: Binding + SpawnLocal>(binding: B) {
     let (silo, running) = drainable(binding);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Note { n: 3 }).await,
         Ok(3)
@@ -286,7 +287,7 @@ pub async fn draining_outlasts_the_response_timeout<B: Binding + SpawnLocal>(bin
 /// A drained silo starts no activation and hands requests back.
 pub async fn drained_grains_refuse_requests<B: Binding + SpawnLocal>(binding: B) {
     let (silo, running) = drainable(binding);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 1, Add(1)).await, Ok(1));
     drain_fully(&running).await;
     assert_eq!(
@@ -312,7 +313,7 @@ pub async fn draining_twice_returns<B: Binding + SpawnLocal>(binding: B) {
 /// for the activation to end.
 pub async fn draining_after_an_abandoned_drain_waits<B: Binding + SpawnLocal>(binding: B) {
     let (silo, running) = drainable(binding);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Note { n: 2 }).await,
         Ok(2)

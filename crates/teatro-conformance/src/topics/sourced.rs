@@ -26,6 +26,7 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::DrainConfig;
 use teatro_silo::HandedOut;
+use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::MemoryStores;
 use teatro_silo::NotStarted;
@@ -66,6 +67,7 @@ use crate::directory;
 use crate::drain_fully;
 use crate::ended_within;
 use crate::eventually;
+use crate::kit::silo::kit_config;
 use crate::sourced_cluster;
 use crate::tick;
 
@@ -98,7 +100,7 @@ type Items<B> = <<B as Binding>::Channels as Channels>::Receiver<(u32, u32)>;
 
 /// Hand `item` of `stream` out from `silo` to the counters listening.
 fn hand_out<B: Binding + SpawnLocal>(
-    silo: &'static Kit<B>,
+    silo: &Held<Kit<B>>,
     stream: u32,
     item: u32,
 ) -> impl Future<Output = HandedOut> {
@@ -175,7 +177,7 @@ async fn cutting<B: Binding>(
 /// Hand `item` of `stream` out from `silo` until it is done, a few times.
 async fn done_in_the_end<B: Binding + SpawnLocal>(
     binding: &B,
-    silo: &'static Kit<B>,
+    silo: &Held<Kit<B>>,
     stream: u32,
     item: u32,
 ) -> bool {
@@ -199,7 +201,7 @@ pub async fn sourced_items_are_done_once_every_subscriber_answered<H: Harness>(
     binding: H::Binding,
 ) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, (None, None));
-    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+    let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
     advertised(&binding, left).await;
     listen(left, NEAR, STREAM).await;
     listen(right, FAR, STREAM).await;
@@ -207,7 +209,7 @@ pub async fn sourced_items_are_done_once_every_subscriber_answered<H: Harness>(
     tick(right, STREAM, 4).await;
     assert_eq!(kept::<H::Binding>(&mut cluster.items), Some((STREAM, 4)));
 
-    let mut handing = pin!(hand_out(cluster.left, STREAM, 4));
+    let mut handing = pin!(hand_out(&cluster.left, STREAM, 4));
     let others = pin!(eventually(&binding, || async {
         (count(left, NEAR).await, count(right, FAR).await) == (Ok(4), Ok(4))
     }));
@@ -252,7 +254,7 @@ pub async fn sourced_items_of_a_silo_that_crashes_reach_every_subscriber<H: Harn
     );
     let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, holds);
     let scenario = async {
-        let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+        let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
         advertised(&binding, left).await;
         kept_on_right(left, right).await;
         listen(left, NEAR, STREAM).await;
@@ -261,7 +263,7 @@ pub async fn sourced_items_of_a_silo_that_crashes_reach_every_subscriber<H: Harn
         assert_eq!(kept::<H::Binding>(&mut cluster.items), Some((STREAM, 4)));
 
         {
-            let handing = pin!(hand_out(cluster.right, STREAM, 4));
+            let handing = pin!(hand_out(&cluster.right, STREAM, 4));
             let others = pin!(eventually(&binding, || async {
                 (count(left, NEAR).await, count(right, FAR).await) == (Ok(4), Ok(4))
             }));
@@ -275,7 +277,7 @@ pub async fn sourced_items_of_a_silo_that_crashes_reach_every_subscriber<H: Harn
         assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
 
         let (done, opened) = join(
-            done_in_the_end(&binding, cluster.left, STREAM, 4),
+            done_in_the_end(&binding, &cluster.left, STREAM, 4),
             ask::<_, CounterApi, _>(left, RELUCTANT, Add(OPENED)),
         )
         .await;
@@ -315,14 +317,14 @@ pub async fn sourced_items_wait_for_a_subscriber_whose_silo_crashes<H: Harness>(
     );
     let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, holds);
     let scenario = async {
-        let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+        let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
         advertised(&binding, left).await;
         listen(left, NEAR, STREAM).await;
         listen(right, FAR, STREAM).await;
 
         let lost = <H::Binding as Binding>::Channels::try_send(&cut, true);
         assert!(lost.is_ok(), "the links stopped holding frames");
-        let mut handing = pin!(hand_out(cluster.left, STREAM, 4));
+        let mut handing = pin!(hand_out(&cluster.left, STREAM, 4));
         let early = ended_within(&binding, RESPONSE_TIMEOUT * 2, handing.as_mut()).await;
         assert_eq!(early, None, "done although a subscriber is out of reach");
         assert_eq!(count(left, NEAR).await, Ok(4));
@@ -346,7 +348,7 @@ pub async fn sourced_items_are_done_while_a_subscribers_silo_drains<H: Harness>(
     binding: H::Binding,
 ) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+    let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
     advertised(&binding, left).await;
     listen(left, NEAR, STREAM).await;
     listen(right, FAR, STREAM).await;
@@ -359,7 +361,7 @@ pub async fn sourced_items_are_done_while_a_subscribers_silo_drains<H: Harness>(
     assert!(posted.is_ok(), "the message was refused");
 
     let (done, ()) = join(
-        hand_out(cluster.left, STREAM, 4),
+        hand_out(&cluster.left, STREAM, 4),
         drain_fully(&cluster.running),
     )
     .await;
@@ -384,7 +386,7 @@ pub async fn sourced_items_wait_for_the_silo_keeping_their_subscribers<H: Harnes
     let holds = (Some(Holding::InTurn(hold, true)), None);
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, holds);
     let scenario = async {
-        let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+        let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
         advertised(&binding, left).await;
         kept_on_right(left, right).await;
         listen(left, NEAR, STREAM).await;
@@ -393,7 +395,7 @@ pub async fn sourced_items_wait_for_the_silo_keeping_their_subscribers<H: Harnes
 
         let lost = <H::Binding as Binding>::Channels::try_send(&cut, true);
         assert!(lost.is_ok(), "the link stopped holding frames");
-        assert_eq!(hand_out(cluster.left, STREAM, 4).await, HandedOut::Again);
+        assert_eq!(hand_out(&cluster.left, STREAM, 4).await, HandedOut::Again);
         let reported = <H::Binding as Binding>::Channels::try_recv(&mut cluster.reports);
         assert!(reported.is_none(), "reported {reported:?}");
         assert_eq!(count(left, NEAR).await, Ok(0));
@@ -403,7 +405,7 @@ pub async fn sourced_items_wait_for_the_silo_keeping_their_subscribers<H: Harnes
         let _drained = cluster.running.drain(DrainConfig::default()).await;
         let mended = <H::Binding as Binding>::Channels::try_send(&cut, false);
         assert!(mended.is_ok(), "the link stopped holding frames");
-        assert!(done_in_the_end(&binding, cluster.left, STREAM, 4).await);
+        assert!(done_in_the_end(&binding, &cluster.left, STREAM, 4).await);
         assert_eq!(count(left, NEAR).await, Ok(4));
         assert_eq!(count(left, FAR).await, Ok(4));
     };
@@ -423,7 +425,7 @@ pub async fn sourced_items_a_fence_refuses_are_reported<H: Harness>(binding: H::
         ..Tuning::LOOSE
     };
     let mut cluster = sourced_cluster::<H>(binding.clone(), tuning, (None, None));
-    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+    let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
     advertised(&binding, left).await;
     listen(left, NEAR, STREAM).await;
     listen(right, FAR, STREAM).await;
@@ -436,7 +438,7 @@ pub async fn sourced_items_a_fence_refuses_are_reported<H: Harness>(binding: H::
     assert!(posted.is_ok(), "the message was refused");
 
     cluster.running.fencer().fence_within(LAPSES_LATE);
-    assert_eq!(hand_out(cluster.left, STREAM, 4).await, HandedOut::Done);
+    assert_eq!(hand_out(&cluster.left, STREAM, 4).await, HandedOut::Done);
     assert_eq!(count(left, NEAR).await, Ok(4));
     let sends = given_up_sends::<H::Binding>(&mut cluster.reports);
     assert_eq!(sends, 1, "who missed the item was not reported once");
@@ -453,17 +455,17 @@ pub async fn sourced_items_a_fenced_silo_hands_out_wait_for_another<H: Harness>(
     binding: H::Binding,
 ) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+    let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
     advertised(&binding, left).await;
     listen(left, NEAR, STREAM).await;
     listen(right, FAR, STREAM).await;
 
     cluster.running.fencer().fence_within(LAPSES_LATE);
-    assert_eq!(hand_out(cluster.right, STREAM, 4).await, HandedOut::Again);
+    assert_eq!(hand_out(&cluster.right, STREAM, 4).await, HandedOut::Again);
     assert_eq!(given_up_sends::<H::Binding>(&mut cluster.reports), 0);
     assert_eq!(count(left, NEAR).await, Ok(0));
 
-    assert!(done_in_the_end(&binding, cluster.left, STREAM, 4).await);
+    assert!(done_in_the_end(&binding, &cluster.left, STREAM, 4).await);
     assert_eq!(count(left, NEAR).await, Ok(4));
     assert_eq!(count(left, FAR).await, Ok(4));
     assert_eq!(given_up_sends::<H::Binding>(&mut cluster.reports), 0);
@@ -481,19 +483,19 @@ pub async fn sourced_items_wait_out_a_fence_on_their_subscribers_silo<H: Harness
     binding: H::Binding,
 ) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+    let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
     advertised(&binding, left).await;
     kept_on_right(left, right).await;
     listen(left, NEAR, STREAM).await;
 
     let window = RESPONSE_TIMEOUT * 2;
     cluster.running.fencer().fence_within(window);
-    assert_eq!(hand_out(cluster.left, STREAM, 4).await, HandedOut::Again);
+    assert_eq!(hand_out(&cluster.left, STREAM, 4).await, HandedOut::Again);
     assert_eq!(given_up_sends::<H::Binding>(&mut cluster.reports), 0);
     assert_eq!(count(left, NEAR).await, Ok(0));
 
     binding.sleep(window).await;
-    assert!(done_in_the_end(&binding, cluster.left, STREAM, 4).await);
+    assert!(done_in_the_end(&binding, &cluster.left, STREAM, 4).await);
     assert_eq!(count(left, NEAR).await, Ok(4));
     assert_eq!(count(left, FAR).await, Ok(4));
     assert_eq!(given_up_sends::<H::Binding>(&mut cluster.reports), 0);
@@ -511,13 +513,13 @@ pub async fn sourced_items_are_done_despite_a_mute_subscriber<H: Harness>(bindin
         ..Tuning::LOOSE
     };
     let mut cluster = sourced_cluster::<H>(binding.clone(), tuning, (None, None));
-    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+    let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
     advertised(&binding, left).await;
     listen(left, MUTE, STREAM).await;
     listen(left, NEAR, STREAM).await;
     listen(right, FAR, STREAM).await;
 
-    assert_eq!(hand_out(cluster.left, STREAM, 4).await, HandedOut::Done);
+    assert_eq!(hand_out(&cluster.left, STREAM, 4).await, HandedOut::Done);
     let reported = <H::Binding as Binding>::Channels::try_recv(&mut cluster.reports);
     assert!(reported.is_some(), "the mute subscriber was not reported");
     binding.sleep(SETTLED).await;
@@ -534,7 +536,7 @@ pub async fn sourced_items_are_done_despite_a_mute_subscriber<H: Harness>(bindin
 /// handed out, so that the subscriber waits for it.
 pub async fn sourced_subscribers_may_use_the_topic_as_they_hear<H: Harness>(binding: H::Binding) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+    let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
     advertised(&binding, left).await;
     listen(left, REACTOR, REACTOR_STREAM).await;
     listen(left, ALSO, REACTOR_STREAM).await;
@@ -543,7 +545,7 @@ pub async fn sourced_subscribers_may_use_the_topic_as_they_hear<H: Harness>(bind
     let published = kept::<H::Binding>(&mut cluster.items);
     assert_eq!(published, Some((REACTOR_STREAM, 4)));
 
-    let done = hand_out(cluster.left, REACTOR_STREAM, 4).await;
+    let done = hand_out(&cluster.left, REACTOR_STREAM, 4).await;
     assert_eq!(done, HandedOut::Done);
     let reported = <H::Binding as Binding>::Channels::try_recv(&mut cluster.reports);
     assert!(reported.is_none(), "reported {reported:?}");
@@ -553,16 +555,16 @@ pub async fn sourced_subscribers_may_use_the_topic_as_they_hear<H: Harness>(bind
     // What the reactor published.
     let published = kept::<H::Binding>(&mut cluster.items);
     assert_eq!(published, Some((REACTOR_OUT, 4)));
-    let done = hand_out(cluster.left, REACTOR_OUT, 4).await;
+    let done = hand_out(&cluster.left, REACTOR_OUT, 4).await;
     assert_eq!(done, HandedOut::Done);
     assert_eq!(count(right, FAR).await, Ok(4));
 
     // It left the one stream and joined the other.
-    let done = hand_out(cluster.left, REACTOR_STREAM, 2).await;
+    let done = hand_out(&cluster.left, REACTOR_STREAM, 2).await;
     assert_eq!(done, HandedOut::Done);
     assert_eq!(count(left, REACTOR).await, Ok(4));
     assert_eq!(count(left, ALSO).await, Ok(6));
-    let done = hand_out(cluster.left, REACTOR_NEXT, 1).await;
+    let done = hand_out(&cluster.left, REACTOR_NEXT, 1).await;
     assert_eq!(done, HandedOut::Done);
     assert_eq!(count(left, REACTOR).await, Ok(5));
 }
@@ -572,9 +574,9 @@ pub async fn sourced_subscribers_may_use_the_topic_as_they_hear<H: Harness>(bind
 /// Breaks when an empty roster counts as unread or as an undelivered item.
 pub async fn sourced_items_without_subscribers_are_done<H: Harness>(binding: H::Binding) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    advertised(&binding, &Client::new(cluster.left)).await;
-    assert_eq!(hand_out(cluster.left, STREAM, 4).await, HandedOut::Done);
-    assert_eq!(hand_out(cluster.right, STREAM, 4).await, HandedOut::Done);
+    advertised(&binding, &Client::new(&cluster.left)).await;
+    assert_eq!(hand_out(&cluster.left, STREAM, 4).await, HandedOut::Done);
+    assert_eq!(hand_out(&cluster.right, STREAM, 4).await, HandedOut::Done);
     let reported = <H::Binding as Binding>::Channels::try_recv(&mut cluster.reports);
     assert!(reported.is_none(), "reported {reported:?}");
 }
@@ -590,14 +592,14 @@ pub async fn sourced_items_without_subscribers_are_done<H: Harness>(binding: H::
 /// handing out needs a stream grain that heard of them.
 pub async fn sourced_items_survive_a_clean_stop_once<H: Harness>(binding: H::Binding) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, (None, None));
-    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
+    let (left, right) = (&Client::new(&cluster.left), &Client::new(&cluster.right));
     advertised(&binding, left).await;
     kept_on_right(left, right).await;
     listen(left, NEAR, STREAM).await;
     listen(left, RELUCTANT, STREAM).await;
 
     let (done, opened) = join(
-        hand_out(cluster.right, STREAM, 4),
+        hand_out(&cluster.right, STREAM, 4),
         ask::<_, CounterApi, _>(left, RELUCTANT, Add(OPENED)),
     )
     .await;
@@ -608,7 +610,7 @@ pub async fn sourced_items_survive_a_clean_stop_once<H: Harness>(binding: H::Bin
     assert_eq!(count(right, FAR).await, Ok(4));
     drain_fully(&cluster.running).await;
 
-    assert!(done_in_the_end(&binding, cluster.left, STREAM, 2).await);
+    assert!(done_in_the_end(&binding, &cluster.left, STREAM, 2).await);
     binding.sleep(SETTLED).await;
     assert_eq!(count(left, NEAR).await, Ok(6));
     assert_eq!(count(left, FAR).await, Ok(6));
@@ -624,9 +626,11 @@ pub async fn sourced_items_survive_a_clean_stop_once<H: Harness>(binding: H::Bin
 ///
 /// Breaks when such hosts start whatever their store says.
 pub async fn sourced_topics_need_a_store_that_outlives_the_silo<H: Harness>(binding: H::Binding) {
-    let silo = Kit::start(binding, None);
     let (source, _items) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let mut boot: Boot<Kit<H::Binding>> = Boot::new();
+    let mut boot = Boot::new();
+    let hosted = HostConfig::default();
+    let rest = (None, kit_config(), None);
+    let silo = Kit::lone(&mut boot, binding, hosted, hosted, hosted, rest);
     let publisher = SourcePublisher::<H::Binding>::new(source);
     let publisher = local::pin_all(&mut boot, HostConfig::default(), publisher);
     let _hosts = local::sourced(&mut boot, publisher, MemoryStores)

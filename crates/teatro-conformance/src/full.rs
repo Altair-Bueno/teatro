@@ -40,7 +40,7 @@ use super::FENCE_MARGIN;
 use super::Get;
 use super::HELD;
 use super::Harness;
-use super::Held;
+use super::HeldSend;
 use super::Holding;
 use super::KEPT;
 use super::KeeperApi;
@@ -164,7 +164,7 @@ pub async fn calls_to_a_full_grain_are_told_so<H: Harness>(binding: H::Binding) 
     };
     let gates = (Some(saves), None, None, None, None);
     let (left, _right, _third) = watched_with::<H>(binding.clone(), tuning, gates);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     keep_busy(client, &mut entering).await;
     // The store saves nothing of the one, so it does not load the other.
     let loads = 2;
@@ -210,7 +210,7 @@ pub async fn calls_to_a_full_grain_are_told_so<H: Harness>(binding: H::Binding) 
 /// not that the grain is full. It answers nobody else.
 pub async fn calls_a_silo_cannot_take_are_told_so<H: Harness>(binding: H::Binding) {
     let (left, mut to_right, _third) = watched::<H>(binding.clone());
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let get = Fingerprint::message::<Get>();
     let kept = Fingerprint::message::<Kept>();
     let unserved = raw::<NobodyApi>(1, get, Kind::Call(7), alloc::vec::Vec::new());
@@ -252,7 +252,7 @@ impl<H: Harness> Harness for Idle<H> {
 pub async fn calls_to_a_grain_that_never_starts_are_told_so<H: Harness>(binding: H::Binding) {
     let (binding, _refusals) = Refusing::new(binding);
     let (left, _right, _third) = watched::<Idle<H>>(binding);
-    let told = Client::new(left)
+    let told = Client::new(&left)
         .receive_local(RIGHT, add_one(1, Kind::Call(7)))
         .await;
     assert_eq!(told, Err(Declined::Busy));
@@ -313,6 +313,7 @@ impl<B: Binding> fmt::Debug for Stepped<B> {
 
 impl<B: Binding> Binding for Stepped<B> {
     type Channels = B::Channels;
+    type Handles = B::Handles;
     type Sleep = B::Sleep;
 
     fn now(&self) -> Duration {
@@ -372,7 +373,7 @@ pub async fn calls_that_meet_a_closed_mailbox_reach_the_next_activation<H: Harne
     let (binding, mut steps) = Stepped::new(binding);
     let roles = (Role::Remote, Role::Host);
     let (left, right) = cluster::<ByHand<H>>(binding.clone(), roles.0, roles.1, Some(IDLE));
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let key = 111;
     let mut received = pin!(right.receive_local(LEFT, add_one(key, Kind::Call(7))));
@@ -395,7 +396,7 @@ struct Stale<B: Binding> {
     /// What [`RIGHT`] sends on to [`THIRD`].
     third: KitInbox<B>,
     /// The messages the links of [`RIGHT`] hold, if they do.
-    held: Receiver<B, Held<B>>,
+    held: Receiver<B, HeldSend<B>>,
 }
 
 /// [`Stale`], [`LEFT`] letting `in_flight` one-way messages to each peer at a
@@ -423,7 +424,7 @@ async fn stale<H: Harness>(
         (None, (None, hold), None, None, None),
         (Some(to_third), None, |_| {}),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(binding, left).await;
     assert_eq!(count(left, gone).await, Ok(0));
     let moved = eventually(binding, || async {
@@ -509,7 +510,7 @@ pub async fn calls_queued_as_their_caller_stops_waiting_still_run<H: Harness>(bi
         Some(saves),
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     keep_busy(right, &mut entering).await;
     let asked = ask::<_, CounterApi, _>(left, HELD, Add(1)).await;
@@ -559,7 +560,7 @@ pub async fn messages_pass_while_their_silo_sends_others_on<H: Harness>(binding:
 pub async fn messages_a_silo_could_not_send_on_are_refused_once<H: Harness>(binding: H::Binding) {
     let (gone, waiting) = (116, 117);
     let mut stale = stale::<H>(&binding, gone, Capacity::Unbounded, true).await;
-    let refusing = async |held: &mut Receiver<H::Binding, Held<H::Binding>>| {
+    let refusing = async |held: &mut Receiver<H::Binding, HeldSend<H::Binding>>| {
         let held = <H::Binding as Binding>::Channels::recv(held).await;
         held.is_some_and(|held| {
             <H::Binding as Binding>::Channels::try_send(&held.decide, false).is_ok()
@@ -604,7 +605,7 @@ pub async fn calls_tell_how_long_their_caller_waits<H: Harness>(binding: H::Bind
     let config = ClusterConfig::builder().fenced_retry(AGAIN).build();
     let gates = (None, None, None, None, None);
     let (left, mut right, _third) = watched_in::<H>(binding.clone(), config, Tuning::LOOSE, gates);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let (asked, sent_on, into) = (118, 119, 120);
     for key in [asked, sent_on, into] {
         claim_as(client, RIGHT, key).await;
@@ -685,7 +686,7 @@ impl<B: Binding + SpawnLocal + Clone> TakenOver<B> {
             (Some(saves), (None, None), None, None, None),
             (Some(to_third), None, |_| {}),
         );
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(binding, left).await;
         keep_busy(right, &mut entering).await;
         queue(right).await;
@@ -802,6 +803,7 @@ impl<B: Binding> fmt::Debug for Crowding<B> {
 
 impl<B: Binding> Binding for Crowding<B> {
     type Channels = B::Channels;
+    type Handles = B::Handles;
     type Sleep = B::Sleep;
 
     fn now(&self) -> Duration {
@@ -892,7 +894,7 @@ pub async fn items_no_task_can_hand_to_unknown_subscribers_are_reported_refused<
         tuning,
         (None, (None, None), None, None, Some(spawns)),
     );
-    let client = &Client::new(right);
+    let client = &Client::new(&right);
     let listening = ask::<_, CounterApi, _>(client, 61, Listen { stream: 21 }).await;
     assert_eq!(listening, Ok(true));
     for tally in [REFUSED, NEVER_RECEIVED] {
@@ -909,7 +911,7 @@ pub async fn items_no_task_can_hand_to_unknown_subscribers_are_reported_refused<
     // The spawner never gets past starting the held task, so what fills its
     // mailbox now stays there.
     let idle: LocalTask = Box::pin(async {});
-    assert!(spawned_at_once(right, idle), "the spawner had no room");
+    assert!(spawned_at_once(&right, idle), "the spawner had no room");
     for _attempt in 0..CROWDED_ATTEMPTS {
         let word = <H::Binding as Binding>::Channels::try_recv(&mut words);
         assert_eq!(word, Some(()));
@@ -944,7 +946,7 @@ pub async fn calls_that_waited_for_a_link_say_what_is_left_of_their_time_to_live
         (None, None, None, None, None),
         Some(Holding::InTurn(offer, true)),
     );
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let keys = [124, 125, 126];
     for (key, id) in keys.into_iter().zip(7..) {
         claim_as(client, RIGHT, key).await;
@@ -1003,7 +1005,7 @@ pub async fn calls_that_waited_for_a_link_say_what_is_left_of_their_wait<H: Harn
         (None, None, None, None, None),
         Some(Holding::InTurn(offer, true)),
     );
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let keys = [121, 122, 123];
     for key in keys {
         claim_as(client, RIGHT, key).await;

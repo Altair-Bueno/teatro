@@ -45,7 +45,7 @@ use crate::tick;
 /// publishes on it, and nothing once they unsubscribe.
 pub async fn subscribers_hear_items_from_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(left, 47, Listen { stream: 11 }).await,
@@ -111,7 +111,7 @@ pub(crate) async fn handing_over<H: Harness>(
         tuning,
         (None, (None, None), Some(steer), None, None),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, 61, Listen { stream: 21 }).await,

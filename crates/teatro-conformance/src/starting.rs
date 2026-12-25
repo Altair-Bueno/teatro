@@ -67,6 +67,7 @@ impl<B: Binding> fmt::Debug for Rationed<B> {
 
 impl<B: Binding> Binding for Rationed<B> {
     type Channels = B::Channels;
+    type Handles = B::Handles;
     type Sleep = B::Sleep;
 
     fn now(&self) -> Duration {
@@ -168,13 +169,13 @@ pub fn lone_silos_run_no_task_to_find_grains_elsewhere<H: Harness>(
         let (binding, _slots) = Rationed::new(binding, TWO);
         let mut boot = Boot::new();
         let pinned = [(1, Lender::default()), (2, Lender::default())];
-        let silo: &'static Booth<H::Binding> = Box::leak(Box::new(Booth {
+        let silo = Booth {
             binding,
             config: SiloConfig::default(),
             spawner: Host::nothing(),
             lenders: local::pin(&mut boot, HostConfig::default(), pinned),
             ushers: Host::nothing(),
-        }));
+        };
         let started = boot.start(silo).map(drop);
         assert_eq!(started, Ok(()), "a silo with a task for each of its grains");
     })
@@ -190,13 +191,13 @@ pub fn silos_without_room_for_an_activator_do_not_start<H: Harness>(
         let start = |tasks| {
             let (binding, _slots) = Rationed::new(binding.clone(), tasks);
             let mut boot = Boot::new();
-            let silo: &'static Booth<H::Binding> = Box::leak(Box::new(Booth {
+            let silo = Booth {
                 binding,
                 config: SiloConfig::default(),
                 spawner: local::spawner(&mut boot, HostConfig::default()),
                 lenders: Host::nothing(),
                 ushers: local::host_stateless::<Usher, _>(&mut boot, HostConfig::default()),
-            }));
+            };
             boot.start(silo).map(drop)
         };
         assert_eq!(
@@ -232,13 +233,13 @@ pub async fn silos_without_room_for_a_task_beside_them_do_not_start<H: Harness>(
         let (tells, mut told) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
         let mut boot = Boot::new();
         local::accompany(&mut boot, Runs::<H::Binding>(tells));
-        let silo: &'static Booth<H::Binding> = Box::leak(Box::new(Booth {
+        let silo = Booth {
             binding,
             config: SiloConfig::default(),
             spawner: local::spawner(&mut boot, HostConfig::default()),
             lenders: Host::nothing(),
             ushers: Host::nothing(),
-        }));
+        };
         assert_eq!(boot.start(silo).map(drop), starts, "room for {tasks}");
         let ran = <H::Binding as Binding>::Channels::recv(&mut told).await;
         assert_eq!(ran, runs, "room for {tasks}");

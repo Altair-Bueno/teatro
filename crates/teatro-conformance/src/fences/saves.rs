@@ -78,7 +78,7 @@ pub async fn write_turns_saved_after_the_claims_lapsed_get_no_reply<H: Harness>(
         Tuning::LOOSE,
         gates,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let other = 20;
     assert_eq!(count(left, other).await, Ok(0));
@@ -148,7 +148,7 @@ pub(crate) async fn stalled_before_its_save<H: Harness>(
         Tuning::LOOSE,
         gates,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(binding, left).await;
     assert_eq!(count(left, ELSEWHERE).await, Ok(0));
     if stored > 0 {
@@ -232,7 +232,7 @@ pub async fn write_turns_cleared_after_the_claims_lapsed_get_no_reply<H: Harness
     binding: H::Binding,
 ) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     assert_eq!(count(right, NEAR).await, Ok(0));
     let _let_through = <H::Binding as Binding>::Channels::try_send(&release, ());
@@ -268,7 +268,7 @@ pub async fn write_turns_saved_within_the_fence_margin_are_answered<H: Harness>(
 ) {
     let ((left, silo, running), (mut entering, release)) =
         gated_cluster_with::<H>(binding.clone(), fenced_config(WIDE_MARGIN));
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     assert_eq!(count(right, NEAR).await, Ok(0));
     let plod = Plod {
@@ -297,7 +297,7 @@ pub async fn write_turns_saved_within_the_fence_margin_are_answered<H: Harness>(
 pub async fn fenced_activations_defer_no_more_turns<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), (mut entering, release)) =
         gated_cluster_with::<H>(binding.clone(), fenced_config(WIDE_MARGIN));
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     assert_eq!(count(right, NEAR).await, Ok(0));
     let held = GrainId::<CounterApi>::new(HELD);
@@ -337,7 +337,7 @@ pub async fn drains_report_deferred_turns_saved_after_the_claims_lapsed<H: Harne
     binding: H::Binding,
 ) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,

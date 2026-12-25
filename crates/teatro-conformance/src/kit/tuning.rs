@@ -20,6 +20,7 @@ use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -46,8 +47,8 @@ use crate::FailingLink;
 use crate::Flaky;
 use crate::Gauge;
 use crate::Heard;
-use crate::Held;
 use crate::HeldDirectory;
+use crate::HeldSend;
 use crate::HeldSpawner;
 use crate::HeldStore;
 use crate::HeldTables;
@@ -97,7 +98,7 @@ pub(crate) enum Holding<B: Binding> {
     /// One at a time, as [`KitLink::severing`] says.
     InTurn(KitHold<B>, bool),
     /// Any number at once, as [`WideLink`] does.
-    Abreast(<B::Channels as Channels>::Sender<Held<B>>),
+    Abreast(<B::Channels as Channels>::Sender<HeldSend<B>>),
     /// Passed on at once, as [`FailingLink`] does.
     Failing(<B::Channels as Channels>::Sender<()>),
     /// Through a link that bounds its unanswered frames, as [`BoundedLink`]
@@ -352,10 +353,10 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         me: KitPeer,
         role: Role,
         idle: Option<Duration>,
-        shared: Option<&'static Self>,
+        shared: Option<&Self>,
         joint: &Joint<'_, B>,
         (saves, claiming, spawns, ear, tables): MemberGates<B>,
-    ) -> (&'static Self, Boot<Self>) {
+    ) -> (Self, Boot<Self>) {
         let Joint {
             wires,
             seed,
@@ -413,7 +414,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             directory,
         };
         let network = local::network(&mut boot, joining);
-        let silo: &'static Self = Box::leak(Box::new(Self {
+        let silo = Self {
             binding,
             config: tuning.silo(),
             answers: tuning.answers,
@@ -451,7 +452,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             network: Some(network),
             lost: Some(lost::<B>),
             ear,
-        }));
+        };
         (silo, boot)
     }
 
@@ -462,7 +463,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
     fn reminders(
         boot: &mut Boot<Self>,
         tuning: Tuning,
-        shared: Option<&'static Self>,
+        shared: Option<&Self>,
         tables: Option<SaveGate<B>>,
     ) -> ReminderHosts<CounterApi, Self> {
         let mut config = kit_reminders(
@@ -554,7 +555,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
     /// Deliver every frame arriving on `frames` to `silo`, each in a task
     /// of its own that tells the frame's sender whether the silo took it,
     /// unless `steer` plans a mishap for it.
-    pub(crate) fn read(silo: &'static Self, mut frames: KitInbox<B>, mut steer: Option<Steer<B>>) {
+    pub(crate) fn read(silo: &Held<Self>, mut frames: KitInbox<B>, mut steer: Option<Steer<B>>) {
+        let reader = silo.clone();
         let reading: LocalTask = Box::pin(async move {
             while let Some((Receive { from, frame }, receipt)) =
                 B::Channels::recv(&mut frames).await
@@ -582,9 +584,9 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                         None => {}
                     }
                 }
+                let (client, answers) = (Client::new(&reader), reader.answers);
                 let taking: LocalTask = Box::pin(async move {
-                    let client = &Client::new(silo);
-                    let Some(within) = silo.answers else {
+                    let Some(within) = answers else {
                         let taken = client.receive_local(from, frame).await;
                         return tell_sender::<B>(receipt, taken);
                     };
@@ -596,7 +598,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                         Err(why) => tell_sender::<B>(receipt, Err(why)),
                     }
                 });
-                let _executor_gone = silo.binding().offer_local(taking).await;
+                let _executor_gone = reader.binding().offer_local(taking).await;
             }
         });
         assert!(

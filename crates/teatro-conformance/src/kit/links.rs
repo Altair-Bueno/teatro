@@ -30,6 +30,7 @@ use teatro_silo::Cluster;
 use teatro_silo::Cx;
 use teatro_silo::Declined;
 use teatro_silo::Flavor;
+use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::SendChannels;
 use teatro_silo::SharedSilo;
@@ -251,7 +252,7 @@ where
     /// Settle `kept`, sent to `to`, as `answer` tells, in a task of its own,
     /// and tell whether the binding took the task.
     fn settle(
-        silo: &'static S,
+        silo: &Held<S>,
         to: KitPeer,
         kept: KitFrame,
         answer: KitAnswer<S::Binding>,
@@ -275,18 +276,19 @@ duplicate! {
         shared_bounds
     {
         fn settle(
-            silo: &'static S,
+            silo: &Held<S>,
             to: KitPeer,
             kept: KitFrame,
             answer: KitAnswer<S::Binding>,
         ) -> impl Future<Output = bool> {
             let started = silo.binding().now();
+            let client = Client::new(silo);
+            let held = silo.clone();
             let settled = Box::pin(async move {
-                let client = &Client::new(silo);
                 match kit_answered::<S::Binding>(answer).await {
                     Ok(reply) => client.answered_method(to, kept, *reply).await,
                     Err(fate) => {
-                        let elapsed = silo.binding().now().saturating_sub(started);
+                        let elapsed = held.binding().now().saturating_sub(started);
                         client.settle_method(to, kept, fate, elapsed).await;
                     }
                 }
@@ -334,14 +336,14 @@ where
                 Ok(sent) => sent,
                 Err(refused) => return Ok(Err(refused)),
             };
-            let taken = <S::Flavor as Settles<S>>::settle(silo, to, kept, answer).await;
+            let taken = <S::Flavor as Settles<S>>::settle(&silo, to, kept, answer).await;
             Ok(taken.then_some(()).ok_or(Refused))
         }
     }
 }
 
 /// A call or one-way frame [`WideLink`] holds.
-pub(crate) struct Held<B: Binding> {
+pub(crate) struct HeldSend<B: Binding> {
     /// The encoded key of the frame's grain.
     pub(crate) key: Vec<u8>,
     /// The encoded message.
@@ -356,7 +358,7 @@ pub(crate) struct Held<B: Binding> {
 #[dispatch(reads)]
 pub(crate) struct WideLink<B: Binding> {
     pub(crate) link: KitLink<B>,
-    pub(crate) hold: <B::Channels as Channels>::Sender<Held<B>>,
+    pub(crate) hold: <B::Channels as Channels>::Sender<HeldSend<B>>,
 }
 
 impl<B: Binding> Grain for WideLink<B> {
@@ -379,7 +381,7 @@ where
     ) -> Result<Result<(), Refused>, Infallible> {
         if matches!(frame.header.kind, Kind::Call(_) | Kind::Send) {
             let (decide, mut decided) = B::Channels::channel(Capacity::ONE);
-            let held = Held {
+            let held = HeldSend {
                 key: frame.key.clone(),
                 payload: frame.payload.clone(),
                 decide,

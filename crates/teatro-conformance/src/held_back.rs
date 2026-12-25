@@ -165,7 +165,7 @@ pub async fn posts_peers_decline_are_reported_by_the_last_answer<H: Harness>(bin
     for role in [Role::Host, Role::Remote] {
         for declines in DECLINES.into_iter().chain(FULL_FIRST) {
             let (left, mut right, _third) = declined::<H>(&binding, role);
-            let client = &Client::new(left);
+            let client = &Client::new(&left);
             claim_as(client, RIGHT, 750).await;
             let posted = client
                 .post_local(&GrainId::<CounterApi>::new(750), Add(1))
@@ -182,9 +182,9 @@ pub async fn messages_sent_on_are_reported_by_the_last_answer<H: Harness>(bindin
     for role in [Role::Host, Role::Remote] {
         for declines in DECLINES.into_iter().chain(FULL_FIRST) {
             let (left, _right, mut third) = declined::<H>(&binding, role);
-            let client = &Client::new(left);
+            let client = &Client::new(&left);
             claim_as(client, THIRD, 751).await;
-            from_right(left, add_one(751, FrameKind::Send)).await;
+            from_right(&left, add_one(751, FrameKind::Send)).await;
             reported_declined(&binding, client, &mut third, declines).await;
         }
     }
@@ -224,11 +224,11 @@ pub async fn outcomes_peers_decline_are_reported_by_the_last_answer<H: Harness>(
     for continuation in [reported_to(752, 753), unknown] {
         for declines in DECLINES {
             let (left, _right, mut third) = declined::<H>(&binding, Role::Host);
-            let client = &Client::new(left);
+            let client = &Client::new(&left);
             claim_continuation(client, &continuation).await;
             let mut asked = add_one(753, FrameKind::Send);
             asked.continuation = Some(continuation.clone());
-            from_right(left, asked).await;
+            from_right(&left, asked).await;
             reported_declined(&binding, client, &mut third, declines).await;
             assert_eq!(count(client, 753).await, Ok(1), "the call did not run once");
         }
@@ -273,7 +273,7 @@ pub async fn items_for_unknown_types_wait_out_a_fence_of_their_silo<H: Harness>(
         let roles = (Role::Remote, Role::Host);
         let (left, right, running) =
             steered_cluster::<H>(binding.clone(), roles, None, config, tuning, gates);
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(&binding, left).await;
         let listens = ask::<_, CounterApi, _>(right, 61, Listen { stream: 21 }).await;
         assert_eq!(listens, Ok(true));
@@ -315,11 +315,11 @@ pub async fn losses_keep_their_name_while_the_directory_is_silent<H: Harness>(bi
     for continuation in [reported_to(752, 753), unknown] {
         for (declines, expected) in ends {
             let (left, _right, mut third) = declined::<H>(&binding, Role::Host);
-            let client = &Client::new(left);
+            let client = &Client::new(&left);
             claim_continuation(client, &continuation).await;
             let mut asked = add_one(753, FrameKind::Send);
             asked.continuation = Some(continuation.clone());
-            from_right(left, asked).await;
+            from_right(&left, asked).await;
             for (at, why) in declines.iter().enumerate() {
                 let arrived = <H::Binding as Binding>::Channels::recv(&mut third).await;
                 let Some((_, receipt)) = arrived else {
@@ -347,7 +347,7 @@ pub async fn frames_first_sent_on_during_a_drain_are_reported_for_it<H: Harness>
     binding: H::Binding,
 ) {
     let (left, _right, _third) = declined::<H>(&binding, Role::Host);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let drains = Advertise {
         interface: Fingerprint::interface::<DockApi>(),
         version: 1,
@@ -358,7 +358,7 @@ pub async fn frames_first_sent_on_during_a_drain_are_reported_for_it<H: Harness>
     assert_eq!(directory_as(client, THIRD, drains).await, Ok(()));
     let logged = Fingerprint::message::<Logged>();
     let frame = raw::<DockApi>(754, logged, FrameKind::Send, alloc::vec::Vec::new());
-    from_right(left, frame).await;
+    from_right(&left, frame).await;
     reported(&binding, client, LOST_TO_DRAIN).await;
     assert_eq!(count(client, UNSERVED).await, Ok(0), "unserved");
 }
@@ -384,7 +384,7 @@ pub async fn items_for_unknown_types_wait_out_a_drain_of_their_last_host<H: Harn
         let gates = (None, None, None, None, None);
         let (left, _right, mut third) =
             watched_as::<H>(binding.clone(), Role::Host, config, tuning, gates);
-        let client = &Client::new(left);
+        let client = &Client::new(&left);
         let stream = GrainId::<StreamApi<Ticks>>::new(21);
         let subscribers = SubscriberType::of::<Ticks, CounterApi, Heard>();
         let enlisted = client.request_local(&stream, Enlist(subscribers)).await;
@@ -464,7 +464,7 @@ pub async fn outcomes_of_calls_answered_here_are_reported_for_what_kept_them<H: 
 ) {
     // A drain of the grain's last host.
     let (left, _right, _third) = declined::<H>(&binding, Role::Remote);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let drains = Advertise {
         interface: Fingerprint::interface::<CounterApi>(),
         version: CounterApi::VERSION,
@@ -497,7 +497,7 @@ pub async fn outcomes_of_calls_answered_here_are_reported_for_what_kept_them<H: 
     let roles = (Role::Remote, Role::Host);
     let (left, right, running) =
         steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let _held = <H::Binding as Binding>::Channels::try_send(&holds, ());
     called_for_a_counter(right).await;

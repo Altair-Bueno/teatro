@@ -21,7 +21,7 @@ use crate::count;
 /// A request that expires while queued is refused, and never handled.
 pub async fn expired_requests_are_never_handled<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let busy = ask::<B, CounterApi, _>(
         client,
         1,
@@ -42,7 +42,7 @@ pub async fn expired_requests_are_never_handled<B: Binding + SpawnLocal>(binding
 /// An awaited reply resolves to no reply after the response timeout.
 pub async fn replies_time_out<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let started = silo.binding().now();
     let reply = ask::<B, CounterApi, _>(
         client,

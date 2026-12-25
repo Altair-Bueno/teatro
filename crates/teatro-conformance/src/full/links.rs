@@ -67,7 +67,7 @@ async fn few_slots<H: Harness>(
         (None, (slots(), slots()), None, None, None),
         (None, None, |_| {}),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(binding, left).await;
     (left.clone(), right.clone(), running)
 }

@@ -14,6 +14,7 @@ use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Held;
 use teatro_silo::SpawnLocal;
 
 use super::Bump;
@@ -90,7 +91,7 @@ fn strangers() -> SubscriberType {
 
 /// Tally an item given up on for its type of subscriber, in the order the
 /// silo gives items up.
-fn missed<B: Binding + SpawnLocal>(silo: &'static Kit<B>, missed: &Undeliverable<KitPeer>) {
+fn missed<B: Binding + SpawnLocal>(silo: &Held<Kit<B>>, missed: &Undeliverable<KitPeer>) {
     let tally = if missed.header.interface == counters().interface {
         COUNTERS
     } else if missed.header.interface == strangers().interface {
@@ -129,7 +130,7 @@ pub async fn delisted_types_cost_items_nothing<H: Harness>(binding: H::Binding) 
         (None, (None, None), None, None, None),
         (None, Some(Ear::Hook(missed::<H::Binding>)), |_| {}),
     );
-    let right = &Client::new(right);
+    let right = &Client::new(&right);
     advertised(&binding, right).await;
     let tallied = |tally| ask::<_, TallyApi, _>(right, tally, Tallied);
     let given_up = async |strangers: u32| {
@@ -194,7 +195,7 @@ pub async fn delisted_types_cost_items_nothing<H: Harness>(binding: H::Binding) 
 /// The subscribers of a delisted type miss what is published until one of
 /// them subscribes again, and then all hear every item.
 pub async fn delisted_types_are_heard_again_once_one_subscribes<H: Harness>(binding: H::Binding) {
-    let client = &Client::new(Kit::start(binding.clone(), None));
+    let client = &Client::new(&Kit::start(binding.clone(), None));
     let listen = async |key| {
         assert_eq!(
             ask::<_, CounterApi, _>(client, key, Listen { stream: STREAM }).await,
@@ -234,7 +235,7 @@ pub async fn delisted_types_are_heard_again_once_one_subscribes<H: Harness>(bind
 /// A silo without a network delists a type its fanout does not know, which
 /// it refuses to enlist.
 pub async fn silos_delist_types_they_do_not_reach<H: Harness>(binding: H::Binding) {
-    let client = &Client::new(Kit::start(binding, None));
+    let client = &Client::new(&Kit::start(binding, None));
     assert_eq!(
         ask::<_, Streams, _>(client, STREAM, Enlist(strangers())).await,
         Err(CallError::NoReply)

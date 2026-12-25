@@ -2,7 +2,6 @@
 //! that it was refused when it certainly never ran, that there is no reply
 //! when nobody can tell, and either of them once.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
@@ -89,6 +88,7 @@ use super::fenced_config;
 use super::meet_call;
 use super::raw;
 use super::reported_to;
+use super::started;
 use super::steered_cluster;
 use super::watched;
 use super::watched_draining;
@@ -145,7 +145,7 @@ pub async fn calls_given_up_tell_their_first_sender_whether_they_ran<H: Harness>
         let mut call = add_one(89, Kind::Call(7));
         call.peer = Some(THIRD);
         call.header.ttl = Some(Duration::from_millis(1));
-        let client = Client::new(left);
+        let client = Client::new(&left);
         let settling = client.settle_local(RIGHT, call, fate, RESPONSE_TIMEOUT);
         settling.await;
         let told = answers(&binding, &mut third).await;
@@ -157,7 +157,7 @@ pub async fn calls_given_up_tell_their_first_sender_whether_they_ran<H: Harness>
 /// fared comes once to the grain that waits for it, on another silo here.
 pub async fn outcomes_of_calls_given_up_come_once<H: Harness>(binding: H::Binding) {
     let (left, _right, mut third) = watched::<H>(binding.clone());
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     claim_as(client, THIRD, ASKER).await;
     for (fate, error) in GIVEN_UP {
         let mut asked = add_one(90, Kind::Send);
@@ -178,7 +178,7 @@ pub async fn grains_hear_what_became_of_calls_their_peer_did_not_take<H: Harness
     binding: H::Binding,
 ) {
     let (left, mut right, _third) = watched::<H>(binding.clone());
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let (waiting, other) = (91, 92);
     assert_eq!(count(client, waiting).await, Ok(0));
     claim_as(client, RIGHT, other).await;
@@ -251,7 +251,7 @@ pub async fn silos_that_decline_a_call_give_no_outcome<H: Harness>(binding: H::B
     };
     let gates = (Some(saves), None, None, None, None);
     let (left, _right, mut third) = watched_with::<H>(binding.clone(), tuning, gates);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     claim_as(client, THIRD, ASKER).await;
     let full = GrainId::<CounterApi>::new(HELD);
     assert!(client.post_local(&full, Add(1)).await.is_ok());
@@ -280,7 +280,7 @@ pub async fn drains_wait_for_the_outcome_of_a_call_a_peer_declines<H: Harness>(
     let gates = (None, None, None, None, None);
     let ((left, mut right, mut third), running) =
         watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let other = 93;
     claim_as(client, RIGHT, other).await;
     claim_as(client, THIRD, ASKER).await;
@@ -341,7 +341,7 @@ pub async fn leftovers_their_link_never_confirmed_are_lost<H: Harness>(binding: 
     let config = fenced_config(FENCE_MARGIN);
     let (left, right, _running) =
         steered_cluster::<H>(binding.clone(), roles, None, config, tuning, gates);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     assert_eq!(count(right, NEAR).await, Ok(0));
     let plodded = GrainId::<CounterApi>::new(HELD);
@@ -521,16 +521,15 @@ pub async fn expired_calls_are_refused_by_every_kind_of_grain<H: Harness>(bindin
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let pool = PoolConfig::builder().members(NonZeroUsize::MIN).build();
-    let silo: &'static Pantry<H::Binding> = Box::leak(Box::new(Pantry {
+    let silo = Pantry {
         binding,
         config: SiloConfig::default(),
         spawner: local::spawner(&mut boot, config()),
         pinned: local::pin(&mut boot, config(), [(1, Fixture)]),
         pooled: local::pool::<Spare, _>(&mut boot, pool, [1]),
         stateless: local::host_stateless::<Passing, _>(&mut boot, config()),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    let client = &Client::new(silo);
+    };
+    let client = &started(boot.start(silo)).client();
     let refused = Err(CallError::Refused(Refusal::Other));
     assert_eq!(stale::<_, PinnedApi>(client).await, refused);
     assert_eq!(stale::<_, PooledApi>(client).await, refused);

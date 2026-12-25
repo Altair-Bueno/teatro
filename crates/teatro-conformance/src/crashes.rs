@@ -1,7 +1,6 @@
 //! The scenario of a grain that panics, which ends the process: run it in a
 //! child process, and look at what that one told before it ended.
 
-use alloc::boxed::Box;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
@@ -40,6 +39,7 @@ use teatro_silo::local;
 
 use super::Harness;
 use super::KitStore;
+use super::started;
 
 /// What the grain of the scenario panics with.
 pub const BLOWN: &str = "the fuse blew on purpose";
@@ -188,7 +188,7 @@ pub async fn a_panicking_write_turn<H: Harness>(binding: H::Binding, tell: Tell)
     }
     let mut boot = Boot::new();
     let config = HostConfig::default;
-    let silo: &'static Panel<H::Binding> = Box::leak(Box::new(Panel {
+    let silo = Panel {
         binding,
         config: SiloConfig::default(),
         spawner: local::spawner(&mut boot, config()),
@@ -201,9 +201,8 @@ pub async fn a_panicking_write_turn<H: Harness>(binding: H::Binding, tell: Tell)
                 tell,
             },
         ),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    let client = &Client::new(silo);
+    };
+    let client = &started(boot.start(silo)).client();
     tell(format_args!("charged {:?}", ask(client, Charge).await));
     tell(format_args!("blew {:?}", ask(client, Blow).await));
     tell(format_args!("{WENT_ON}"));

@@ -37,6 +37,7 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
+use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::Route;
 use teatro_silo::Silo;
@@ -377,7 +378,7 @@ impl<C> Handle<Log, C> for Exchange {
 }
 
 /// Ask the exchange `msg` from `silo`.
-pub(crate) async fn ask_exchange<S, M>(silo: &'static S, msg: M) -> M::Reply
+pub(crate) async fn ask_exchange<S, M>(silo: &Held<S>, msg: M) -> M::Reply
 where
     S: Route<ExchangeApi>,
     ExchangeApi: Receives<M>,
@@ -438,7 +439,7 @@ where
             interface,
             key,
         };
-        ask_exchange(cx.share_silo(), change).await;
+        ask_exchange(&cx.share_silo(), change).await;
         Ok(())
     }
 }
@@ -459,7 +460,7 @@ where
             interface,
             key,
         };
-        ask_exchange(cx.share_silo(), change).await;
+        ask_exchange(&cx.share_silo(), change).await;
         Ok(())
     }
 }
@@ -482,7 +483,7 @@ where
             key: frame.key.clone(),
             kind: frame.header.kind,
         };
-        let verdict = ask_exchange(silo, post).await;
+        let verdict = ask_exchange(&silo, post).await;
         let kept = frame.clone();
         let mut answer = None;
         let mut release = None;
@@ -514,6 +515,7 @@ where
             }
         }
         let started = silo.binding().now();
+        let held = silo.clone();
         let settled: LocalTask = Box::pin(async move {
             let (by, fate) = match (verdict, answer) {
                 (Verdict::To { peer, .. }, Some(answer)) => {
@@ -529,9 +531,9 @@ where
             if let Some(mut released) = release {
                 let _let_go_or_dropped = B::Channels::recv(&mut released).await;
             }
-            ask_exchange(silo, Settled { from, by, fate }).await;
-            let elapsed = silo.binding().now().saturating_sub(started);
-            Client::new(silo)
+            ask_exchange(&held, Settled { from, by, fate }).await;
+            let elapsed = held.binding().now().saturating_sub(started);
+            Client::new(&held)
                 .settle_addressed_local(kept, by, fate, elapsed)
                 .await;
         });

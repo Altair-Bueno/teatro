@@ -29,6 +29,7 @@ use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::SiloConfig;
 use teatro_silo::SpawnLocal;
@@ -152,7 +153,7 @@ pub async fn calls_waiting_for_the_ingress_as_a_drain_ends_are_not_lost_unseen<H
     let ((left, right, running), sever, deciding) =
         hooked_cluster::<H>(binding.clone(), one_frame(), hold);
     let scenario = async {
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(&binding, left).await;
         let key = 96;
         assert_eq!(count(left, key).await, Ok(0));
@@ -187,7 +188,7 @@ pub async fn calls_to_a_full_ingress_are_refused_at_once<H: Harness>(binding: H:
     let ((left, right, _running), _sever, deciding) =
         hooked_cluster::<H>(binding.clone(), one_frame(), hold);
     let scenario = async {
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(&binding, left).await;
         let key = 41;
         assert_eq!(count(left, key).await, Ok(0));
@@ -229,7 +230,7 @@ pub(crate) async fn sent_again_before_a_drain_returns<H: Harness>(binding: H::Bi
     let ((left, right, running), sever, deciding) =
         hooked_cluster::<H>(binding.clone(), config, hold);
     let scenario = async {
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(&binding, left).await;
         let key = 42;
         assert_eq!(count(left, key).await, Ok(0));
@@ -265,7 +266,7 @@ pub async fn one_way_frames_beyond_a_full_ingress_leave_before_a_drain_returns<H
     let ((left, right, running), sever, deciding) =
         hooked_cluster::<H>(binding.clone(), one_frame(), hold);
     let scenario = async {
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(&binding, left).await;
         let key = 43;
         assert_eq!(count(left, key).await, Ok(0));
@@ -301,7 +302,7 @@ pub async fn losses_reported_to_a_full_ingress_are_heard_before_a_drain_returns<
     let ((left, right, running), _sever, deciding) =
         hooked_cluster::<H>(binding.clone(), one_frame(), hold);
     let scenario = async {
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(&binding, left).await;
         let key = 44;
         assert_eq!(count(left, key).await, Ok(0));
@@ -332,7 +333,7 @@ pub(crate) const FLOOD: usize = 200;
 
 /// Queue all the frames of peers that the ingress of `silo` has room for, as
 /// the silo tells its hooks of a frame it dropped. The silo ignores them.
-pub(crate) fn flood<B: Binding>(silo: &'static Kit<B>, _: &Undeliverable<KitPeer>) {
+pub(crate) fn flood<B: Binding>(silo: &Held<Kit<B>>, _: &Undeliverable<KitPeer>) {
     for _ in 0..FLOOD {
         let frame = add_one(0, Kind::NoReply(u64::MAX, CallError::NoReply));
         let client = Client::new(silo);
@@ -355,7 +356,7 @@ pub async fn outcomes_meeting_a_full_ingress_are_not_lost<H: Harness>(binding: H
         Some(Ear::Hook(flood)),
     );
     let scenario = async {
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(&binding, left).await;
         let (key, asker) = (45, 46);
         assert_eq!(count(left, asker).await, Ok(0));
@@ -401,7 +402,7 @@ pub(crate) async fn fill_up<B: Binding + SpawnLocal>(client: &Client<Kit<B>>) {
 
 /// A silo without a network, telling the test what it gives up, whose
 /// counters' mailboxes hold one message and whose items are offered once.
-pub(crate) fn lone_hearing<B: Binding + SpawnLocal>(binding: B) -> (&'static Kit<B>, Told<B>) {
+pub(crate) fn lone_hearing<B: Binding + SpawnLocal>(binding: B) -> (Held<Kit<B>>, Told<B>) {
     let (ear, hearing) = <B::Channels as Channels>::channel(Capacity::Unbounded);
     let config = SiloConfig::builder()
         .response_timeout(RESPONSE_TIMEOUT)

@@ -50,12 +50,14 @@ use teatro_silo::local;
 
 use super::BELL;
 use super::BUSY_RESPONSE;
+use super::Belfry;
 use super::Bell;
 use super::BellReminders;
 use super::PERIOD;
 use super::ReminderHarness;
 use super::SLOW;
 use super::Tower;
+use super::Withheld;
 use super::ask_clock;
 use super::busy_config;
 use super::lookouts::LeftBehind;
@@ -73,19 +75,19 @@ type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
 /// A [`Clock`] that a scenario can keep from its turns: once it was sent a
 /// channel, it waits for a word on it before each turn and after it, from the
 /// next turn on, until that channel closes.
-struct Held<B: Binding> {
+struct HeldClock<B: Binding> {
     clock: Clock<Local, B::Channels>,
     holds: Receiver<B, Receiver<B, ()>>,
     until: Option<Receiver<B, ()>>,
 }
 
-impl<B: Binding> fmt::Debug for Held<B> {
+impl<B: Binding> fmt::Debug for HeldClock<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.clock.fmt(f)
     }
 }
 
-impl<B: Binding> Held<B> {
+impl<B: Binding> HeldClock<B> {
     async fn wait(&mut self) {
         if let Some(until) = &mut self.until
             && B::Channels::recv(until).await.is_none()
@@ -95,14 +97,14 @@ impl<B: Binding> Held<B> {
     }
 }
 
-impl<B: Binding> Grain for Held<B> {
+impl<B: Binding> Grain for HeldClock<B> {
     type Interface = ClockApi<Local>;
     type Error = NoReply;
 }
 
-impl<B: Binding> Pinned for Held<B> {}
+impl<B: Binding> Pinned for HeldClock<B> {}
 
-impl<B: Binding, C, R> Dispatch<C, R> for Held<B>
+impl<B: Binding, C, R> Dispatch<C, R> for HeldClock<B>
 where
     Clock<Local, B::Channels>: Dispatch<C, R, Interface = ClockApi<Local>, Error = NoReply>,
 {
@@ -199,7 +201,7 @@ pub(super) fn rung<B: Binding>(
 /// A silo whose clock was kept from its turns, its mailbox full, for longer
 /// than the response timeout after its sleeper had to ask what is due.
 struct Stuck<B: Binding> {
-    silo: &'static Tower<B>,
+    silo: Belfry<B>,
     running: Running<Tower<B>>,
     /// Keeps the clock from its turns until it is dropped.
     hold: Sender<B, ()>,
@@ -211,12 +213,8 @@ struct Stuck<B: Binding> {
     telling: Sender<B, ()>,
 }
 
-/// A silo with a [`Held`] clock, and where to send it what holds it.
-type HeldTower<B> = (
-    &'static Tower<B>,
-    Running<Tower<B>>,
-    Sender<B, Receiver<B, ()>>,
-);
+/// A silo with a [`HeldClock`] clock, and where to send it what holds it.
+type HeldTower<B> = (Belfry<B>, Running<Tower<B>>, Sender<B, Receiver<B, ()>>);
 
 /// A tower whose clock tells a grain again, and asks again, after `retry`,
 /// and whose reminder grains keep their tables in what `stores` hands out.
@@ -237,14 +235,15 @@ where
     let (keep, holds) = B::Channels::channel(Capacity::ONE);
     let mut boot = Boot::new();
     local::drain_clock(&mut boot, retry);
-    let clock = Held::<B> {
+    let clock = HeldClock::<B> {
         clock: Clock::new(&config),
         holds,
         until: None,
     };
     let clock = local::pin_all(&mut boot, config.host, clock);
     let (silo, boot) = tower(binding, boot, clock, reminders, stores);
-    (silo, started(boot.start(silo)), keep)
+    let running = started(boot.start(silo));
+    (Belfry(running.handle()), running, keep)
 }
 
 /// A tower to start with the boot returned, whose grains ask `clock` for their
@@ -255,14 +254,14 @@ fn tower<B, P, G, C>(
     clock: Host<ClockApi<Local>, Tower<B>>,
     reminders: &RemindersConfig,
     stores: P,
-) -> (&'static Tower<B>, Boot<Tower<B>>)
+) -> (Tower<B>, Boot<Tower<B>>)
 where
     B: Binding + SpawnLocal,
     P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
     G: local::PinAll<Tower<B>, Interface = StoreApi<BellReminders>>,
     C: local::PinAll<Tower<B>, Interface = ScanApi<BellReminders>>,
 {
-    let silo: &'static Tower<B> = Box::leak(Box::new(Tower {
+    let silo = Tower {
         binding,
         config: busy_config(),
         ears: None,
@@ -275,7 +274,7 @@ where
         ),
         clock,
         reminders: local::host_reminders(&mut boot, *reminders, stores),
-    }));
+    };
     (silo, boot)
 }
 
@@ -284,13 +283,13 @@ where
 async fn stuck<B: Binding + SpawnLocal>(binding: B, retry: Duration) -> Stuck<B> {
     let (silo, running, keep) = held_tower(binding, retry, &unscanned(), MemoryStores);
     let far = silo.binding.now() + RESPONSE_TIMEOUT * 1_000;
-    assert_eq!(ask_clock(silo, rung::<B>(1, far).0).await, Ok(Ok(())));
-    let telling = asleep(silo).await;
+    assert_eq!(ask_clock(&silo, rung::<B>(1, far).0).await, Ok(Ok(())));
+    let telling = asleep(&silo).await;
 
     let (hold, until) = B::Channels::channel(Capacity::Unbounded);
     assert!(B::Channels::try_send(&keep, until).is_ok());
     let clock = GrainId::<ClockApi<Local>>::new(());
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let asked = silo.binding.now();
     let (wake, ringing) = rung::<B>(3, asked);
     assert!(client.post_local(&clock, wake).await.is_ok());
@@ -310,7 +309,7 @@ async fn stuck<B: Binding + SpawnLocal>(binding: B, retry: Duration) -> Stuck<B>
 
 /// Wait until the sleeper asks nothing until it is poked, or the next deadline
 /// comes, and hand back what ends the telling that showed it.
-async fn asleep<B: Binding + SpawnLocal>(silo: &'static Tower<B>) -> Sender<B, ()> {
+async fn asleep<B: Binding + SpawnLocal>(silo: &Belfry<B>) -> Sender<B, ()> {
     let (wake, mut ringing) = rung::<B>(2, silo.binding.now());
     assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
     rings(silo, &mut ringing).await
@@ -322,7 +321,7 @@ async fn asleep<B: Binding + SpawnLocal>(silo: &'static Tower<B>) -> Sender<B, (
 /// answer, and the clock had no room to hear of that for longer than the
 /// response timeout.
 async fn unheard<B: Binding + SpawnLocal>(
-    silo: &'static Tower<B>,
+    silo: &Belfry<B>,
     keep: &Sender<B, Receiver<B, ()>>,
     within: Duration,
 ) -> Sender<B, ()> {
@@ -351,7 +350,7 @@ async fn unheard<B: Binding + SpawnLocal>(
 /// Wait until the grain behind `ringing` is told that it is due, and hand
 /// back what ends that.
 async fn rings<B: Binding>(
-    silo: &'static Tower<B>,
+    silo: &Belfry<B>,
     ringing: &mut Receiver<B, Sender<B, ()>>,
 ) -> Sender<B, ()> {
     let rang = ended_within(
@@ -380,13 +379,13 @@ pub async fn clocks_whose_mailbox_stayed_full_wake_their_grains<H: ReminderHarne
         drop(stuck.hold);
         if earlier {
             let (wake, mut ringing) = rung::<H::Binding>(4, stuck.asked.saturating_sub(PERIOD));
-            assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
-            rings(silo, &mut ringing).await;
+            assert_eq!(ask_clock(&silo, wake).await, Ok(Ok(())));
+            rings(&silo, &mut ringing).await;
         } else {
             silo.once(BELL, "later", PERIOD, 1).await;
             silo.reaches(BELL, 1).await;
         }
-        rings(silo, &mut stuck.ringing).await;
+        rings(&silo, &mut stuck.ringing).await;
     }
 }
 
@@ -421,7 +420,7 @@ pub async fn grains_a_full_clock_did_not_hear_of_are_told_again<H: ReminderHarne
 ) {
     let (silo, _running, keep) = held_tower(binding, PERIOD, &unscanned(), MemoryStores);
     silo.every(BELL, "beat", SLOW, 1).await;
-    let hold = unheard(silo, &keep, SLOW).await;
+    let hold = unheard(&silo, &keep, SLOW).await;
     drop(hold);
     let struck = silo.total(BELL).await;
     silo.reaches(BELL, struck + 3).await;
@@ -438,7 +437,7 @@ pub async fn lookouts_a_full_clock_did_not_hear_of_go_on_looking<H: ReminderHarn
     next::<H::Binding>(&mut pages).await;
     // The first look ends.
     silo.settle().await;
-    let hold = unheard(silo, &keep, SLOW).await;
+    let hold = unheard(&silo, &keep, SLOW).await;
     while <H::Binding as Binding>::Channels::try_recv(&mut pages).is_some() {}
     drop(hold);
     for _ in 0..3 {
@@ -456,7 +455,7 @@ pub async fn clocks_still_to_hear_of_a_grain_hold_up_no_drain<H: ReminderHarness
     let retry = RESPONSE_TIMEOUT * 1_000;
     let (silo, running, keep) = held_tower(binding, retry, &unscanned(), MemoryStores);
     silo.every(BELL, "beat", SLOW, 1).await;
-    let hold = unheard(silo, &keep, SLOW).await;
+    let hold = unheard(&silo, &keep, SLOW).await;
     drop(hold);
     let drain = running.drain(DrainConfig::default());
     let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await;
@@ -488,12 +487,12 @@ async fn drains_with_a_full_clock<B: Binding + SpawnLocal + Clone>(binding: B, u
         let (silo, running, keep) = held_tower(binding.clone(), PERIOD, &unscanned(), MemoryStores);
         let far = silo.binding.now() + RESPONSE_TIMEOUT * 1_000;
         let (wake, mut ringing) = rung::<B>(1, far);
-        assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
-        drop(asleep(silo).await);
+        assert_eq!(ask_clock(&silo, wake).await, Ok(Ok(())));
+        drop(asleep(&silo).await);
         let (hold, until) = B::Channels::channel(Capacity::Unbounded);
         assert!(B::Channels::try_send(&keep, until).is_ok());
         let clock = GrainId::<ClockApi<Local>>::new(());
-        let client = &Client::new(silo);
+        let client = &Client::new(&silo);
         if unheard == Unheard::Flush {
             assert!(client.post_local(&clock, Slots).await.is_ok());
             assert!(client.post_local(&clock, Slots).await.is_ok());
@@ -507,7 +506,7 @@ async fn drains_with_a_full_clock<B: Binding + SpawnLocal + Clone>(binding: B, u
                 // waits for its turn.
                 assert!(client.post_local(&clock, Slots).await.is_ok());
                 assert!(B::Channels::try_send(&hold, ()).is_ok());
-                told = Some(rings(silo, &mut ringing).await);
+                told = Some(rings(&silo, &mut ringing).await);
             }
             if unheard == Unheard::Ended {
                 told = None;
@@ -515,7 +514,7 @@ async fn drains_with_a_full_clock<B: Binding + SpawnLocal + Clone>(binding: B, u
             silo.binding.sleep(BUSY_RESPONSE * 4).await;
             drop(hold);
             if unheard == Unheard::Flush {
-                told = Some(rings(silo, &mut ringing).await);
+                told = Some(rings(&silo, &mut ringing).await);
             }
             drop(told);
         };
@@ -533,7 +532,7 @@ async fn drains_with_a_full_clock<B: Binding + SpawnLocal + Clone>(binding: B, u
         let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await;
         assert_eq!(drained, Some(Drained::default()), "the clock held it up");
         assert_eq!(
-            ask_clock(silo, Slots).await,
+            ask_clock(&silo, Slots).await,
             Ok(0),
             "the clock kept a grain"
         );
@@ -576,27 +575,27 @@ pub async fn drains_wait_for_a_grain_that_asked_anew_before_a_late_answer<H: Rem
     let (silo, running, keep) = held_tower(binding, retry, &unscanned(), MemoryStores);
     let far = silo.binding.now() + RESPONSE_TIMEOUT * 1_000;
     let (wake, mut ringing) = rung::<H::Binding>(1, far);
-    assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
+    assert_eq!(ask_clock(&silo, wake).await, Ok(Ok(())));
     // Has the drains wait while the first grain is in no entry.
     let (wake, mut others) = rung::<H::Binding>(2, far);
-    assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
+    assert_eq!(ask_clock(&silo, wake).await, Ok(Ok(())));
 
     let drains = pin!(join(
         running.drain(DrainConfig::default()),
         running.drain(DrainConfig::default()),
     ));
     let asking = async {
-        let first = rings(silo, &mut ringing).await;
-        let second = rings(silo, &mut ringing).await;
+        let first = rings(&silo, &mut ringing).await;
+        let second = rings(&silo, &mut ringing).await;
         let other = [
-            rings(silo, &mut others).await,
-            rings(silo, &mut others).await,
+            rings(&silo, &mut others).await,
+            rings(&silo, &mut others).await,
         ];
 
         let (hold, until) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
         assert!(<H::Binding as Binding>::Channels::try_send(&keep, until).is_ok());
         let clock = GrainId::<ClockApi<Local>>::new(());
-        let client = &Client::new(silo);
+        let client = &Client::new(&silo);
         while client.post_local(&clock, Slots).await.is_ok() {}
         drop(first);
         silo.binding.sleep(BUSY_RESPONSE * 2).await;
@@ -604,15 +603,15 @@ pub async fn drains_wait_for_a_grain_that_asked_anew_before_a_late_answer<H: Rem
 
         drop(second);
         let let_go = async {
-            while ask_clock(silo, Slots).await != Ok(1) {
+            while ask_clock(&silo, Slots).await != Ok(1) {
                 silo.binding.sleep(PERIOD).await;
             }
         };
         let let_go = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, let_go).await;
         assert!(let_go.is_some(), "the clock kept the grain that was told");
         let (wake, mut ringing) = rung::<H::Binding>(1, far);
-        assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
-        let anew = rings(silo, &mut ringing).await;
+        assert_eq!(ask_clock(&silo, wake).await, Ok(Ok(())));
+        let anew = rings(&silo, &mut ringing).await;
 
         // The clock hears of the first telling.
         silo.binding.sleep(retry).await;
@@ -636,7 +635,7 @@ pub async fn drains_wait_for_a_grain_that_asked_anew_before_a_late_answer<H: Rem
     let clean = (Drained::default(), Drained::default());
     assert_eq!(drained, Some(clean), "the clock held them up");
     assert_eq!(
-        ask_clock(silo, Slots).await,
+        ask_clock(&silo, Slots).await,
         Ok(0),
         "the clock kept a grain"
     );
@@ -652,6 +651,7 @@ pub async fn drains_without_a_clock_return<H: ReminderHarness>(binding: H::Bindi
     drop(never_started);
     let (silo, boot) = tower(binding, boot, clock, &unscanned(), MemoryStores);
     let running = started(boot.start(silo));
+    let silo = running.handle();
     let drain = running.drain(DrainConfig::default());
     let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await;
     let uncounted = Drained {
@@ -669,11 +669,17 @@ pub async fn reminders_with_an_undrained_clock_do_not_start<H: ReminderHarness>(
     let mut boot = Boot::new();
     let config = ClockConfig::default();
     let clock = local::pin_all(&mut boot, config.host, Clock::new(&config));
+    let (first, mut withheld) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let binding = Withheld {
+        inner: binding,
+        first,
+    };
     let (silo, boot) = tower(binding, boot, clock, &unscanned(), MemoryStores);
     let refused = boot.start(silo).err();
     assert!(
         matches!(refused, Some(NotStarted::UndrainedClock { .. })),
         "{refused:?}"
     );
-    assert_ne!(ask_clock(silo, Slots).await, Ok(0), "the clock was started");
+    let task = <H::Binding as Binding>::Channels::try_recv(&mut withheld);
+    assert!(task.is_none(), "the clock was started");
 }

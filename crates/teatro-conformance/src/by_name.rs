@@ -52,6 +52,7 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -363,8 +364,8 @@ impl<B: Binding> Silo for Node<B> {
         self.network.as_ref()
     }
 
-    fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
-        let _test_gone = B::Channels::try_send(&self.lost, (self.me, lost.loss));
+    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+        let _test_gone = B::Channels::try_send(&silo.lost, (silo.me, lost.loss));
     }
 }
 
@@ -435,7 +436,7 @@ const CALLER: Plan = Plan {
 /// A silo started in a [`Town`].
 struct Site<B: Binding> {
     me: KitPeer,
-    silo: &'static Node<B>,
+    silo: Held<Node<B>>,
     client: Client<Node<B>>,
     running: Running<Node<B>>,
 }
@@ -451,7 +452,7 @@ struct Town<B: Binding> {
     frames: Vec<(KitPeer, KitInbox<B>)>,
     /// Ends the reader of a silo's frames.
     readers: Vec<(KitPeer, Sender<B, ()>)>,
-    first: Option<&'static Node<B>>,
+    first: Option<Held<Node<B>>>,
     cluster: ClusterConfig,
     /// After how long without a message a note retires.
     idle: Option<Duration>,
@@ -523,10 +524,12 @@ impl<B: Binding + SpawnLocal + Clone> Town<B> {
         let config = HostConfig::default;
         let exchange = self
             .first
+            .as_ref()
             .and_then(|first| first.exchange.share())
             .unwrap_or_else(|| local::pin_all(&mut boot, config(), Exchange::default()));
         let claims = self
             .first
+            .as_ref()
             .and_then(|first| first.claims.share())
             .unwrap_or_else(|| {
                 let claims = KitClaims::new(self.cluster.renew_every);
@@ -565,7 +568,7 @@ impl<B: Binding + SpawnLocal + Clone> Town<B> {
             location_ttl: Some(self.location_ttl),
             ..PoolConfig::builder().members(MEMBERS).build()
         };
-        let silo: &'static Node<B> = Box::leak(Box::new(Node {
+        let silo = Node {
             me,
             binding: self.binding.clone(),
             config: SiloConfig::builder()
@@ -592,16 +595,17 @@ impl<B: Binding + SpawnLocal + Clone> Town<B> {
             ran: self.ran.0.clone(),
             lost: self.lost.0.clone(),
             busy: self.busy.0.clone(),
-        }));
+        };
         let running = started(boot.start(silo));
-        self.first.get_or_insert(silo);
+        let silo = running.handle();
+        self.first.get_or_insert_with(|| silo.clone());
         let Some(at) = self.frames.iter().position(|(peer, _)| *peer == me) else {
             unreachable!("no silo starts twice");
         };
         let (_, frames) = self.frames.remove(at);
         let (end, ended) = B::Channels::channel(Capacity::ONE);
         self.readers.push((me, end));
-        read(silo, frames, ended);
+        read(&silo, frames, ended);
         let (last, mut taken) = B::Channels::channel(Capacity::ONE);
         let telling: LocalTask = Box::pin(async move {
             let _test_gone = B::Channels::try_send(&last, ());
@@ -610,8 +614,8 @@ impl<B: Binding + SpawnLocal + Clone> Town<B> {
         heard(&self.binding, &mut taken).await;
         Site {
             me,
+            client: running.client(),
             silo,
-            client: Client::new(silo),
             running,
         }
     }
@@ -663,7 +667,7 @@ impl<B: Binding + SpawnLocal + Clone> Town<B> {
     }
 
     async fn forget(&mut self, site: &Site<B>) {
-        let _seen = ask_exchange(site.silo, Log).await;
+        let _seen = ask_exchange(&site.silo, Log).await;
         let _turns = self.turns();
         let _losses = self.losses();
         let _asked = drained::<B, _>(&mut self.asked.1);
@@ -751,11 +755,11 @@ impl<B: Binding + SpawnLocal> Site<B> {
     }
 
     async fn rig(&self, rig: Rig) {
-        ask_exchange(self.silo, rig).await;
+        ask_exchange(&self.silo, rig).await;
     }
 
     async fn log(&self) -> Vec<Seen> {
-        ask_exchange(self.silo, Log).await
+        ask_exchange(&self.silo, Log).await
     }
 
     /// Who listens for the grain [`KEY`] of `I`.
@@ -764,7 +768,7 @@ impl<B: Binding + SpawnLocal> Site<B> {
             interface: Fingerprint::interface::<I>(),
             key: counter_key(KEY),
         };
-        ask_exchange(self.silo, listeners).await
+        ask_exchange(&self.silo, listeners).await
     }
 
     /// Ask the directory `msg`, as this silo's test.
@@ -797,10 +801,11 @@ impl<B: Binding + SpawnLocal> Site<B> {
 /// that tells its sender whether the silo took it, until `ended` hears of it.
 /// A silo that hangs answers none.
 fn read<B: Binding + SpawnLocal>(
-    silo: &'static Node<B>,
+    silo: &Held<Node<B>>,
     mut frames: KitInbox<B>,
     mut ended: Receiver<B, ()>,
 ) {
+    let reader = silo.clone();
     let reading: LocalTask = Box::pin(async move {
         loop {
             let next = match select(
@@ -815,14 +820,15 @@ fn read<B: Binding + SpawnLocal>(
             let Some((Receive { from, frame }, receipt)) = next else {
                 break;
             };
+            let silo = reader.clone();
             let taking: LocalTask = Box::pin(async move {
-                if ask_exchange(silo, Hushed(silo.me)).await {
+                if ask_exchange(&silo, Hushed(silo.me)).await {
                     return;
                 }
-                let taken = Client::new(silo).receive_local(from, frame).await;
+                let taken = Client::new(&silo).receive_local(from, frame).await;
                 let _sender_gone = B::Channels::try_send(&receipt, taken.map(|()| None));
             });
-            let _executor_gone = silo.binding().offer_local(taking).await;
+            let _executor_gone = reader.binding().offer_local(taking).await;
         }
     });
     assert!(

@@ -56,7 +56,7 @@ pub async fn claims_answered_while_the_spawner_is_full_are_not_lost<H: Harness>(
 ) {
     let capacities = (Capacity::ONE, Capacity::Unbounded);
     let mut succession = succession::<H>(binding.clone(), capacities).await;
-    let right = &Client::new(succession.right);
+    let right = &Client::new(&succession.right);
     succession.hold_the_spawner().await;
     let (added, _running) = join(ask::<_, CounterApi, _>(right, UNCLAIMED, Add(1)), async {
         binding.sleep(RESPONSE_TIMEOUT / 10).await;
@@ -77,7 +77,7 @@ pub async fn outcomes_answered_while_the_spawner_is_full_are_not_lost<H: Harness
 ) {
     let capacities = (Capacity::ONE, Capacity::Unbounded);
     let mut succession = succession::<H>(binding.clone(), capacities).await;
-    let right = &Client::new(succession.right);
+    let right = &Client::new(&succession.right);
     let (key, other) = (72, 73);
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
     assert_eq!(ask::<_, CounterApi, _>(right, other, Add(3)).await, Ok(3));
@@ -152,10 +152,10 @@ pub async fn replies_to_other_silos_while_the_spawner_is_full_are_answered<H: Ha
         (None, (None, None), None, None, Some(spawns)),
     );
     let key = 74;
-    let added = ask::<_, CounterApi, _>(&Client::new(right), key, Add(1)).await;
+    let added = ask::<_, CounterApi, _>(&Client::new(&right), key, Add(1)).await;
     assert_eq!(added, Ok(1));
-    hold_the_spawner(right, &holds, &mut held).await;
-    let added = ask::<_, CounterApi, _>(&Client::new(left), key, Add(1)).await;
+    hold_the_spawner(&right, &holds, &mut held).await;
+    let added = ask::<_, CounterApi, _>(&Client::new(&left), key, Add(1)).await;
     drop(unhold);
     assert_eq!(added, Ok(2), "the call from another silo was not answered");
 }
@@ -178,28 +178,28 @@ pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(bindi
         (None, None, Some(spawns), None, None),
         Some(Holding::InTurn(offer, true)),
     );
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let key = 75;
     // No grain needs the spawner once it is held, not even the counter that
     // hears of the refused calls.
     for counter in [key, UNSERVED] {
         assert_eq!(count(client, counter).await, Ok(0));
     }
-    hold_the_spawner(left, &holds, &mut held).await;
+    hold_the_spawner(&left, &holds, &mut held).await;
     // The ingress reads the queue of its peers and the silo's own in turn, so
     // the second frame it takes in finds everything queued before both done.
     let settled = || async {
         for _ in 0..2 {
-            from_right(left, add_one(key, Kind::Reply(u64::MAX))).await;
+            from_right(&left, add_one(key, Kind::Reply(u64::MAX))).await;
         }
     };
     // The link holds the first reply, the second fills its mailbox, and the
     // third waits for room there.
-    from_right(left, add_one(key, Kind::Call(1))).await;
+    from_right(&left, add_one(key, Kind::Call(1))).await;
     let first = <H::Binding as Binding>::Channels::recv(&mut handed).await;
     assert!(first.is_some(), "the link was handed no frame");
     for id in [2, 3] {
-        from_right(left, add_one(key, Kind::Call(id))).await;
+        from_right(&left, add_one(key, Kind::Call(id))).await;
         assert_eq!(count(client, key).await, Ok(u32::try_from(id).unwrap_or(0)));
         settled().await;
     }
@@ -260,10 +260,10 @@ pub async fn calls_nobody_here_serves_are_declined_while_the_spawner_is_full<H: 
         tuning,
         (None, None, Some(spawns), None, None),
     );
-    hold_the_spawner(left, &holds, &mut held).await;
+    hold_the_spawner(&left, &holds, &mut held).await;
     let get = Fingerprint::message::<Get>();
     let call = raw::<NobodyApi>(1, get, Kind::Call(9), Vec::new());
-    let declined = Client::new(left).receive_local(RIGHT, call).await;
+    let declined = Client::new(&left).receive_local(RIGHT, call).await;
     assert_eq!(declined, Err(Declined::Busy));
     drop(unhold);
 }

@@ -48,6 +48,7 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalDriver;
@@ -122,6 +123,7 @@ use super::raw;
 use super::reply_to;
 use super::spawn_gate;
 use super::spawned_at_once;
+use super::started;
 use super::steered_cluster;
 use super::tick;
 use super::watched_holding;
@@ -219,6 +221,7 @@ impl<B: Binding + SpawnLocal> Narrow<B> {
 
 impl<B: Binding> Binding for Narrow<B> {
     type Channels = B::Channels;
+    type Handles = B::Handles;
     type Sleep = B::Sleep;
 
     fn now(&self) -> Duration {
@@ -283,7 +286,7 @@ pub async fn tasks_the_executor_has_no_room_for_run_later<H: Harness>(binding: H
         let task: LocalTask = Box::pin(async move {
             let _test_gone = <H::Binding as Binding>::Channels::try_send(&ran, n);
         });
-        assert!(spawned_at_once(silo, task), "the spawner took no task");
+        assert!(spawned_at_once(&silo, task), "the spawner took no task");
     }
     drop(ran);
     let mut seen = 0;
@@ -301,7 +304,7 @@ pub async fn tasks_the_executor_has_no_room_for_run_later<H: Harness>(binding: H
 pub async fn grains_the_executor_has_no_room_for_are_activated_later<H: Harness>(
     binding: H::Binding,
 ) {
-    let client = &Client::new(Kit::start(Narrow::new(binding), None));
+    let client = &Client::new(&Kit::start(Narrow::new(binding), None));
     let added = join_all((0..BURST).map(|key| ask::<_, CounterApi, _>(client, key + 100, Add(1))));
     for (key, added) in added.await.into_iter().enumerate() {
         assert_eq!(added, Ok(1), "counter {key}");
@@ -313,7 +316,7 @@ pub async fn grains_the_executor_has_no_room_for_are_activated_later<H: Harness>
 pub async fn items_the_executor_has_no_room_for_are_delivered_later<H: Harness>(
     binding: H::Binding,
 ) {
-    let client = &Client::new(Kit::start(Narrow::new(binding.clone()), None));
+    let client = &Client::new(&Kit::start(Narrow::new(binding.clone()), None));
     for key in 0..BURST {
         assert_eq!(
             ask::<_, CounterApi, _>(client, key + 100, Listen { stream: key + 100 }).await,
@@ -336,7 +339,7 @@ pub async fn items_the_executor_has_no_room_for_are_delivered_later<H: Harness>(
 /// The outcomes of more calls than the executor has room to hand on at
 /// once all reach the grains that made them.
 pub async fn outcomes_the_executor_has_no_room_for_arrive_later<H: Harness>(binding: H::Binding) {
-    let client = &Client::new(Kit::start(Narrow::new(binding.clone()), None));
+    let client = &Client::new(&Kit::start(Narrow::new(binding.clone()), None));
     let other = 99;
     assert_eq!(ask::<_, CounterApi, _>(client, other, Add(5)).await, Ok(5));
     for key in 0..BURST {
@@ -456,8 +459,8 @@ impl<B: Binding> Silo for Spawnless<B> {
         &self.config
     }
 
-    fn undelivered(&'static self, lost: &Undeliverable<Infallible>) {
-        if let Some(told) = &self.told {
+    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<Infallible>) {
+        if let Some(told) = &silo.told {
             let _test_gone = B::Channels::try_send(told, lost.clone());
         }
     }
@@ -472,9 +475,9 @@ teatro_silo::routes!(impl<B: Binding> Spawnless<B> {
 fn spawnless<B: Binding + SpawnLocal>(
     binding: B,
     told: Option<<B::Channels as Channels>::Sender<Undeliverable<Infallible>>>,
-) -> &'static Spawnless<B> {
+) -> Client<Spawnless<B>> {
     let mut boot = Boot::new();
-    let silo: &'static Spawnless<B> = Box::leak(Box::new(Spawnless {
+    let silo = Spawnless {
         binding,
         config: SiloConfig::default(),
         told,
@@ -484,18 +487,17 @@ fn spawnless<B: Binding + SpawnLocal>(
             HostConfig::default(),
             [(1, Namesake::default()), (2, Namesake::default())],
         ),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    silo
+    };
+    started(boot.start(silo)).client()
 }
 
 /// The outcome of a call reaches a pinned grain of the same silo although no
 /// task can carry it there, on a silo without a network too.
 pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H::Binding) {
-    let silo = spawnless(binding.clone(), None);
+    let client = &spawnless(binding.clone(), None);
     let (named, asker) = (GrainId::new(1), GrainId::new(2));
     let called = CallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
-        &mut Client::new(silo),
+        &mut client.clone(),
         &named,
         Name,
         &asker,
@@ -504,7 +506,7 @@ pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H:
     .await;
     assert!(called.is_ok(), "the call was handed back");
     let arrived = eventually(&binding, || async {
-        match Client::new(silo).request_local(&asker, LastNamed).await {
+        match client.request_local(&asker, LastNamed).await {
             Ok(awaiting) => awaiting.reply().await == Ok(Some(Ok(1))),
             Err(_) => false,
         }
@@ -517,10 +519,10 @@ pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H:
 /// task to carry it: no grain of the silo serves its key.
 pub async fn lone_silos_hear_of_outcomes_nothing_takes<H: Harness>(binding: H::Binding) {
     let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let silo = spawnless(binding, Some(ear));
+    let client = &spawnless(binding, Some(ear));
     let (named, asker) = (GrainId::new(1), GrainId::new(3));
     let called = CallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
-        &mut Client::new(silo),
+        &mut client.clone(),
         &named,
         Name,
         &asker,
@@ -530,7 +532,7 @@ pub async fn lone_silos_hear_of_outcomes_nothing_takes<H: Harness>(binding: H::B
     assert!(called.is_ok(), "the call was handed back");
     // The namesake's next turn comes after the one the call queued, whose
     // outcome is dropped as that turn ends.
-    let next = Client::new(silo).request_local(&named, LastNamed).await;
+    let next = client.request_local(&named, LastNamed).await;
     let Ok(next) = next else {
         unreachable!("the namesake takes requests");
     };
@@ -543,7 +545,7 @@ pub async fn lone_silos_hear_of_outcomes_nothing_takes<H: Harness>(binding: H::B
 
 /// A call that comes back to its sender has no outcome besides.
 pub async fn calls_handed_back_have_no_outcome<H: Harness>(binding: H::Binding) {
-    let client = &Client::new(spawnless(binding, None));
+    let client = &spawnless(binding, None);
     let (nobody, asker) = (GrainId::new(3), GrainId::new(2));
     let mut from = client.clone();
     let called = CallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
@@ -587,13 +589,13 @@ pub async fn calls_without_room_for_their_task_are_refused<H: Harness>(binding: 
     };
     let gates = (None, None, Some(spawns), None, None);
     let (left, _right, _third) = watched_with::<Narrowed<H>>(narrow.clone(), tuning, gates);
-    hold_the_spawner(left, &holds, &mut held).await;
+    hold_the_spawner(&left, &holds, &mut held).await;
     drop(gone);
     let refuses = || async { narrow.spawn_local(Box::pin(ready(()))).is_err() };
     assert!(eventually(&narrow, refuses).await, "the executor runs on");
     for kind in [Kind::Call(9), Kind::Send] {
         let frame = add_one(101, kind);
-        let received = Client::new(left).receive_local(RIGHT, frame).await;
+        let received = Client::new(&left).receive_local(RIGHT, frame).await;
         assert_eq!(received, Err(Declined::Busy), "{kind:?}");
     }
 }
@@ -621,7 +623,7 @@ pub async fn frames_whose_task_ends_unheard_may_have_been_taken<H: Harness>(bind
     };
     let gates = (Some(saves), None, None, None, None);
     let (left, _right, _third) = watched_with::<Narrowed<H>>(narrow, tuning, gates);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let held = GrainId::<CounterApi>::new(HELD);
     assert!(client.post_local(&held, Add(1)).await.is_ok());
     let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
@@ -648,7 +650,7 @@ pub async fn calls_the_executor_has_no_room_for_are_answered_later<H: Harness>(
 ) {
     let narrow = Narrow::new(binding);
     let (left, _right) = cluster::<Narrowed<H>>(narrow.clone(), Role::Remote, Role::Host, None);
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     advertised(&narrow, left).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 100, Add(1)).await, Ok(1));
     let calls = join_all((0..BURST).map(|_| ask::<_, CounterApi, _>(left, 100, Add(1))));
@@ -667,7 +669,7 @@ pub async fn drains_return_although_the_executor_is_gone<H: Harness>(binding: H:
     });
     let config = HostConfig::default;
     let (silo, running) = Kit::running(narrow.clone(), config(), config());
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(count(client, 1).await, Ok(0));
     let (alive, mut dropped) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::ONE);
     let held: LocalTask = Box::pin(async move {
@@ -763,6 +765,7 @@ impl<B: Binding> Shutting<B> {
 
 impl<B: Binding> Binding for Shutting<B> {
     type Channels = B::Channels;
+    type Handles = B::Handles;
     type Sleep = B::Sleep;
 
     fn now(&self) -> Duration {
@@ -853,23 +856,23 @@ pub async fn replies_nobody_has_room_to_decode_arrive<H: Harness>(binding: H::Bi
         tuning,
         (None, None, Some(spawns), None, None),
     );
-    located_on_right(&binding, left, (&mut right, &mut third), 82).await;
+    located_on_right(&binding, &left, (&mut right, &mut third), 82).await;
     // The suite's links start a task per frame, so the call leaves first.
-    let (awaiting, call) = calling(&binding, left, (&mut right, &mut third), 82).await;
+    let (awaiting, call) = calling(&binding, &left, (&mut right, &mut third), 82).await;
     let Some(reply) = reply_to(&call, 0, 9) else {
         unreachable!("the frame is a call");
     };
-    hold_the_spawner(left, &holds, &mut held).await;
+    hold_the_spawner(&left, &holds, &mut held).await;
     drop(open);
     assert!(
         binding.spawn_local(Box::pin(async {})).is_err(),
         "the executor has room"
     );
     assert!(
-        !spawned_at_once(left, Box::pin(async {})),
+        !spawned_at_once(&left, Box::pin(async {})),
         "the spawner has room"
     );
-    from_right(left, reply).await;
+    from_right(&left, reply).await;
     assert_eq!(awaiting.reply().await, Ok(9));
 }
 
@@ -910,7 +913,7 @@ async fn overdue<H: Harness>(binding: H::Binding, frame: KitFrame, returned: boo
         Tuning::LOOSE,
         (None, None, None, Some(Ear::Told(ear)), None),
     );
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     assert_eq!(count(client, OVERDUE).await, Ok(0));
     let interface = Fingerprint::interface::<NobodyApi>();
     let claimed = claims_of(client, THIRD, interface, OVERDUE).await;
@@ -1064,23 +1067,23 @@ pub async fn refusals_waiting_at_a_full_link_hold_up_no_frame<H: Harness>(bindin
         (None, None, Some(spawns), None, None),
         Some(super::Holding::InTurn(offer, true)),
     );
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     let key = 75;
     // None of these needs a task once there is no room for one.
     for counter in [key, UNSERVED] {
         assert_eq!(count(client, counter).await, Ok(0));
     }
     claim_as(client, THIRD, UNCLAIMED).await;
-    hold_the_spawner(left, &holds, &mut held).await;
+    hold_the_spawner(&left, &holds, &mut held).await;
     // The link holds the first reply, and its mailbox the second once the
     // ingress took in what is queued behind it.
-    from_right(left, add_one(key, Kind::Call(1))).await;
+    from_right(&left, add_one(key, Kind::Call(1))).await;
     let first = <H::Binding as Binding>::Channels::recv(&mut handed).await;
     assert!(first.is_some(), "the link was handed no frame");
-    from_right(left, add_one(key, Kind::Call(2))).await;
+    from_right(&left, add_one(key, Kind::Call(2))).await;
     assert_eq!(count(client, key).await, Ok(2));
     for _ in 0..2 {
-        from_right(left, add_one(key, Kind::Reply(u64::MAX))).await;
+        from_right(&left, add_one(key, Kind::Reply(u64::MAX))).await;
     }
     drop(open);
 
@@ -1142,26 +1145,26 @@ pub async fn outcomes_nobody_has_room_to_carry_arrive_later<H: Harness>(binding:
     let (left, mut right, mut third) =
         watched_with::<Shuttable<H>>(binding.clone(), TIGHT_SPAWNER, gates);
     let (here, other, away) = (80, 81, 82);
-    let client = &Client::new(left);
+    let client = &Client::new(&left);
     assert_eq!(ask::<_, CounterApi, _>(client, other, Add(3)).await, Ok(3));
     assert_eq!(count(client, here).await, Ok(0));
-    located_on_right(&binding, left, (&mut right, &mut third), away).await;
+    located_on_right(&binding, &left, (&mut right, &mut third), away).await;
     let mut calls = Vec::new();
     for _ in 0..3 {
-        let (awaiting, call) = calling(&binding, left, (&mut right, &mut third), away).await;
+        let (awaiting, call) = calling(&binding, &left, (&mut right, &mut third), away).await;
         let Some(reply) = reply_to(&call, 0, 9) else {
             unreachable!("the frame is a call");
         };
         calls.push((awaiting, reply));
     }
-    hold_the_spawner(left, &holds, &mut held).await;
+    hold_the_spawner(&left, &holds, &mut held).await;
     binding.shut();
     assert!(
         binding.spawn_local(Box::pin(async {})).is_err(),
         "the executor has room"
     );
     assert!(
-        !spawned_at_once(left, Box::pin(async {})),
+        !spawned_at_once(&left, Box::pin(async {})),
         "the spawner has room"
     );
     for asker in [here, away] {
@@ -1181,7 +1184,7 @@ pub async fn outcomes_nobody_has_room_to_carry_arrive_later<H: Harness>(binding:
     // The ingress reads what peers and the silo itself send it in turns, so
     // whatever of the two outcomes the silo queued there is read by the last.
     for (awaiting, reply) in calls {
-        from_right(left, reply).await;
+        from_right(&left, reply).await;
         assert_eq!(awaiting.reply().await, Ok(9));
     }
     let room = <H::Binding as Binding>::Channels::try_recv(&mut open);
@@ -1596,7 +1599,7 @@ async fn crowded<H: Harness>(
     keys: core::ops::Range<u32>,
     patience: Duration,
 ) -> (
-    &'static Kit<H::Binding>,
+    Held<Kit<H::Binding>>,
     Holding<H::Binding>,
     Receiver<H::Binding, ()>,
 ) {
@@ -1624,7 +1627,7 @@ async fn crowded<H: Harness>(
         tuning,
         (None, (None, None), None, None, Some(spawns)),
     );
-    let client = &Client::new(right);
+    let client = &Client::new(&right);
     for key in keys {
         assert_eq!(
             ask::<_, CounterApi, _>(client, key, Listen { stream: 21 }).await,
@@ -1642,7 +1645,7 @@ pub async fn items_a_full_spawner_has_no_room_for_are_delivered_once<H: Harness>
 ) {
     let patience = Duration::from_millis(10);
     let (right, (holds, release), _held) = crowded::<H>(binding.clone(), 100..106, patience).await;
-    let client = &Client::new(right);
+    let client = &Client::new(&right);
     // The spawner starts the fanout's task and the one its subscribers'
     // grain hands out, and holds the next.
     for _task in 0..3 {
@@ -1694,12 +1697,12 @@ pub async fn items_the_spawner_takes_no_task_for_are_reported_refused<H: Harness
     let patience = Duration::from_millis(10);
     let (right, (holds, release), mut held) =
         crowded::<H>(binding.clone(), 100..101, patience).await;
-    let client = &Client::new(right);
+    let client = &Client::new(&right);
     // Activated while the spawner still starts activations.
     for tally in [UNSERVED, UNDECODABLE, REFUSED, NEVER_RECEIVED, LOST] {
         assert_eq!(count(client, tally).await, Ok(0));
     }
-    hold_the_spawner(right, &holds, &mut held).await;
+    hold_the_spawner(&right, &holds, &mut held).await;
     tick(client, 21, 3).await;
     reported(&binding, client, REFUSED).await;
     let _let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
@@ -1749,7 +1752,7 @@ async fn missed_by_a_subscriber<H: Harness>(binding: H::Binding, mishaps: &[Mish
         tuning,
         (None, (None, None), Some(steer), None, None),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     // The first silo to call the grain keeping the subscribers holds it.
     let nobody = Unsubscribe { subscriber: 0 };
@@ -1838,7 +1841,7 @@ async fn unknown_everywhere<H: Harness>(binding: H::Binding) -> Client<Kit<H::Bi
         tuning,
         (None, (None, None), None, None, None),
     );
-    let right = &Client::new(right);
+    let right = &Client::new(&right);
     advertised(&binding, right).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, 61, Listen { stream: 21 }).await,
@@ -1900,7 +1903,7 @@ pub async fn items_a_fence_holds_back_are_reported_fenced<H: Harness>(binding: H
         tuning,
         (None, (None, None), None, None, Some(spawns)),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let enlisted = right
         .request_local(
@@ -1959,7 +1962,7 @@ async fn offered_again_before_the_turn<H: Harness>(binding: H::Binding, ticks: T
         },
         (None, (None, None), Some(steer), None, Some(spawns)),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     let listeners = 100..104;
     for key in listeners.clone() {

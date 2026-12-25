@@ -74,6 +74,7 @@ use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -119,6 +120,7 @@ use super::Ticks;
 use super::counter_key;
 use super::ended_within;
 use super::read_pair;
+use super::reminders::Withheld;
 use super::spawn_gate;
 use super::started;
 use super::write_pair;
@@ -669,8 +671,8 @@ impl<B: Binding> Silo for Depot<B> {
         self.network.as_ref()
     }
 
-    fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
-        let _test_gone = B::Channels::try_send(&self.lost, lost.loss);
+    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+        let _test_gone = B::Channels::try_send(&silo.lost, lost.loss);
     }
 }
 
@@ -799,7 +801,7 @@ struct Yard<B: Binding> {
     seed: Seed,
     wires: Vec<(KitPeer, KitFrames<B>)>,
     frames: Vec<(KitPeer, KitInbox<B>)>,
-    first: Option<&'static Depot<B>>,
+    first: Option<Held<Depot<B>>>,
     /// What the next silos do with stateless grains.
     kiosks: Kiosks,
     /// Whether the next silos claim the virtual ones they send to.
@@ -833,6 +835,10 @@ struct Yard<B: Binding> {
 
 impl<B: Binding + SpawnLocal + Clone> Yard<B> {
     fn new<H: Harness<Binding = B>>(binding: B) -> Self {
+        Self::seeded(binding, H::seed())
+    }
+
+    fn seeded(binding: B, seed: Seed) -> Self {
         let (wires, frames) = [ONE, TWO, NONE, LATER]
             .into_iter()
             .map(|peer| {
@@ -845,7 +851,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         let (lost, losses) = B::Channels::channel(Capacity::Unbounded);
         Self {
             binding,
-            seed: H::seed(),
+            seed,
             wires,
             frames,
             first: None,
@@ -908,14 +914,14 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         keys: &'static [u32],
         astray: Option<KitPeer>,
     ) -> Site<B> {
-        let (silo, running) = self.join(me, keys, astray);
-        let running = started(running);
-        self.first.get_or_insert(silo);
+        let running = started(self.join(me, keys, astray));
+        let silo = running.handle();
+        self.first.get_or_insert_with(|| silo.clone());
         let at = self.frames.iter().position(|(peer, _)| *peer == me);
         let Some((_, frames)) = at.map(|at| self.frames.remove(at)) else {
             unreachable!("no silo starts twice");
         };
-        read(silo, frames);
+        read(&silo, frames);
         let (last, mut taken) = B::Channels::channel(Capacity::ONE);
         let telling: LocalTask = Box::pin(async move {
             let _test_gone = B::Channels::try_send(&last, ());
@@ -923,7 +929,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         let _executor_gone = silo.binding().offer_local(telling).await;
         heard(&self.binding, &mut taken).await;
         Site {
-            client: Client::new(silo),
+            client: running.client(),
             running,
         }
     }
@@ -934,7 +940,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         me: KitPeer,
         keys: &'static [u32],
         astray: Option<KitPeer>,
-    ) -> (&'static Depot<B>, Result<Running<Depot<B>>, NotStarted>) {
+    ) -> Result<Running<Depot<B>>, NotStarted> {
         let mut boot = Boot::new();
         let config = ClusterConfig::builder()
             .fenced_retry(RETRY)
@@ -942,6 +948,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             .build();
         let claims = self
             .first
+            .as_ref()
             .and_then(|first| first.claims.share())
             .unwrap_or_else(|| {
                 let claims = KitClaims::new(config.renew_every);
@@ -985,7 +992,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         keys: &'static [u32],
         claims: Host<KitClaimsApi, Depot<B>>,
         network: Option<Network<Depot<B>>>,
-    ) -> (&'static Depot<B>, Result<Running<Depot<B>>, NotStarted>) {
+    ) -> Result<Running<Depot<B>>, NotStarted> {
         let config = HostConfig::default;
         let found = HostConfig {
             location_ttl: self.located_for,
@@ -1013,7 +1020,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
                 .subscriber::<BinApi, Arrived>(StoredConfig::default())
                 .finish();
         let virtual_kiosks = self.kiosks == Kiosks::Virtual;
-        let silo: &'static Depot<B> = Box::leak(Box::new(Depot {
+        let silo = Depot {
             me,
             binding: self.binding.clone(),
             config: SiloConfig::builder()
@@ -1071,8 +1078,8 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             ran: self.tells.0.clone(),
             lost: self.tells.2.clone(),
             busy: self.busy.0.clone(),
-        }));
-        (silo, boot.start(silo))
+        };
+        boot.start(silo)
     }
 
     /// Wait until the directory answers `located` for the shelf and the bin
@@ -1173,14 +1180,16 @@ async fn answering<B: Binding, F: Future>(
 
 /// Hand every frame arriving on `frames` to `silo`, each in a task of its
 /// own that tells its sender whether the silo took it.
-fn read<B: Binding + SpawnLocal>(silo: &'static Depot<B>, mut frames: KitInbox<B>) {
+fn read<B: Binding + SpawnLocal>(silo: &Held<Depot<B>>, mut frames: KitInbox<B>) {
+    let reader = silo.clone();
     let reading: LocalTask = Box::pin(async move {
         while let Some((Receive { from, frame }, receipt)) = B::Channels::recv(&mut frames).await {
+            let client = Client::new(&reader);
             let taking: LocalTask = Box::pin(async move {
-                let taken = Client::new(silo).receive_local(from, frame).await;
+                let taken = client.receive_local(from, frame).await;
                 let _sender_gone = B::Channels::try_send(&receipt, taken.map(|()| None));
             });
-            let _executor_gone = silo.binding().offer_local(taking).await;
+            let _executor_gone = reader.binding().offer_local(taking).await;
         }
     });
     assert!(
@@ -1345,20 +1354,19 @@ pub async fn outcomes_reach_grains_pinned_elsewhere<H: Harness>(binding: H::Bind
 /// A silo that joins a cluster without a spawner does not start, and nothing
 /// of it does; one with a spawner starts.
 pub async fn silos_in_a_cluster_need_a_spawner<H: Harness>(binding: H::Binding) {
-    let mut yard = Yard::new::<H>(binding);
+    let (first, mut withheld) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let withholding = Withheld {
+        inner: binding.clone(),
+        first,
+    };
+    let mut yard = Yard::seeded(withholding, H::seed());
     yard.spawning = Spawning::Nowhere;
-    let (silo, running) = yard.join(ONE, &[HERE], None);
+    let running = yard.join(ONE, &[HERE], None);
     assert_eq!(running.err(), Some(NotStarted::NoSpawner));
-    let client = &Client::new(silo);
-    let shelf = GrainId::<ShelfApi>::new(HERE);
-    let called = client.request_local(&shelf, Stow(7)).now_or_never();
-    let refused = called.map(|called| called.err().map(|undelivered| undelivered.error()));
-    assert_eq!(
-        refused,
-        Some(Some(CallError::Refused(Refusal::Other))),
-        "a grain started"
-    );
+    let task = <H::Binding as Binding>::Channels::try_recv(&mut withheld);
+    assert!(task.is_none(), "a grain started");
 
+    let mut yard = Yard::new::<H>(binding);
     let site = yard.start(ONE, &[HERE], None).await;
     for hosting in BOTH {
         assert_eq!(site.call(hosting, HERE, 7).await, Learnt::Told(Ok(7)));
@@ -1480,10 +1488,10 @@ pub async fn capabilities_pinned_elsewhere_are_not_looked_for<H: Harness>(bindin
 /// once, and drains cleanly.
 pub async fn lone_silos_refuse_grains_they_do_not_pin_at_once<H: Harness>(binding: H::Binding) {
     let mut yard = Yard::new::<H>(binding);
-    let (silo, running) = yard.build(Boot::new(), ONE, &[HERE], Host::nothing(), None);
+    let running = started(yard.build(Boot::new(), ONE, &[HERE], Host::nothing(), None));
     let site = Site {
-        client: Client::new(silo),
-        running: started(running),
+        client: running.client(),
+        running,
     };
     for hosting in BOTH {
         assert_eq!(site.call(hosting, HERE, 7).await, Learnt::Told(Ok(7)));

@@ -69,7 +69,7 @@ pub async fn reminders_of_many_grains_move_through_a_narrow_directory<H: Harness
         None,
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let due = RESPONSE_TIMEOUT * 2;
     let keys = 400..400 + MANY;
     for key in keys.clone() {
@@ -121,7 +121,7 @@ pub async fn stops_from_another_silo_win_while_the_reminder_s_grain_is_busy<H: H
         None,
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     time(
         left,
         241,
@@ -185,7 +185,7 @@ pub async fn stops_win_while_the_reminder_s_grain_is_busy_elsewhere<H: Harness>(
     let roles = (Role::Host, Role::Host);
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let plodding = RESPONSE_TIMEOUT / 2;
     let counter = GrainId::<CounterApi>::new(246);
     for duration in [plodding, Duration::ZERO] {
@@ -239,7 +239,7 @@ pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
         None,
         None,
     );
-    let left = &Client::new(left);
+    let left = &Client::new(&left);
     let refused = count(left, REFUSED).await.unwrap_or(0);
     let counter = GrainId::<CounterApi>::new(243);
     let plodding = RESPONSE_TIMEOUT * 3;
@@ -288,7 +288,7 @@ pub(crate) async fn failing_firing_is_given_up<H: Harness>(
         None,
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let counter = if elsewhere { right } else { left };
     assert_eq!(count(counter, key).await, Ok(0));
     let lost = count(left, NEVER_RECEIVED).await.unwrap_or(0);
@@ -339,7 +339,7 @@ pub async fn reminders_moved_onto_a_full_clock_still_fire<H: Harness>(binding: H
         None,
         None,
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     time(left, 206, "once", adding(REMINDER_PERIOD * 200, None, 1)).await;
     let due = REMINDER_PERIOD * 30;
     time(right, 207, "once", adding(due, None, 1)).await;
@@ -371,7 +371,7 @@ pub(crate) fn short_lease() -> ClusterConfig {
 pub async fn reminders_due_while_their_silo_is_fenced_fire_once<H: Harness>(binding: H::Binding) {
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, short_lease());
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let due = REMINDER_PERIOD * 5;
     time(right, 208, "once", adding(due, None, 1)).await;
     running.fencer().fence();
@@ -389,7 +389,7 @@ pub async fn reminders_due_while_their_silo_is_fenced_fire_once<H: Harness>(bind
 pub async fn periodic_reminders_keep_firing_across_a_fence<H: Harness>(binding: H::Binding) {
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, short_lease());
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     time(
         right,
         209,
@@ -426,7 +426,7 @@ pub async fn reminders_due_while_their_silo_stays_fenced_past_the_response_timeo
 ) {
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, short_lease());
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let due = REMINDER_IDLE * 3;
     time(right, 211, "once", adding(due, None, 1)).await;
     binding.sleep(REMINDER_IDLE * 2).await;
@@ -456,7 +456,7 @@ pub async fn reminders_of_a_silo_cut_off_for_good_fire_elsewhere<H: Harness>(bin
     let roles = (Role::Host, Role::Host);
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     advertised(&binding, left).await;
     time(right, 210, "once", adding(due, None, 1)).await;
     assert_eq!(reminders_held(right, 210).await, Some(RIGHT));

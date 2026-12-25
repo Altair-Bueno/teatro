@@ -1,6 +1,5 @@
 //! The silo of the suite: how it hosts its grains.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 #[cfg(feature = "tracing")]
@@ -31,6 +30,7 @@ use teatro_silo::ClockApi;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
 use teatro_silo::FiringConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
@@ -139,7 +139,7 @@ pub struct Kit<B: Binding> {
 }
 
 /// Hears of a message a suite silo gave up.
-pub(crate) type Hook<B> = fn(&'static Kit<B>, &Undeliverable<KitPeer>);
+pub(crate) type Hook<B> = fn(&Held<Kit<B>>, &Undeliverable<KitPeer>);
 
 /// Who hears of the messages a suite silo gave up, besides its counts.
 pub(crate) enum Ear<B: Binding> {
@@ -335,12 +335,12 @@ impl<B: Binding> Silo for Kit<B> {
         self.network.as_ref()
     }
 
-    fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
-        if let Some(count) = self.lost {
-            count(self, lost);
+    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+        if let Some(count) = silo.lost {
+            count(silo, lost);
         }
-        match &self.ear {
-            Some(Ear::Hook(hook)) => hook(self, lost),
+        match &silo.ear {
+            Some(Ear::Hook(hook)) => hook(silo, lost),
             Some(Ear::Told(told)) => {
                 let _test_gone = <B::Channels as Channels>::try_send(told, lost.clone());
             }
@@ -421,13 +421,13 @@ impl Tight {
 impl<B: Binding + SpawnLocal> Kit<B> {
     /// A silo hosting every suite grain on `binding`. Counters retire after
     /// `idle` without requests, when given.
-    pub fn start(binding: B, idle: Option<Duration>) -> &'static Self {
+    pub fn start(binding: B, idle: Option<Duration>) -> Held<Self> {
         Self::build(binding, idle, Tight::LOOSE)
     }
 
     /// A silo hosting every suite grain on `binding`, with the capacities
     /// of `tight` for counters.
-    pub fn build(binding: B, idle: Option<Duration>, tight: Tight) -> &'static Self {
+    pub fn build(binding: B, idle: Option<Duration>, tight: Tight) -> Held<Self> {
         let counters = HostConfig::builder()
             .idle(idle)
             .mailbox(tight.mailbox)
@@ -447,7 +447,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
 
     /// A silo hosting every suite grain on `binding`, with `counters` for
     /// counters and `counter_store` for their store.
-    pub fn with(binding: B, counters: HostConfig, counter_store: HostConfig) -> &'static Self {
+    pub fn with(binding: B, counters: HostConfig, counter_store: HostConfig) -> Held<Self> {
         Self::running(binding, counters, counter_store).0
     }
 
@@ -456,7 +456,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         binding: B,
         counters: HostConfig,
         counter_store: HostConfig,
-    ) -> (&'static Self, Running<Self>) {
+    ) -> (Held<Self>, Running<Self>) {
         let spawner = HostConfig::default();
         Self::assembled(
             binding,
@@ -476,42 +476,54 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         counter_store: HostConfig,
         spawner: HostConfig,
         (gate, config, ear): (Option<SaveGate<B>>, SiloConfig, Option<Ear<B>>),
-    ) -> (&'static Self, Running<Self>) {
+    ) -> (Held<Self>, Running<Self>) {
         let mut boot = Boot::new();
-        let tick_hosts = TickHosts::new(&mut boot);
+        let rest = (gate, config, ear);
+        let silo = Self::lone(&mut boot, binding, counters, counter_store, spawner, rest);
+        let running = started(boot.start(silo));
+        (running.handle(), running)
+    }
+
+    /// The silo that [`assembled`](Self::assembled) starts, its grains hosted
+    /// on `boot`.
+    pub(crate) fn lone(
+        boot: &mut Boot<Self>,
+        binding: B,
+        counters: HostConfig,
+        counter_store: HostConfig,
+        spawner: HostConfig,
+        (gate, config, ear): (Option<SaveGate<B>>, SiloConfig, Option<Ear<B>>),
+    ) -> Self {
+        let tick_hosts = TickHosts::new(boot);
         let tick_store = local::pin_all(
-            &mut boot,
+            boot,
             HostConfig::default(),
             KitStore::<Stream<Ticks>>::default(),
         );
         let tick_counter_store = local::pin_all(
-            &mut boot,
+            boot,
             HostConfig::default(),
             KitStore::<Subscribers<Ticks, CounterApi, Heard>>::default(),
         );
-        let silo: &'static Self = Box::leak(Box::new(Self {
+        Self {
             binding,
             config,
             answers: None,
-            spawner: local::spawner(&mut boot, spawner),
-            counters: local::host_virtual::<Counter, _>(&mut boot, counters),
-            counter_store: local::pin_all(&mut boot, counter_store, HeldStore::<B>::new(gate)),
+            spawner: local::spawner(boot, spawner),
+            counters: local::host_virtual::<Counter, _>(boot, counters),
+            counter_store: local::pin_all(boot, counter_store, HeldStore::<B>::new(gate)),
             counter_reminders: ReminderHosts::nothing(),
             clock: Host::nothing(),
-            workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
-            buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),
+            workers: local::host_stateless::<Reader, _>(boot, HostConfig::default()),
+            buses: local::pin(boot, HostConfig::default(), [(BUS, Bus)]),
             tallies: Host::nothing(),
-            echoes: local::pin_all(&mut boot, HostConfig::default(), Echo),
-            pool: local::pool::<Member, _>(&mut boot, pool_config(), [POOL]),
-            flaky_pool: local::pool::<Flaky, _>(&mut boot, pool_config(), [POOL]),
-            meters: local::host_virtual::<Meter, _>(&mut boot, HostConfig::default()),
+            echoes: local::pin_all(boot, HostConfig::default(), Echo),
+            pool: local::pool::<Member, _>(boot, pool_config(), [POOL]),
+            flaky_pool: local::pool::<Flaky, _>(boot, pool_config(), [POOL]),
+            meters: local::host_virtual::<Meter, _>(boot, HostConfig::default()),
             lending: Host::nothing(),
             keepers: Host::nothing(),
-            meter_store: local::pin_all(
-                &mut boot,
-                HostConfig::default(),
-                KitStore::<Meter>::default(),
-            ),
+            meter_store: local::pin_all(boot, HostConfig::default(), KitStore::<Meter>::default()),
             gauges: Host::nothing(),
             gauge_store: Host::nothing(),
             nobody: Host::nothing(),
@@ -527,8 +539,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             network: None,
             lost: None,
             ear,
-        }));
-        (silo, started(boot.start(silo)))
+        }
     }
 }
 

@@ -25,8 +25,10 @@ use core::fmt;
 use core::future::Future;
 use core::future::ready;
 use core::hash::Hasher;
+use core::ops::Deref;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use lookouts::KitScanner;
@@ -78,6 +80,7 @@ use teatro_silo::FiringConfig;
 use teatro_silo::Flavor;
 use teatro_silo::Flush;
 use teatro_silo::Flushed;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
@@ -142,6 +145,7 @@ pub(crate) mod cluster;
 pub(crate) mod draining;
 pub(crate) mod failing;
 pub mod lookouts;
+pub(crate) use lookouts::Withheld;
 pub use lookouts::draining_silos_stop_looking;
 pub use lookouts::draining_silos_whose_clock_is_full_stop_looking;
 pub use lookouts::drains_do_not_wait_for_the_grains_a_look_woke;
@@ -736,8 +740,8 @@ impl<B: Binding> Silo for Tower<B> {
         &self.config
     }
 
-    fn undelivered(&'static self, lost: &Undeliverable<Infallible>) {
-        if let Some(ears) = &self.ears {
+    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<Infallible>) {
+        if let Some(ears) = &silo.ears {
             let _test_gone = B::Channels::try_send(&ears.told, lost.clone());
         }
     }
@@ -770,7 +774,7 @@ pub const HELD: u32 = 2;
 impl<B: Binding + SpawnLocal> Tower<B> {
     /// A tower with the default reminders, their tables in a store that ends
     /// with the silo.
-    fn start(binding: B, idle: Option<Duration>) -> &'static Self {
+    fn start(binding: B, idle: Option<Duration>) -> Belfry<B> {
         Self::assembled(
             binding,
             HostConfig::builder().idle(idle).build(),
@@ -787,7 +791,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         idle: Option<Duration>,
         reminders: &RemindersConfig,
         clock: ClockConfig,
-    ) -> &'static Self {
+    ) -> Belfry<B> {
         let bells = HostConfig::builder().idle(idle).build();
         Self::assembled(
             binding,
@@ -807,7 +811,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         reminders: &RemindersConfig,
         clock: ClockConfig,
         silo: SiloConfig,
-    ) -> &'static Self {
+    ) -> Belfry<B> {
         let bells = HostConfig::builder().mailbox(mailbox).build();
         Self::assembled(binding, bells, reminders, clock, silo, LastingStores)
     }
@@ -819,7 +823,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         binding: B,
         reminders: &RemindersConfig,
         outlives_silo: bool,
-    ) -> (&'static Self, Refuse<B>) {
+    ) -> (Belfry<B>, Refuse<B>) {
         LossyStores::<B>::hosted(outlives_silo, |stores| {
             Self::start_storing(binding, reminders, stores)
         })
@@ -827,7 +831,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
 
     /// A tower whose reminder grains keep their tables in what `stores`
     /// hands out.
-    fn start_storing<P, G, C>(binding: B, reminders: &RemindersConfig, stores: P) -> &'static Self
+    fn start_storing<P, G, C>(binding: B, reminders: &RemindersConfig, stores: P) -> Belfry<B>
     where
         P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
@@ -852,7 +856,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         clock: ClockConfig,
         config: SiloConfig,
         stores: P,
-    ) -> &'static Self
+    ) -> Belfry<B>
     where
         P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
@@ -869,7 +873,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         clock: ClockConfig,
         config: SiloConfig,
         stores: P,
-    ) -> (&'static Self, Running<Self>)
+    ) -> (Belfry<B>, Running<Self>)
     where
         P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
@@ -888,14 +892,14 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         config: SiloConfig,
         stores: P,
         ears: Option<Ears<B>>,
-    ) -> (&'static Self, Running<Self>)
+    ) -> (Belfry<B>, Running<Self>)
     where
         P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
         C: local::PinAll<Self, Interface = ScanApi<BellReminders>>,
     {
         let mut boot = Boot::new();
-        let silo: &'static Self = Box::leak(Box::new(Self {
+        let silo = Self {
             binding,
             config,
             ears,
@@ -908,13 +912,26 @@ impl<B: Binding + SpawnLocal> Tower<B> {
             ),
             clock: local::clock(&mut boot, clock),
             reminders: local::host_reminders(&mut boot, *reminders, stores),
-        }));
-        (silo, started(boot.start(silo)))
+        };
+        let running = started(boot.start(silo));
+        (Belfry(running.handle()), running)
     }
 }
 
-impl<B: Binding> Tower<B> {
-    async fn reminder<M>(&'static self, bell: u32, name: &'static str, msg: M)
+/// A running [`Tower`], as a scenario drives it.
+#[derive_where(Clone)]
+struct Belfry<B: Binding>(Held<Tower<B>>);
+
+impl<B: Binding> Deref for Belfry<B> {
+    type Target = Held<Tower<B>>;
+
+    fn deref(&self) -> &Held<Tower<B>> {
+        &self.0
+    }
+}
+
+impl<B: Binding> Belfry<B> {
+    async fn reminder<M>(&self, bell: u32, name: &'static str, msg: M)
     where
         M: Message<Reply = ()>,
         SetReminderApi<BellApi, BellMail>: Accepts<M>,
@@ -923,12 +940,7 @@ impl<B: Binding> Tower<B> {
         assert_eq!(reply, Ok(()), "the reminder grain did not answer");
     }
 
-    async fn try_reminder<M>(
-        &'static self,
-        bell: u32,
-        name: &'static str,
-        msg: M,
-    ) -> Result<(), CallError>
+    async fn try_reminder<M>(&self, bell: u32, name: &'static str, msg: M) -> Result<(), CallError>
     where
         M: Message<Reply = ()>,
         SetReminderApi<BellApi, BellMail>: Accepts<M>,
@@ -937,38 +949,38 @@ impl<B: Binding> Tower<B> {
             GrainId::new(bell),
             ReminderName::new(name),
         ));
-        match Client::new(self).request_local(&reminder, msg).await {
+        match Client::new(&self.0).request_local(&reminder, msg).await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused(Refusal::Other)),
         }
     }
 
     /// Whether the store holds a table for the reminder grain of `bell`.
-    async fn stored(&'static self, bell: u32) -> bool {
+    async fn stored(&self, bell: u32) -> bool {
         self.tag(bell).await.is_some()
     }
 
     /// The tag of the table the store holds for the reminder grain of
     /// `bell`, which every save changes.
-    async fn tag(&'static self, bell: u32) -> Option<ETag> {
+    async fn tag(&self, bell: u32) -> Option<ETag> {
         self.load(bell).await.map(|(_, tag)| tag)
     }
 
     /// The table the store holds for the reminder grain of `bell`.
-    async fn table(&'static self, bell: u32) -> BellReminders {
+    async fn table(&self, bell: u32) -> BellReminders {
         let loaded = self.load(bell).await;
         assert!(loaded.is_some(), "the store holds no table");
         loaded.map_or_else(Default::default, |(table, _)| table)
     }
 
     /// Store `table` for the reminder grain of `bell`, which never ran here.
-    async fn restore(&'static self, bell: u32, table: BellReminders) {
+    async fn restore(&self, bell: u32, table: BellReminders) {
         let store = GrainId::<StoreApi<BellReminders>>::new(GrainId::new(bell));
         let save = Save {
             grain: table,
             expected: None,
         };
-        let saved = match Client::new(self).request_local(&store, save).await {
+        let saved = match Client::new(&self.0).request_local(&store, save).await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
@@ -978,9 +990,12 @@ impl<B: Binding> Tower<B> {
         );
     }
 
-    async fn load(&'static self, bell: u32) -> Option<(BellReminders, ETag)> {
+    async fn load(&self, bell: u32) -> Option<(BellReminders, ETag)> {
         let table = GrainId::<StoreApi<BellReminders>>::new(GrainId::new(bell));
-        let loaded = match Client::new(self).request_local(&table, Load::new()).await {
+        let loaded = match Client::new(&self.0)
+            .request_local(&table, Load::new())
+            .await
+        {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
@@ -989,14 +1004,14 @@ impl<B: Binding> Tower<B> {
     }
 
     /// Wait until `at` on the binding's clock.
-    async fn sleep_until(&'static self, at: Duration) {
-        self.binding.sleep_until(at).await;
+    async fn sleep_until(&self, at: Duration) {
+        self.0.binding.sleep_until(at).await;
     }
 
     /// How many grains the silo's clock holds an entry for.
-    async fn slots(&'static self) -> usize {
+    async fn slots(&self) -> usize {
         let clock = GrainId::<ClockApi<Local>>::new(());
-        let slots = match Client::new(self).request_local(&clock, Slots).await {
+        let slots = match Client::new(&self.0).request_local(&clock, Slots).await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
@@ -1005,50 +1020,44 @@ impl<B: Binding> Tower<B> {
     }
 
     /// Send the reminder grain of `bell` a [`Due`] of no clock.
-    async fn due(&'static self, bell: u32) {
+    async fn due(&self, bell: u32) {
         let reminders = GrainId::<RemindersApi<BellApi, BellMail>>::new(bell);
-        let sent = Client::new(self).post_local(&reminders, Due).await;
+        let sent = Client::new(&self.0).post_local(&reminders, Due).await;
         assert!(sent.is_ok(), "the reminder grain took no Due");
     }
 
     /// Wait until the silo's clock holds `slots` entries.
-    async fn slots_reach(&'static self, slots: usize) {
+    async fn slots_reach(&self, slots: usize) {
         for _ in 0..ATTEMPTS {
             if self.slots().await == slots {
                 return;
             }
-            self.binding.sleep(PERIOD).await;
+            self.0.binding.sleep(PERIOD).await;
         }
         assert_eq!(self.slots().await, slots, "the clock kept other entries");
     }
 
-    async fn every(&'static self, bell: u32, name: &'static str, period: Duration, strike: u32) {
+    async fn every(&self, bell: u32, name: &'static str, period: Duration, strike: u32) {
         let start = Start::new(Schedule::every(period), Bell::mail(Strike { n: strike }));
         self.reminder(bell, name, start).await;
     }
 
-    async fn once(&'static self, bell: u32, name: &'static str, due: Duration, strike: u32) {
+    async fn once(&self, bell: u32, name: &'static str, due: Duration, strike: u32) {
         self.once_mail(bell, name, due, Bell::mail(Strike { n: strike }))
             .await;
     }
 
-    async fn once_mail(
-        &'static self,
-        bell: u32,
-        name: &'static str,
-        due: Duration,
-        mail: BellMail,
-    ) {
+    async fn once_mail(&self, bell: u32, name: &'static str, due: Duration, mail: BellMail) {
         self.reminder(bell, name, Start::new(Schedule::once(due), mail))
             .await;
     }
 
-    async fn ask<M>(&'static self, bell: u32, msg: M) -> Result<M::Reply, CallError>
+    async fn ask<M>(&self, bell: u32, msg: M) -> Result<M::Reply, CallError>
     where
         M: Message<Reply: Send>,
         BellApi: Accepts<M> + Decodes<M>,
     {
-        match Client::new(self)
+        match Client::new(&self.0)
             .request_local(&GrainId::<BellApi>::new(bell), msg)
             .await
         {
@@ -1059,35 +1068,37 @@ impl<B: Binding> Tower<B> {
 
     /// Keep `bell` busy for `duration`, its mailbox, which holds one
     /// request, full behind that turn.
-    async fn busy(&'static self, bell: u32, duration: Duration) {
+    async fn busy(&self, bell: u32, duration: Duration) {
         self.plod(bell, duration).await;
         self.plod(bell, Duration::ZERO).await;
     }
 
     /// Keep `bell` busy for `duration`, its mailbox empty behind that turn.
-    async fn plod(&'static self, bell: u32, duration: Duration) {
+    async fn plod(&self, bell: u32, duration: Duration) {
         let bell = GrainId::<BellApi>::new(bell);
-        let sent = Client::new(self).post_local(&bell, Plod { duration }).await;
+        let sent = Client::new(&self.0)
+            .post_local(&bell, Plod { duration })
+            .await;
         assert!(sent.is_ok(), "the bell took no plod");
     }
 
-    async fn total(&'static self, bell: u32) -> u32 {
+    async fn total(&self, bell: u32) -> u32 {
         let struck = self.ask(bell, Listen).await;
         assert!(struck.is_ok(), "bell {bell} did not answer");
         struck.map_or(0, |struck| struck.total)
     }
 
-    async fn settle(&'static self) {
-        self.binding.sleep(SETTLED).await;
+    async fn settle(&self) {
+        self.0.binding.sleep(SETTLED).await;
     }
 
     /// Wait until `bell` was struck with at least `total`.
-    async fn reaches(&'static self, bell: u32, total: u32) {
+    async fn reaches(&self, bell: u32, total: u32) {
         for _ in 0..ATTEMPTS {
             if self.total(bell).await >= total {
                 return;
             }
-            self.binding.sleep(PERIOD).await;
+            self.0.binding.sleep(PERIOD).await;
         }
         let reached = self.total(bell).await;
         assert!(reached >= total, "struck with {reached} of {total}");
@@ -1095,7 +1106,7 @@ impl<B: Binding> Tower<B> {
 
     /// Check that nothing strikes `bell` once deliveries under way arrived,
     /// and return what it was struck with.
-    async fn silent(&'static self, bell: u32) -> u32 {
+    async fn silent(&self, bell: u32) -> u32 {
         self.settle().await;
         let settled = self.total(bell).await;
         self.settle().await;
@@ -1492,10 +1503,7 @@ const RETRIED: Duration = Duration::from_millis(2_500);
 
 /// A tower whose bells' mailboxes hold one request, and whose senders wait
 /// [`BUSY_RESPONSE`] for room, with the reminders `reminders`.
-fn busy_tower<B: Binding + SpawnLocal>(
-    binding: B,
-    reminders: &RemindersConfig,
-) -> &'static Tower<B> {
+fn busy_tower<B: Binding + SpawnLocal>(binding: B, reminders: &RemindersConfig) -> Belfry<B> {
     let clock = ClockConfig::default();
     Tower::start_full(binding, Capacity::ONE, reminders, clock, busy_config())
 }
@@ -1622,9 +1630,7 @@ pub async fn one_shots_whose_attempts_run_out_are_given_up<H: ReminderHarness>(
 /// Wait until a turn of bell [`BELL`] on `silo` failed, and return when the
 /// first did, and the table the store of the reminder grains holds by then;
 /// `None` once it holds none.
-async fn stumbled<B: Binding + SpawnLocal>(
-    silo: &'static Tower<B>,
-) -> Option<(Duration, BellReminders)> {
+async fn stumbled<B: Binding + SpawnLocal>(silo: &Belfry<B>) -> Option<(Duration, BellReminders)> {
     for _ in 0..ATTEMPTS {
         let stumbles = silo.ask(BELL, Stumbles).await.unwrap_or_default();
         let (table, _) = silo.load(BELL).await?;
@@ -1654,7 +1660,7 @@ pub async fn limits_on_attempts_count_across_silos_that_end_as_they_fire<H: Remi
     let failures = usize::MAX;
     silo.once_mail(BELL, "once", PERIOD, Bell::mail(Stumble { failures }))
         .await;
-    let mut ended = stumbled(silo).await;
+    let mut ended = stumbled(&silo).await;
     let mut firings = 0;
     while let Some((fired, table)) = ended {
         firings += 1;
@@ -1662,7 +1668,7 @@ pub async fn limits_on_attempts_count_across_silos_that_end_as_they_fire<H: Remi
         let silo = tower();
         silo.restore(BELL, table).await;
         silo.due(BELL).await;
-        ended = stumbled(silo).await;
+        ended = stumbled(&silo).await;
         if let Some((again, _)) = &ended {
             assert!(*again >= fired + ack_wait, "fired while it may still run");
         }
@@ -1864,7 +1870,7 @@ pub async fn starts_do_not_wait_for_saves_of_other_grains<H: ReminderHarness>(bi
         GrainId::new(HELD),
         ReminderName::new("far"),
     ));
-    let Ok(waiting) = Client::new(silo).request_local(&reminder, far()).await else {
+    let Ok(waiting) = Client::new(&silo).request_local(&reminder, far()).await else {
         unreachable!("the reminder grain's mailbox is unbounded");
     };
     let Some(release) = <H::Binding as Binding>::Channels::recv(&mut saves).await else {
@@ -1940,7 +1946,7 @@ pub async fn deferred_starts_are_saved_as_their_reminder_grain_idles_out<H: Remi
 }
 
 /// A tower that stores no reminders of its own, and the handle that drains it.
-fn drainable<B: Binding + SpawnLocal>(binding: B) -> (&'static Tower<B>, Running<Tower<B>>) {
+fn drainable<B: Binding + SpawnLocal>(binding: B) -> (Belfry<B>, Running<Tower<B>>) {
     Tower::draining(
         binding,
         HostConfig::default(),
@@ -1998,7 +2004,7 @@ impl<B: Binding> Wake<Local> for Scripted<B> {
 /// Ask the clock of `silo` to wake the [`Scripted`] grain `grain` far in the
 /// future, and hand back where it asks how telling the grain went.
 async fn scripted<B: Binding + SpawnLocal>(
-    silo: &'static Tower<B>,
+    silo: &Belfry<B>,
     grain: u32,
 ) -> <B::Channels as Channels>::Receiver<Answer<B>> {
     let (asks, asked) = B::Channels::channel(Capacity::ONE);
@@ -2017,7 +2023,7 @@ fn namesake<B: Binding>(grain: u32) -> Box<dyn Wake<Local>> {
 }
 
 /// Ask the clock of `silo` with `msg`.
-async fn ask_clock<B, M>(silo: &'static Tower<B>, msg: M) -> Result<M::Reply, CallError>
+async fn ask_clock<B, M>(silo: &Belfry<B>, msg: M) -> Result<M::Reply, CallError>
 where
     B: Binding + SpawnLocal,
     M: Message<Reply: Send>,
@@ -2032,7 +2038,7 @@ where
 
 /// Flush the clock of `silo` as another drain does, and take the tasks telling
 /// its grains.
-async fn handed_over<B: Binding + SpawnLocal>(silo: &'static Tower<B>) -> Vec<LocalTask> {
+async fn handed_over<B: Binding + SpawnLocal>(silo: &Belfry<B>) -> Vec<LocalTask> {
     let (hands, mut handed) = B::Channels::channel(Capacity::ONE);
     let flush = Flush::<Local> {
         hand_over: Box::new(move |Flushed { due, .. }| {
@@ -2062,7 +2068,7 @@ pub async fn draining_clocks_tell_grains_until_no_silo_can_host_them<H: Reminder
     binding: H::Binding,
 ) {
     let (silo, running) = drainable(binding);
-    let mut asked = scripted(silo, 1).await;
+    let mut asked = scripted(&silo, 1).await;
     let answering = async {
         for told in [Told::Missed, Told::Missed, Told::Nowhere] {
             answer::<H::Binding>(&mut asked, told).await;
@@ -2081,8 +2087,8 @@ pub async fn tellings_of_a_drain_end_with_the_tasks_of_their_silo<H: ReminderHar
     binding: H::Binding,
 ) {
     let (silo, _running) = drainable(binding.clone());
-    let mut asked = scripted(silo, 1).await;
-    let telling = handed_over(silo).await;
+    let mut asked = scripted(&silo, 1).await;
+    let telling = handed_over(&silo).await;
     let ending = async {
         silo.binding.end().await;
         answer::<H::Binding>(&mut asked, Told::Missed).await;
@@ -2099,10 +2105,10 @@ pub async fn drains_hear_of_grains_that_ask_a_draining_clock<H: ReminderHarness>
 ) {
     for (told, unwoken) in [(Told::Answered, 0), (Told::Nowhere, 0), (Told::Lost, 1)] {
         let (silo, running) = drainable(binding.clone());
-        let mut first = scripted(silo, 1).await;
+        let mut first = scripted(&silo, 1).await;
         let answering = async {
             let flushed = <H::Binding as Binding>::Channels::recv(&mut first).await;
-            let mut late = scripted(silo, 2).await;
+            let mut late = scripted(&silo, 2).await;
             let sent = flushed.map(|flushed| {
                 <H::Binding as Binding>::Channels::try_send(&flushed, Told::Answered).is_ok()
             });
@@ -2133,23 +2139,23 @@ pub async fn drains_count_grains_given_up_once_and_only_while_they_want_a_deadli
     let lost = Told::Lost;
     for (forgets, unwoken) in [(false, 1), (true, 0)] {
         let (silo, running) = drainable(binding.clone());
-        let mut first = scripted(silo, 1).await;
+        let mut first = scripted(&silo, 1).await;
         let answering = async {
             let telling = <H::Binding as Binding>::Channels::recv(&mut first).await;
             assert!(telling.is_some(), "the drain told the first grain nothing");
-            let early = handed_over(silo).await;
-            let late = handed_over(silo).await;
-            let mut other = scripted(silo, 2).await;
+            let early = handed_over(&silo).await;
+            let late = handed_over(&silo).await;
+            let mut other = scripted(&silo, 2).await;
             // Each ends once the clock was sent how it went.
             join(join_all(early), answer::<H::Binding>(&mut first, lost)).await;
-            let _asked = scripted(silo, 1).await;
+            let _asked = scripted(&silo, 1).await;
             join(join_all(late), answer::<H::Binding>(&mut first, lost)).await;
             if forgets {
                 let forget = WakeAt::<Local> {
                     at: None,
                     wake: namesake::<H::Binding>(1),
                 };
-                assert_eq!(ask_clock(silo, forget).await, Ok(Ok(())));
+                assert_eq!(ask_clock(&silo, forget).await, Ok(Ok(())));
             }
             let sent = telling
                 .map(|telling| <H::Binding as Binding>::Channels::try_send(&telling, lost).is_ok());
@@ -2171,14 +2177,14 @@ pub async fn draining_clocks_start_no_sleeper_for_a_late_miss<H: ReminderHarness
     binding: H::Binding,
 ) {
     let (silo, running) = drainable(binding);
-    let mut asked = scripted(silo, 1).await;
+    let mut asked = scripted(&silo, 1).await;
     let answering = async {
         let telling = <H::Binding as Binding>::Channels::recv(&mut asked).await;
         let missed = Missed::<Local> {
             wake: namesake::<H::Binding>(1),
         };
-        assert_eq!(ask_clock(silo, missed).await, Ok(()));
-        assert_eq!(ask_clock(silo, Sleeping).await, Ok(false));
+        assert_eq!(ask_clock(&silo, missed).await, Ok(()));
+        assert_eq!(ask_clock(&silo, Sleeping).await, Ok(false));
         let sent = telling.map(|telling| {
             <H::Binding as Binding>::Channels::try_send(&telling, Told::Answered).is_ok()
         });
@@ -2186,7 +2192,7 @@ pub async fn draining_clocks_start_no_sleeper_for_a_late_miss<H: ReminderHarness
     };
     let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
     assert_eq!(drained, Drained::default());
-    assert_eq!(ask_clock(silo, Sleeping).await, Ok(false));
+    assert_eq!(ask_clock(&silo, Sleeping).await, Ok(false));
 }
 
 /// A drain after one that its window cut short waits for the grains the clock
@@ -2196,8 +2202,8 @@ pub async fn later_drains_report_the_reminders_an_earlier_one_left<H: ReminderHa
 ) {
     let lost = Told::Lost;
     let (silo, running) = drainable(binding);
-    let mut early = scripted(silo, 1).await;
-    let mut late = scripted(silo, 2).await;
+    let mut early = scripted(&silo, 1).await;
+    let mut late = scripted(&silo, 2).await;
     let window = DrainConfig::builder().window(Some(SETTLED)).build();
     let answering = answer::<H::Binding>(&mut early, lost);
     let (cut, ()) = join(running.drain(window), answering).await;
@@ -2358,6 +2364,7 @@ impl<B> Elsewhere<B> {
 
 impl<B: Binding> Binding for Elsewhere<B> {
     type Channels = B::Channels;
+    type Handles = B::Handles;
     type Sleep = B::Sleep;
 
     fn now(&self) -> Duration {
@@ -2493,7 +2500,7 @@ pub async fn reminders_kept_longer_than_the_silo_must_be_encodable<H: ReminderHa
     let reminder = GrainId::<CounterFront>::new((GrainId::new(BELL), ReminderName::new("tap")));
     let start = |mail| async {
         let start = Start::new(Schedule::once(SETTLED * 100), mail);
-        match Client::new(silo).request_local(&reminder, start).await {
+        match Client::new(&silo).request_local(&reminder, start).await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused(Refusal::Other)),
         }

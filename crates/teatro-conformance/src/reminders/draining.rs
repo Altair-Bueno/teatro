@@ -93,7 +93,7 @@ pub async fn stops_from_another_silo_miss_reminders_kept_in_per_silo_stores<H: H
     binding: H::Binding,
 ) {
     let (left, right, _running) = per_silo_cluster::<H>(binding.clone(), None);
-    let clients = (Client::new(left), Client::new(right));
+    let clients = (Client::new(&left), Client::new(&right));
     stop_from_right_after_idling_out(&binding, (&clients.0, &clients.1), 50).await;
     binding.sleep(IDLED_OUT_DUE).await;
     assert!(
@@ -112,7 +112,7 @@ pub async fn stops_from_another_silo_miss_reminders_kept_in_per_silo_stores<H: H
 /// reminder grain idled out finds the reminder, and nothing fires.
 pub async fn stops_from_another_silo_win_with_a_shared_store<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let clients = (Client::new(left), Client::new(right));
+    let clients = (Client::new(&left), Client::new(&right));
     stop_from_right_after_idling_out(&binding, (&clients.0, &clients.1), 51).await;
     binding.sleep(IDLED_OUT_DUE * 2).await;
     assert_eq!(
@@ -136,7 +136,7 @@ pub async fn reminders_whose_due_finds_their_silo_drained_still_fire<H: Harness>
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     time(right, 52, "once", adding(REMINDER_PERIOD * 30, None, 1)).await;
     assert_eq!(reminders_held(right, 52).await, Some(RIGHT));
     drain_fully(&running).await;
@@ -202,7 +202,7 @@ pub async fn clocks_written_from_scratch_tell_grains_that_ask_after_a_drain<H: H
         ..Tuning::LOOSE
     };
     let (_left, right, running) = two_hosts::<H>(binding.clone(), tuning);
-    let right = &Client::new(right);
+    let right = &Client::new(&right);
     drain_fully(&running).await;
     let far = binding.now() + RESPONSE_TIMEOUT * 1_000;
     let (wake, mut ringing) = rung::<H::Binding>(1, far);
@@ -230,7 +230,7 @@ fn two_hosts<H: Harness>(binding: H::Binding, tuning: Tuning) -> Pair<H::Binding
 /// [`LEFT`] once, at its deadline.
 async fn one_shot_moves_at_a_drain<H: Harness>(binding: H::Binding, tuning: Tuning) {
     let (left, right, running) = two_hosts::<H>(binding.clone(), tuning);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let due = REMINDER_PERIOD * 30;
     let armed = binding.now();
     time(right, 200, "once", adding(due, None, 1)).await;
@@ -275,7 +275,7 @@ pub async fn periodic_reminders_keep_their_schedule_across_a_drain<H: Harness>(
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let period = SCHEDULE_PERIOD;
     time(right, 201, "beat", adding(period, Some(period), 1)).await;
     let armed = binding.now();
@@ -305,7 +305,7 @@ pub async fn reminders_firing_while_their_silo_drains_keep_firing<H: Harness>(bi
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     time(
         right,
         202,
@@ -342,7 +342,7 @@ pub async fn stops_sent_after_a_drain_win<H: Harness>(binding: H::Binding) {
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     time(
         right,
         203,
@@ -383,7 +383,7 @@ pub async fn reminders_of_many_grains_all_move_at_a_drain<H: Harness>(binding: H
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let due = RESPONSE_TIMEOUT * 2;
     let keys = 300..300 + MANY;
     for key in keys.clone() {
@@ -420,7 +420,7 @@ pub async fn reminders_armed_as_their_silo_drains_fire_once<H: Harness>(binding:
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let reminders = Fingerprint::interface::<CounterReminders>();
     let taking_over = eventually(&binding, || async {
         directory(left, Advertises(LEFT, reminders)).await == Ok(Some(Hosting::Open))
@@ -470,7 +470,7 @@ async fn one_shot_is_lost_at_a_drain<H: Harness>(binding: H::Binding, own_clock:
         ..Tuning::LOOSE
     };
     let (left, right, running) = two_hosts::<H>(binding.clone(), tuning);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let due = REMINDER_PERIOD * 30;
     time(right, 205, "once", adding(due, None, 1)).await;
     assert_eq!(reminders_held(right, 205).await, Some(RIGHT));
@@ -495,7 +495,7 @@ async fn one_shot_is_lost_at_a_drain<H: Harness>(binding: H::Binding, own_clock:
 /// one-shot fired.
 pub async fn drains_count_no_reminders_that_ended_before<H: Harness>(binding: H::Binding) {
     let (_left, right, running) = per_silo_cluster::<H>(binding.clone(), None);
-    let right = &Client::new(right);
+    let right = &Client::new(&right);
     time(right, 212, "armed", adding(DRAINED * 100, None, 1)).await;
     time(right, 213, "stopped", adding(DRAINED * 100, None, 1)).await;
     time(right, 214, "fired", adding(REMINDER_PERIOD, None, 1)).await;
@@ -529,7 +529,7 @@ pub async fn reminders_of_a_drain_cut_short_still_fire_once<H: Harness>(binding:
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let due = REMINDER_PERIOD * 30;
     let keys = 220..230;
     for key in keys.clone() {
@@ -565,7 +565,7 @@ pub async fn reminders_whose_hand_over_waits_past_the_window_still_fire<H: Harne
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&Client::new(&left), &Client::new(&right));
     let due = RESPONSE_TIMEOUT * 2;
     time(right, 231, "once", adding(due, None, 1)).await;
     let armed = binding.now();

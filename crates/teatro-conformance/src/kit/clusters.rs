@@ -18,6 +18,7 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::Loss;
 use teatro_silo::Running;
@@ -34,7 +35,7 @@ use crate::FENCE_MARGIN;
 #[cfg(doc)]
 use crate::GONE;
 use crate::Harness;
-use crate::Held;
+use crate::HeldSend;
 use crate::Holding;
 use crate::Joint;
 use crate::Kit;
@@ -108,7 +109,7 @@ pub const FULL: u32 = 92;
 /// up for a full grain in [`FULL`], for a fence in [`FENCED`], and for a drain
 /// in [`LOST_TO_DRAIN`].
 pub(crate) fn lost<B: Binding + SpawnLocal>(
-    silo: &'static Kit<B>,
+    silo: &Held<Kit<B>>,
     undeliverable: &Undeliverable<KitPeer>,
 ) {
     let tally = match undeliverable.loss {
@@ -122,8 +123,8 @@ pub(crate) fn lost<B: Binding + SpawnLocal>(
         Loss::Drained => return tallied(silo, LOST_TO_DRAIN),
     };
     let full = undeliverable.loss == Loss::Full;
+    let client = Client::new(silo);
     let counted: LocalTask = Box::pin(async move {
-        let client = &Client::new(silo);
         if full {
             let _uncounted = client
                 .post_local(&GrainId::<TallyApi>::new(FULL), Bump)
@@ -137,9 +138,10 @@ pub(crate) fn lost<B: Binding + SpawnLocal>(
 }
 
 /// Count one more in `tally` of `silo`.
-pub(crate) fn tallied<B: Binding + SpawnLocal>(silo: &'static Kit<B>, tally: u32) {
+pub(crate) fn tallied<B: Binding + SpawnLocal>(silo: &Held<Kit<B>>, tally: u32) {
+    let client = Client::new(silo);
     let tallied: LocalTask = Box::pin(async move {
-        let _uncounted = Client::new(silo)
+        let _uncounted = client
             .post_local(&GrainId::<TallyApi>::new(tally), Bump)
             .await;
     });
@@ -154,14 +156,17 @@ pub(crate) fn cluster<H: Harness>(
     left: Role,
     right: Role,
     idle: Option<Duration>,
-) -> (&'static Kit<H::Binding>, &'static Kit<H::Binding>) {
+) -> Both<H::Binding> {
     let (left, right, _) =
         draining_cluster::<H>(binding, left, right, idle, ClusterConfig::default());
     (left, right)
 }
 
+/// The suite's two silos.
+pub(crate) type Both<B> = (Held<Kit<B>>, Held<Kit<B>>);
+
 /// The suite's two silos, and the handle that drains [`RIGHT`].
-pub(crate) type Pair<B> = (&'static Kit<B>, &'static Kit<B>, Running<Kit<B>>);
+pub(crate) type Pair<B> = (Held<Kit<B>>, Held<Kit<B>>, Running<Kit<B>>);
 
 /// [`cluster`], keeping the handle that drains [`RIGHT`].
 pub(crate) fn draining_cluster<H: Harness>(
@@ -318,16 +323,14 @@ pub(crate) fn linked_cluster<H: Harness>(
         ..joint
     };
     let gates = (None, claims, spawns, ear, None);
-    let (r, mut right_boot) = Kit::member(binding, RIGHT, right, idle, Some(l), &joint, gates);
+    let (r, mut right_boot) = Kit::member(binding, RIGHT, right, idle, Some(&l), &joint, gates);
     prepare(&mut right_boot);
-    assert!(
-        left_boot.start(l).is_ok(),
-        "the binding refused a suite grain"
-    );
+    let left = started(left_boot.start(l)).handle();
     let running = started(right_boot.start(r));
-    Kit::read(l, left_frames, None);
-    Kit::read(r, right_frames, steer);
-    ((l, r, running), wires)
+    let right = running.handle();
+    Kit::read(&left, left_frames, None);
+    Kit::read(&right, right_frames, steer);
+    ((left, right, running), wires)
 }
 
 /// How the links of the two silos of a [`SourcedCluster`] hold frames, first
@@ -337,8 +340,8 @@ type Holds<B> = (Option<Holding<B>>, Option<Holding<B>>);
 /// The suite's two silos, both hosting counters and the grains of
 /// [`Ticks`](crate::Ticks) laid out as [`TickLayout::Sourced`].
 pub(crate) struct SourcedCluster<B: Binding> {
-    pub(crate) left: &'static Kit<B>,
-    pub(crate) right: &'static Kit<B>,
+    pub(crate) left: Held<Kit<B>>,
+    pub(crate) right: Held<Kit<B>>,
     /// Drains [`RIGHT`]. [`LEFT`] holds the claims and the stores, so it is
     /// never drained.
     pub(crate) running: Running<Kit<B>>,
@@ -394,17 +397,15 @@ pub(crate) fn sourced_cluster<H: Harness>(
         ..joint
     };
     let gates = (None, None, None, Some(Ear::Told(report)), None);
-    let (r, right_boot) = Kit::member(binding, RIGHT, Role::Host, None, Some(l), &joint, gates);
-    assert!(
-        left_boot.start(l).is_ok(),
-        "the binding refused a suite grain"
-    );
+    let (r, right_boot) = Kit::member(binding, RIGHT, Role::Host, None, Some(&l), &joint, gates);
+    let left = started(left_boot.start(l)).handle();
     let running = started(right_boot.start(r));
-    Kit::read(l, left_frames, None);
-    Kit::read(r, right_frames, None);
+    let right = running.handle();
+    Kit::read(&left, left_frames, None);
+    Kit::read(&right, right_frames, None);
     SourcedCluster {
-        left: l,
-        right: r,
+        left,
+        right,
         running,
         items,
         reports,
@@ -413,7 +414,7 @@ pub(crate) fn sourced_cluster<H: Harness>(
 
 /// The silo [`LEFT`] of a cluster it did not join yet.
 pub(crate) struct Late<B: Binding> {
-    pub(crate) silo: &'static Kit<B>,
+    pub(crate) silo: Kit<B>,
     pub(crate) boot: Boot<Kit<B>>,
     pub(crate) frames: KitInbox<B>,
 }
@@ -427,8 +428,8 @@ impl<B: Binding + SpawnLocal + Clone> Late<B> {
     /// [`join`](Self::join), keeping the handle that drains it.
     pub(crate) fn join_draining(self) -> (Client<Kit<B>>, Running<Kit<B>>) {
         let running = started(self.boot.start(self.silo));
-        Kit::read(self.silo, self.frames, None);
-        (Client::new(self.silo), running)
+        Kit::read(&running.handle(), self.frames, None);
+        (running.client(), running)
     }
 }
 
@@ -499,11 +500,11 @@ pub(crate) fn wired_lone_silo<H: Harness>(
     let host = Role::Host;
     let (right, right_boot) = Kit::member(binding.clone(), RIGHT, host, None, None, &joint, gates);
     let ungated = (None, None, None, None, None);
-    let (silo, boot) = Kit::member(binding, LEFT, host, None, Some(right), &joint, ungated);
+    let (silo, boot) = Kit::member(binding, LEFT, host, None, Some(&right), &joint, ungated);
     let running = started(right_boot.start(right));
-    Kit::read(right, right_frames, steer);
+    Kit::read(&running.handle(), right_frames, steer);
     let late = Late { silo, boot, frames };
-    (Client::new(right), running, late)
+    (running.client(), running, late)
 }
 
 /// Silos with `response_timeout` join their cluster as `config` says, and
@@ -521,8 +522,8 @@ pub async fn silos_join_with<H: Harness>(
     let roles = (Role::Host, Role::Remote);
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    advertised(&binding, &Client::new(left)).await;
-    assert_eq!(count(&Client::new(right), 1).await, Ok(0));
+    advertised(&binding, &Client::new(&left)).await;
+    assert_eq!(count(&Client::new(&right), 1).await, Ok(0));
 }
 
 /// The counter whose messages take the places to [`RIGHT`], which hosts it.
@@ -544,9 +545,9 @@ pub(crate) struct Lanes<B: Binding> {
     binding: B,
     /// The silo whose links hold its requests.
     from: Client<Kit<B>>,
-    holding: <B::Channels as Channels>::Receiver<Held<B>>,
+    holding: <B::Channels as Channels>::Receiver<HeldSend<B>>,
     /// The frames held that the test did not ask for yet.
-    others: Vec<Held<B>>,
+    others: Vec<HeldSend<B>>,
 }
 
 /// [`draining_cluster`], none of its grains retiring, the links of
@@ -574,7 +575,7 @@ pub(crate) fn laned_cluster<H: Harness>(
         (None, None, |_| {}),
     )
     .0;
-    let from = &Client::new(if from_right { pair.1 } else { pair.0 });
+    let from = &Client::new(if from_right { &pair.1 } else { &pair.0 });
     let lanes = Lanes {
         binding,
         from: from.clone(),

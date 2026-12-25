@@ -83,7 +83,7 @@ pub async fn grains_claimed_again_outlive_a_late_release<H: Harness>(binding: H:
     let renew_every = Duration::from_millis(10);
     let ((left, silo, _running), (mut entering, _release)) =
         claiming_cluster::<H>(binding.clone(), renew_every, Some(IDLE));
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, OVERTAKEN, Add(1)).await,
@@ -112,7 +112,7 @@ pub async fn grains_claimed_twice_are_given_back<H: Harness>(binding: H::Binding
     let renew_every = Duration::from_millis(10);
     let ((left, silo, _running), (_entering, release)) =
         claiming_cluster::<H>(binding.clone(), renew_every, Some(IDLE));
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     let unanswered = ask::<_, CounterApi, _>(right, CLAIMED, Add(1)).await;
     assert!(unanswered.is_err(), "{unanswered:?} without a claim");
@@ -136,7 +136,7 @@ pub async fn answers_to_an_earlier_claim_settle_nothing<H: Harness>(binding: H::
     let renew_every = Duration::from_millis(10);
     let ((left, silo, _running), (mut entering, release)) =
         claiming_cluster::<H>(binding.clone(), renew_every, None);
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     let pause = RESPONSE_TIMEOUT / 10;
     let first = ask::<_, CounterApi, _>(right, STALLED, Add(1)).await;
@@ -206,7 +206,7 @@ pub async fn claims_granted_while_fenced_are_given_back<H: Harness>(binding: H::
     let renew_every = Duration::from_millis(10);
     let ((left, silo, running), (mut entering, release)) =
         claiming_cluster::<H>(binding.clone(), renew_every, None);
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     let fencer = running.fencer();
     let turn = (REGAINED, RETIRING);
@@ -229,7 +229,7 @@ pub async fn unanswered_claims_do_not_keep_a_grain_on_a_draining_silo<H: Harness
     let renew_every = Duration::from_millis(10);
     let ((left, silo, running), (mut entering, release)) =
         claiming_cluster::<H>(binding.clone(), renew_every, None);
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     let grain = GrainId::<CounterApi>::new(UNANSWERED);
     let busy = Busy {
@@ -270,7 +270,7 @@ pub async fn activations_ending_while_the_directory_is_asked_leave_no_claim<H: H
     let renew_every = Duration::from_millis(10);
     let ((left, silo, running), (mut entering, release)) =
         claiming_cluster::<H>(binding.clone(), renew_every, None);
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     let lasting = Busy {
         duration: RESPONSE_TIMEOUT * 4,
@@ -313,7 +313,7 @@ pub async fn draining_silos_keep_the_claims_of_fenced_turns<H: Harness>(binding:
     let config = fenced_config(FENCE_MARGIN);
     let (left, silo, running) =
         steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
-    let (left, right) = (&Client::new(left), &Client::new(silo));
+    let (left, right) = (&Client::new(&left), &Client::new(&silo));
     advertised(&binding, left).await;
     let grain = GrainId::<CounterApi>::new(HELD);
     let plod = Plod {

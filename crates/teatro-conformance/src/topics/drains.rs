@@ -147,7 +147,7 @@ impl<B: Binding + SpawnLocal + Clone> Offering<B> {
             (None, holds, None, None, gate),
             (None, Some(Ear::Told(report)), |_| {}),
         );
-        let (left, right) = (&Client::new(left), &Client::new(right));
+        let (left, right) = (&Client::new(&left), &Client::new(&right));
         advertised(&binding, left).await;
         // The first silo to call the grain keeping the subscribers holds it.
         let nobody = Unsubscribe { subscriber: 0 };

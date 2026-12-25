@@ -47,7 +47,6 @@ use teatro::system::ETag;
 use teatro::system::Entry;
 use teatro::system::Frame;
 use teatro::system::Header;
-use teatro::system::Held;
 use teatro::system::Kind;
 use teatro::system::Load;
 use teatro::system::Progress;
@@ -68,6 +67,7 @@ use teatro_silo::Cx;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -615,8 +615,8 @@ impl<B: Binding> Silo for Archive<B> {
         Some(&self.codec)
     }
 
-    fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
-        self.tell(KEY, Event::Lost(lost.loss, lost.position));
+    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+        silo.tell(KEY, Event::Lost(lost.loss, lost.position));
     }
 }
 
@@ -727,7 +727,7 @@ fn held(settled: Option<u32>, position: u32, why: Unrunnable) -> Progress {
     Progress {
         settled: settled.map(u64::from),
         unsaved: None,
-        held: Some(Held {
+        held: Some(teatro::system::Held {
             position: position.into(),
             why,
         }),
@@ -819,7 +819,7 @@ type Wire<B> = (KitPeer, KitFrames<B>);
 
 /// A silo of a [`Reading`].
 struct Site<B: Binding> {
-    silo: &'static Archive<B>,
+    silo: Held<Archive<B>>,
     client: Client<Archive<B>>,
     running: Running<Archive<B>>,
 }
@@ -868,12 +868,13 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
             events: events.clone(),
             orders: ordered,
         });
-        let mut first: Option<&'static Archive<B>> = None;
+        let mut first: Option<Held<Archive<B>>> = None;
         let sites = peers.map(|me| {
             let mut boot = Boot::new();
             let config = claiming();
-            let shared =
-                first.and_then(|first| Some((first.claims.share()?, first.vault.share()?)));
+            let shared = first
+                .as_ref()
+                .and_then(|first| Some((first.claims.share()?, first.vault.share()?)));
             let (claims, vault) = shared.unwrap_or_else(|| {
                 let claims = KitClaims::new(config.renew_every);
                 let Some(vault) = vault.take() else {
@@ -910,7 +911,7 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
                 .mailbox(terms.mailbox.unwrap_or(HostConfig::default().mailbox))
                 .build();
             let pool = PoolConfig::builder().members(MEMBERS).build();
-            let silo: &'static Archive<B> = Box::leak(Box::new(Archive {
+            let silo = Archive {
                 binding: binding.clone(),
                 config: SiloConfig::builder()
                     .response_timeout(terms.patience)
@@ -927,15 +928,15 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
                 claims,
                 events: events.clone(),
                 paused: pausing.clone(),
-            }));
-            first.get_or_insert(silo);
+            };
             let running = started(boot.start(silo));
+            first.get_or_insert_with(|| running.handle());
             if let Some(frames) = frames.next() {
-                read::<B, _>(silo, frames, |_| false);
+                read::<B, _>(&running.handle(), frames, |_| false);
             }
             Site {
-                silo,
-                client: Client::new(silo),
+                client: running.client(),
+                silo: running.handle(),
                 running,
             }
         });
@@ -1108,24 +1109,26 @@ fn claiming() -> ClusterConfig {
 /// that tells its sender whether the silo took it. The silo misses those that
 /// `misses` names, whose sender is told that it took them.
 fn read<B, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     mut frames: KitInbox<B>,
     mut misses: impl FnMut(&KitFrame) -> bool + 'static,
 ) where
     B: Binding,
     S: Silo<Binding: SpawnLocal, Cluster = KitCluster>,
 {
+    let reader = silo.clone();
     let reading: LocalTask = Box::pin(async move {
         while let Some((Receive { from, frame }, receipt)) = B::Channels::recv(&mut frames).await {
             if misses(&frame) {
                 let _sender_gone = B::Channels::try_send(&receipt, Ok(None));
                 continue;
             }
+            let client = Client::new(&reader);
             let taking: LocalTask = Box::pin(async move {
-                let taken = Client::new(silo).receive_local(from, frame).await;
+                let taken = client.receive_local(from, frame).await;
                 let _sender_gone = B::Channels::try_send(&receipt, taken.map(|()| None));
             });
-            let _executor_gone = silo.binding().offer_local(taking).await;
+            let _executor_gone = reader.binding().offer_local(taking).await;
         }
     });
     assert!(
