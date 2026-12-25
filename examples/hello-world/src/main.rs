@@ -2,11 +2,8 @@
 
 use core::error::Error;
 
-use hello_world::Greet;
-use hello_world::Greetings;
 use hello_world::Hello;
 use hello_world::HelloApi;
-use teatro::grain::GrainId;
 use teatro::system::spawn::SpawnApi;
 use teatro_silo::binding::SendTask;
 use teatro_silo::cluster::Standalone;
@@ -79,21 +76,22 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let client = Client::new(node);
     for name in ["Alice", "Bob"] {
-        let greeting = greet(client, name).await?;
+        // Nobody creates the grain: its key is all it takes to call it.
+        let greeting = client.grain::<HelloApi>(name).greet().await?;
         info!(name, greeting, "greeted");
     }
 
     info!(name = "Alice", times = AT_ONCE, "greeting at once");
     let mut greetings = JoinSet::new();
     for _ in 0..AT_ONCE {
-        greetings.spawn(greet(client, "Alice"));
+        greetings.spawn(async move { client.grain::<HelloApi>("Alice").greet().await });
     }
     while let Some(greeting) = greetings.join_next().await {
         greeting??;
     }
 
     for name in ["Alice", "Bob"] {
-        let count = count(client, name).await?;
+        let count = client.grain::<HelloApi>(name).greetings().await?;
         info!(name, count, "greetings received");
     }
 
@@ -104,18 +102,4 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     info!("silo drained");
     Ok(())
-}
-
-async fn greet(client: Client<Node>, name: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
-    // Nobody creates the grain: its id is all it takes to send to it.
-    let hello = GrainId::<HelloApi>::new(name.to_owned());
-    // The first await hands the message over, the second waits for the reply.
-    let pending = client.request(&hello, Greet).await?;
-    Ok(pending.reply().await?)
-}
-
-async fn count(client: Client<Node>, name: &str) -> Result<u64, Box<dyn Error + Send + Sync>> {
-    let hello = GrainId::<HelloApi>::new(name.to_owned());
-    let pending = client.request(&hello, Greetings).await?;
-    Ok(pending.reply().await?)
 }

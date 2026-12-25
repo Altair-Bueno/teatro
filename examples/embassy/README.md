@@ -63,8 +63,8 @@ What differs from tokio:
   its `Tasks`, and one embassy task runs them all with `drive`.
 - For the same reason the many greetings are futures of one task, not tasks of
   their own.
-- The silo stays on one thread, so hosts come from `teatro_silo::local` and the
-  client calls `request_local`.
+- The silo stays on one thread, so hosts come from `teatro_silo::local`. The
+  client calls grains as in `hello-world`.
 
 It is a workspace of its own, with its own `Cargo.lock` and `target`, because
 embassy-time's `std` driver must not reach the tests of the main workspace. The

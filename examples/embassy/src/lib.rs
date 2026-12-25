@@ -6,17 +6,12 @@
 
 extern crate alloc;
 
-use alloc::borrow::ToOwned as _;
 use alloc::boxed::Box;
-use alloc::string::String;
 use core::error::Error;
 
 use futures_util::future::try_join_all;
-use hello_world::Greet;
-use hello_world::Greetings;
 use hello_world::Hello;
 use hello_world::HelloApi;
-use teatro::grain::GrainId;
 use teatro::system::spawn::SpawnApi;
 use teatro_embassy::Embassy;
 use teatro_silo::binding::LocalTask;
@@ -87,17 +82,19 @@ pub async fn run(binding: Embassy) -> Result<(), Box<dyn Error>> {
 
     let client = Client::new(node);
     for name in ["Alice", "Bob"] {
-        let greeting = greet(client, name).await?;
+        let greeting = client.grain::<HelloApi>(name).greet().await?;
         info!(name, greeting, "greeted");
     }
 
     info!(name = "Alice", times = AT_ONCE, "greeting at once");
     // Where `hello-world` spawns a task for each greeting, all of them run
     // here as futures of this one task: embassy cannot spawn them.
-    try_join_all((0..AT_ONCE).map(|_| greet(client, "Alice"))).await?;
+    let greetings =
+        (0..AT_ONCE).map(|_| async move { client.grain::<HelloApi>("Alice").greet().await });
+    try_join_all(greetings).await?;
 
     for name in ["Alice", "Bob"] {
-        let count = count(client, name).await?;
+        let count = client.grain::<HelloApi>(name).greetings().await?;
         info!(name, count, "greetings received");
     }
 
@@ -107,18 +104,4 @@ pub async fn run(binding: Embassy) -> Result<(), Box<dyn Error>> {
     }
     info!("silo drained");
     Ok(())
-}
-
-async fn greet(client: Client<Node>, name: &str) -> Result<String, Box<dyn Error>> {
-    let hello = GrainId::<HelloApi>::new(name.to_owned());
-    // `request_local`, where `hello-world` has `request`: the future it
-    // returns stays on this thread.
-    let pending = client.request_local(&hello, Greet).await?;
-    Ok(pending.reply().await?)
-}
-
-async fn count(client: Client<Node>, name: &str) -> Result<u64, Box<dyn Error>> {
-    let hello = GrainId::<HelloApi>::new(name.to_owned());
-    let pending = client.request_local(&hello, Greetings).await?;
-    Ok(pending.reply().await?)
 }

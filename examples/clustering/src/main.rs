@@ -8,11 +8,8 @@ use std::io::stdout;
 
 use bytes::Bytes;
 use clap::Parser;
-use hello_world::Greet;
-use hello_world::Greetings;
 use hello_world::Hello;
 use hello_world::HelloApi;
-use teatro::grain::GrainId;
 use teatro::system::directory::DirectoryApi;
 use teatro::system::link::LinkApi;
 use teatro::system::spawn::SpawnApi;
@@ -216,8 +213,19 @@ async fn prompt(client: Client<Node>, silo: &str) -> Result<(), Failure> {
     while let Some(line) = lines.next_line().await? {
         let words: Vec<&str> = line.split_whitespace().collect();
         let answer = match *words.as_slice() {
-            ["greet", name] => greet(client, name).await,
-            ["count", name] => count(client, name).await,
+            // The same two calls as in `hello-world`: nothing here says which
+            // silo has the grain.
+            ["greet", name] => client
+                .grain::<HelloApi>(name)
+                .greet()
+                .await
+                .map_err(Failure::from),
+            ["count", name] => client
+                .grain::<HelloApi>(name)
+                .greetings()
+                .await
+                .map(|count| format!("Greetings received by {name}: {count}"))
+                .map_err(Failure::from),
             ["quit"] => break,
             // Ends at once: nothing is drained, as when a process dies.
             ["crash"] => std::process::abort(),
@@ -230,19 +238,4 @@ async fn prompt(client: Client<Node>, silo: &str) -> Result<(), Failure> {
         }
     }
     Ok(())
-}
-
-// The same two calls as in `hello-world`: nothing here says which silo has the
-// grain.
-async fn greet(client: Client<Node>, name: &str) -> Result<String, Failure> {
-    let hello = GrainId::<HelloApi>::new(name.to_owned());
-    let pending = client.request(&hello, Greet).await?;
-    Ok(pending.reply().await?)
-}
-
-async fn count(client: Client<Node>, name: &str) -> Result<String, Failure> {
-    let hello = GrainId::<HelloApi>::new(name.to_owned());
-    let pending = client.request(&hello, Greetings).await?;
-    let count = pending.reply().await?;
-    Ok(format!("Greetings received by {name}: {count}"))
 }
