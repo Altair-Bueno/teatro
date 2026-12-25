@@ -6,11 +6,9 @@ use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
 
-use duplicate::duplicate;
 use hashbrown::HashMap;
 use teatro::Activation as _;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
@@ -387,7 +385,7 @@ pub(crate) struct KitLease {
 /// its lease stops holding, as it leaves, lapses, runs out or is superseded
 /// by a silo of the same name. Lapses with time are noticed when the
 /// directory is next asked anything, [`Presences`] included.
-#[derive(Debug, Default, teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(Debug, Default, teatro::LocalDispatch)]
 pub struct KitClaims {
     advertised: Vec<(KitPeer, Advertise<Vec<u8>>)>,
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer, ClaimNumber)>,
@@ -659,333 +657,334 @@ impl KitClaims {
     }
 }
 
-duplicate! {
-    [
-        handle_trait maybe_send;
-        [LocalHandle] [];
-        [Handle] [+ Send];
-    ]
-    impl<S: Silo> handle_trait<Renew, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            Renew { lease }: Renew,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> maybe_send {
-            let asking = *cx.id().key();
-            let now = cx.silo().binding().now();
-            self.expire(now);
-            if self.refuses(asking) {
-                return ready(Err(NoReply));
-            }
-            let renewed = self.renew(asking, lease, now);
-            let unheard = self.unheard.iter().position(|silo| *silo == asking);
-            ready(match unheard {
-                Some(at) => {
-                    self.unheard.swap_remove(at);
-                    Err(NoReply)
-                }
-                None => Ok(renewed),
-            })
+impl<S: Silo> LocalHandle<Renew, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        Renew { lease }: Renew,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> {
+        let asking = *cx.id().key();
+        let now = cx.silo().binding().now();
+        self.expire(now);
+        if self.refuses(asking) {
+            return ready(Err(NoReply));
         }
-    }
-
-    impl<S: Silo> handle_trait<Leave, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            _: Leave,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            let asking = *cx.id().key();
-            self.expire(cx.silo().binding().now());
-            ready(if self.down {
+        let renewed = self.renew(asking, lease, now);
+        let unheard = self.unheard.iter().position(|silo| *silo == asking);
+        ready(match unheard {
+            Some(at) => {
+                self.unheard.swap_remove(at);
                 Err(NoReply)
-            } else {
-                self.leave(asking);
-                Ok(())
-            })
-        }
+            }
+            None => Ok(renewed),
+        })
     }
+}
 
-    impl<S: Silo> handle_trait<Advertise<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            advert: Advertise<Vec<u8>>,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            let asking = *cx.id().key();
-            self.expire(cx.silo().binding().now());
-            let asked = Asked::from(&advert);
-            let now = cx.silo().binding().now();
-            let before = self.waiting.get(&(asking, advert.interface));
-            if before.is_some_and(|before| now < *before + RESPONSE_TIMEOUT * 9 / 10) {
-                *self.repeated.entry(asking).or_default() += 1;
-            }
-            if self.hangs(asking, asked) {
-                self.waiting.insert((asking, advert.interface), now);
-                self.leave_unanswered(asking, asked);
-                return ready(Err(NoReply));
-            }
-            if self.refuses_leased(asking) {
-                return ready(Err(NoReply));
-            }
+impl<S: Silo> LocalHandle<Leave, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        _: Leave,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        let asking = *cx.id().key();
+        self.expire(cx.silo().binding().now());
+        ready(if self.down {
+            Err(NoReply)
+        } else {
+            self.leave(asking);
+            Ok(())
+        })
+    }
+}
+
+impl<S: Silo> LocalHandle<Advertise<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        advert: Advertise<Vec<u8>>,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        let asking = *cx.id().key();
+        self.expire(cx.silo().binding().now());
+        let asked = Asked::from(&advert);
+        let now = cx.silo().binding().now();
+        let before = self.waiting.get(&(asking, advert.interface));
+        if before.is_some_and(|before| now < *before + RESPONSE_TIMEOUT * 9 / 10) {
+            *self.repeated.entry(asking).or_default() += 1;
+        }
+        if self.hangs(asking, asked) {
+            self.waiting.insert((asking, advert.interface), now);
+            self.leave_unanswered(asking, asked);
+            return ready(Err(NoReply));
+        }
+        if self.refuses_leased(asking) {
+            return ready(Err(NoReply));
+        }
+        self.lease(asking);
+        self.advertised.retain(|(peer, before)| {
+            !(before.interface == advert.interface
+                && before.eligible == advert.eligible
+                && *peer == asking)
+        });
+        if advert.hosting != Hosting::Withdrawn {
+            self.advertised.push((asking, advert));
+        }
+        ready(Ok(()))
+    }
+}
+
+impl<S: Silo> LocalHandle<Claim<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        claim: Claim<Vec<u8>, KitPeer>,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> {
+        let asking = *cx.id().key();
+        self.expire(cx.silo().binding().now());
+        ready(if self.refuses_leased(asking) {
+            Err(NoReply)
+        } else {
             self.lease(asking);
-            self.advertised.retain(|(peer, before)| {
-                !(before.interface == advert.interface
-                    && before.eligible == advert.eligible
-                    && *peer == asking)
-            });
-            if advert.hosting != Hosting::Withdrawn {
-                self.advertised.push((asking, advert));
+            Ok(self.claim(asking, claim))
+        })
+    }
+}
+
+impl<S: Silo> LocalHandle<Release<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        release: Release<Vec<u8>>,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.expire(cx.silo().binding().now());
+        if self.down {
+            return ready(Err(NoReply));
+        }
+        let asking = *cx.id().key();
+        self.claims.retain(|(at, key, holder, number)| {
+            !(*at == release.interface
+                && *key == release.key
+                && *holder == asking
+                && *number <= release.number)
+        });
+        ready(Ok(()))
+    }
+}
+
+impl<S: Silo> LocalHandle<Locate<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        locate: Locate<Vec<u8>, KitPeer>,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<Located<KitPeer>, NoReply>> {
+        self.expire(cx.silo().binding().now());
+        ready(if self.down {
+            Err(NoReply)
+        } else {
+            let located = self.locate(locate.interface, locate.version, &locate.key);
+            if matches!(located, Located::Draining | Located::Nowhere) {
+                self.sought.push(locate.key);
             }
-            ready(Ok(()))
-        }
+            Ok(located)
+        })
     }
+}
 
-    impl<S: Silo> handle_trait<Claim<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            claim: Claim<Vec<u8>, KitPeer>,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
-            let asking = *cx.id().key();
-            self.expire(cx.silo().binding().now());
-            ready(if self.refuses_leased(asking) {
-                Err(NoReply)
-            } else {
-                self.lease(asking);
-                Ok(self.claim(asking, claim))
-            })
-        }
+impl<C> LocalHandle<Outage, C> for KitClaims {
+    fn handle(
+        &mut self,
+        Outage(down): Outage,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.down = down;
+        ready(Ok(()))
     }
+}
 
-    impl<S: Silo> handle_trait<Release<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            release: Release<Vec<u8>>,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.expire(cx.silo().binding().now());
-            if self.down {
-                return ready(Err(NoReply));
-            }
-            let asking = *cx.id().key();
-            self.claims.retain(|(at, key, holder, number)| {
-                !(*at == release.interface
-                    && *key == release.key
-                    && *holder == asking
-                    && *number <= release.number)
-            });
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<Lapse, C> for KitClaims {
+    fn handle(
+        &mut self,
+        Lapse(asking): Lapse,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.lapse(asking);
+        ready(Ok(()))
     }
+}
 
-    impl<S: Silo> handle_trait<Locate<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            locate: Locate<Vec<u8>, KitPeer>,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<Located<KitPeer>, NoReply>> maybe_send {
-            self.expire(cx.silo().binding().now());
-            ready(if self.down {
-                Err(NoReply)
-            } else {
-                let located = self.locate(locate.interface, locate.version, &locate.key);
-                if matches!(located, Located::Draining | Located::Nowhere) {
-                    self.sought.push(locate.key);
-                }
-                Ok(located)
-            })
-        }
+impl<C> LocalHandle<Hang, C> for KitClaims {
+    fn handle(
+        &mut self,
+        Hang(asking): Hang,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.hung.push(asking);
+        ready(Ok(()))
     }
+}
 
-    impl<C> handle_trait<Outage, C> for KitClaims {
-        fn handle(
-            &mut self,
-            Outage(down): Outage,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.down = down;
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<Hung, C> for KitClaims {
+    fn handle(
+        &mut self,
+        Hung(asking, asked): Hung,
+        _: &mut C,
+    ) -> impl Future<Output = Result<bool, NoReply>> {
+        ready(Ok(self.hangs(asking, asked)))
     }
+}
 
-    impl<C> handle_trait<Lapse, C> for KitClaims {
-        fn handle(
-            &mut self,
-            Lapse(asking): Lapse,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.lapse(asking);
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<HangFrom, C> for KitClaims {
+    fn handle(
+        &mut self,
+        HangFrom(asking, asked): HangFrom,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.hanging.push((asking, asked));
+        ready(Ok(()))
     }
+}
 
-    impl<C> handle_trait<Hang, C> for KitClaims {
-        fn handle(
-            &mut self,
-            Hang(asking): Hang,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.hung.push(asking);
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<LapseThenHang, C> for KitClaims {
+    fn handle(
+        &mut self,
+        LapseThenHang(asking): LapseThenHang,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.lapse(asking);
+        self.hanging_once_told.push(asking);
+        ready(Ok(()))
     }
+}
 
-    impl<C> handle_trait<Hung, C> for KitClaims {
-        fn handle(
-            &mut self,
-            Hung(asking, asked): Hung,
-            _: &mut C,
-        ) -> impl Future<Output = Result<bool, NoReply>> maybe_send {
-            ready(Ok(self.hangs(asking, asked)))
-        }
+impl<C> LocalHandle<LapseUnheard, C> for KitClaims {
+    fn handle(
+        &mut self,
+        LapseUnheard(asking): LapseUnheard,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.lapse(asking);
+        self.unheard.push(asking);
+        ready(Ok(()))
     }
+}
 
-    impl<C> handle_trait<HangFrom, C> for KitClaims {
-        fn handle(
-            &mut self,
-            HangFrom(asking, asked): HangFrom,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.hanging.push((asking, asked));
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<Unanswered, C> for KitClaims {
+    fn handle(
+        &mut self,
+        Unanswered(asking): Unanswered,
+        _: &mut C,
+    ) -> impl Future<Output = Result<usize, NoReply>> {
+        ready(Ok(self
+            .unanswered
+            .get(&asking)
+            .copied()
+            .unwrap_or_default()))
     }
+}
 
-    impl<C> handle_trait<LapseThenHang, C> for KitClaims {
-        fn handle(
-            &mut self,
-            LapseThenHang(asking): LapseThenHang,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.lapse(asking);
-            self.hanging_once_told.push(asking);
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<Sought, C> for KitClaims {
+    fn handle(
+        &mut self,
+        Sought(key): Sought,
+        _: &mut C,
+    ) -> impl Future<Output = Result<usize, NoReply>> {
+        ready(Ok(self
+            .sought
+            .iter()
+            .filter(|sought| **sought == key)
+            .count()))
     }
+}
 
-    impl<C> handle_trait<LapseUnheard, C> for KitClaims {
-        fn handle(
-            &mut self,
-            LapseUnheard(asking): LapseUnheard,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.lapse(asking);
-            self.unheard.push(asking);
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<Repeated, C> for KitClaims {
+    fn handle(
+        &mut self,
+        Repeated(asking): Repeated,
+        _: &mut C,
+    ) -> impl Future<Output = Result<usize, NoReply>> {
+        ready(Ok(self.repeated.get(&asking).copied().unwrap_or_default()))
     }
+}
 
-    impl<C> handle_trait<Unanswered, C> for KitClaims {
-        fn handle(
-            &mut self,
-            Unanswered(asking): Unanswered,
-            _: &mut C,
-        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
-            ready(Ok(self.unanswered.get(&asking).copied().unwrap_or_default()))
-        }
+impl<C> LocalHandle<Advertises, C> for KitClaims {
+    fn handle(
+        &mut self,
+        Advertises(silo, interface): Advertises,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<Hosting>, NoReply>> {
+        let advertised = self
+            .advertised
+            .iter()
+            .find(|(peer, advert)| advert.interface == interface && *peer == silo)
+            .map(|(_, advert)| advert.hosting);
+        ready(Ok(advertised))
     }
+}
 
-    impl<C> handle_trait<Sought, C> for KitClaims {
-        fn handle(
-            &mut self,
-            Sought(key): Sought,
-            _: &mut C,
-        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
-            ready(Ok(self.sought.iter().filter(|sought| **sought == key).count()))
-        }
+impl<C> LocalHandle<Renewals, C> for KitClaims {
+    fn handle(
+        &mut self,
+        Renewals(asking): Renewals,
+        _: &mut C,
+    ) -> impl Future<Output = Result<usize, NoReply>> {
+        let lease = self.leases.iter().find(|lease| lease.peer == asking);
+        ready(Ok(lease.map_or(0, |lease| lease.renewals)))
     }
+}
 
-    impl<C> handle_trait<Repeated, C> for KitClaims {
-        fn handle(
-            &mut self,
-            Repeated(asking): Repeated,
-            _: &mut C,
-        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
-            ready(Ok(self.repeated.get(&asking).copied().unwrap_or_default()))
-        }
+impl<S: Silo> LocalHandle<Join, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        join: Join,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        let asking = *cx.id().key();
+        let now = cx.silo().binding().now();
+        self.expire(now);
+        ready(self.join(asking, join, now))
     }
+}
 
-    impl<C> handle_trait<Advertises, C> for KitClaims {
-        fn handle(
-            &mut self,
-            Advertises(silo, interface): Advertises,
-            _: &mut C,
-        ) -> impl Future<Output = Result<Option<Hosting>, NoReply>> maybe_send {
-            let advertised = self
-                .advertised
-                .iter()
-                .find(|(peer, advert)| advert.interface == interface && *peer == silo)
-                .map(|(_, advert)| advert.hosting);
-            ready(Ok(advertised))
-        }
+impl<S: Silo> LocalHandle<Holder, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        Holder { interface, key }: Holder,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<Option<KitPeer>, NoReply>> {
+        self.expire(cx.silo().binding().now());
+        ready(Ok(self.holder(interface, &key)))
     }
+}
 
-    impl<C> handle_trait<Renewals, C> for KitClaims {
-        fn handle(
-            &mut self,
-            Renewals(asking): Renewals,
-            _: &mut C,
-        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
-            let lease = self.leases.iter().find(|lease| lease.peer == asking);
-            ready(Ok(lease.map_or(0, |lease| lease.renewals)))
-        }
+impl<S: Silo> LocalHandle<Leases, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        _: Leases,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<usize, NoReply>> {
+        self.expire(cx.silo().binding().now());
+        let held = self
+            .leases
+            .iter()
+            .filter(|lease| lease.state == KitLeaseState::Held)
+            .count();
+        ready(Ok(held))
     }
+}
 
-    impl<S: Silo> handle_trait<Join, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            join: Join,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            let asking = *cx.id().key();
-            let now = cx.silo().binding().now();
-            self.expire(now);
-            ready(self.join(asking, join, now))
-        }
-    }
-
-    impl<S: Silo> handle_trait<Holder, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            Holder { interface, key }: Holder,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<Option<KitPeer>, NoReply>> maybe_send {
-            self.expire(cx.silo().binding().now());
-            ready(Ok(self.holder(interface, &key)))
-        }
-    }
-
-    impl<S: Silo> handle_trait<Leases, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            _: Leases,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<usize, NoReply>> maybe_send {
-            self.expire(cx.silo().binding().now());
-            let held = self
-                .leases
-                .iter()
-                .filter(|lease| lease.state == KitLeaseState::Held)
-                .count();
-            ready(Ok(held))
-        }
-    }
-
-    impl<S: Silo> handle_trait<Presences, Cx<S, KitClaimsApi>> for KitClaims {
-        fn handle(
-            &mut self,
-            Presences { after }: Presences,
-            cx: &mut Cx<S, KitClaimsApi>,
-        ) -> impl Future<Output = Result<Vec<Presence<KitPeer>>, NoReply>> maybe_send {
-            self.expire(cx.silo().binding().now());
-            let since = self
-                .presences
-                .iter()
-                .filter(|presence| presence.revision() > after)
-                .copied()
-                .collect();
-            ready(Ok(since))
-        }
+impl<S: Silo> LocalHandle<Presences, Cx<S, KitClaimsApi>> for KitClaims {
+    fn handle(
+        &mut self,
+        Presences { after }: Presences,
+        cx: &mut Cx<S, KitClaimsApi>,
+    ) -> impl Future<Output = Result<Vec<Presence<KitPeer>>, NoReply>> {
+        self.expire(cx.silo().binding().now());
+        let since = self
+            .presences
+            .iter()
+            .filter(|presence| presence.revision() > after)
+            .copied()
+            .collect();
+        ready(Ok(since))
     }
 }

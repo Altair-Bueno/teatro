@@ -6,18 +6,14 @@ use core::future::Future;
 use core::future::pending;
 use core::time::Duration;
 
-use duplicate::duplicate;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::LocalOnSilo;
 use teatro::LocalQuery;
 use teatro::NoReply;
-use teatro::OnSilo;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::SiloOnly;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
@@ -133,7 +129,7 @@ impl KitPresence {
 /// A silo's view of the suite's directory: it asks [`KitClaims`] as the
 /// silo `me`. Renewals and advertisements run side by side, so one that
 /// hangs does not hold up the others.
-#[derive(Debug, teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(Debug, teatro::LocalDispatch)]
 #[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub struct KitDirectory {
     me: KitPeer,
@@ -154,114 +150,116 @@ impl KitDirectory {
     }
 }
 
-duplicate! {
-    [
-        handle_trait on_silo_trait maybe_send shared_bounds;
-        [LocalHandle] [LocalOnSilo] [] [];
-        [Handle] [OnSilo] [+ Send] [+ Send];
-    ]
-    impl<C> handle_trait<Leave, C> for KitDirectory
-    where
-        C: on_silo_trait<KitClaimsApi, Leave> shared_bounds,
-    {
-        fn handle(
-            &mut self,
-            msg: Leave,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from) }
-        }
-    }
-
-    impl<C> handle_trait<Claim<Vec<u8>, KitPeer>, C> for KitDirectory
-    where
-        C: on_silo_trait<KitClaimsApi, Claim<Vec<u8>, KitPeer>> shared_bounds,
-    {
-        fn handle(
-            &mut self,
-            msg: Claim<Vec<u8>, KitPeer>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
-            let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from) }
-        }
-    }
-
-    impl<C> handle_trait<Release<Vec<u8>>, C> for KitDirectory
-    where
-        C: on_silo_trait<KitClaimsApi, Release<Vec<u8>>> shared_bounds,
-    {
-        fn handle(
-            &mut self,
-            msg: Release<Vec<u8>>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from) }
-        }
-    }
-
-    impl<C> handle_trait<Locate<Vec<u8>, KitPeer>, C> for KitDirectory
-    where
-        C: on_silo_trait<KitClaimsApi, Locate<Vec<u8>, KitPeer>> shared_bounds,
-    {
-        fn handle(
-            &mut self,
-            msg: Locate<Vec<u8>, KitPeer>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Located<KitPeer>, NoReply>> maybe_send {
-            let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from) }
+impl<C> LocalHandle<Leave, C> for KitDirectory
+where
+    C: LocalOnSilo<KitClaimsApi, Leave>,
+{
+    fn handle(&mut self, msg: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        let me = self.me;
+        async move {
+            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+                .await
+                .map_err(NoReply::from)
         }
     }
 }
 
-duplicate! {
-    [
-        query_trait on_silo_trait maybe_send shared_bounds;
-        [LocalQuery] [LocalOnSilo] [] [];
-        [Query] [OnSilo] [+ Send] [+ Send];
-    ]
-    impl<C> query_trait<Renew, C> for KitDirectory
-    where
-        C: on_silo_trait<KitClaimsApi, Renew> + on_silo_trait<KitClaimsApi, Hung> shared_bounds,
-    {
-        fn query(
-            &self,
-            msg: Renew,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> maybe_send {
-            let me = self.me;
-            async move {
-                if on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, Hung(me, Asked::Renewal)).await? {
-                    pending::<()>().await;
-                }
-                on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from)
-            }
+impl<C> LocalHandle<Claim<Vec<u8>, KitPeer>, C> for KitDirectory
+where
+    C: LocalOnSilo<KitClaimsApi, Claim<Vec<u8>, KitPeer>>,
+{
+    fn handle(
+        &mut self,
+        msg: Claim<Vec<u8>, KitPeer>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> {
+        let me = self.me;
+        async move {
+            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+                .await
+                .map_err(NoReply::from)
         }
     }
+}
 
-    impl<C> query_trait<Advertise<Vec<u8>>, C> for KitDirectory
-    where
-        C: on_silo_trait<KitClaimsApi, Advertise<Vec<u8>>> + on_silo_trait<KitClaimsApi, Hung> shared_bounds,
-    {
-        fn query(
-            &self,
-            msg: Advertise<Vec<u8>>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            let me = self.me;
-            async move {
-                let asked = Asked::from(&msg);
-                let answer = on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await;
-                if answer.is_err()
-                    && on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, Hung(me, asked)).await?
-                {
-                    pending::<()>().await;
-                }
-                answer.map_err(NoReply::from)
+impl<C> LocalHandle<Release<Vec<u8>>, C> for KitDirectory
+where
+    C: LocalOnSilo<KitClaimsApi, Release<Vec<u8>>>,
+{
+    fn handle(
+        &mut self,
+        msg: Release<Vec<u8>>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        let me = self.me;
+        async move {
+            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+                .await
+                .map_err(NoReply::from)
+        }
+    }
+}
+
+impl<C> LocalHandle<Locate<Vec<u8>, KitPeer>, C> for KitDirectory
+where
+    C: LocalOnSilo<KitClaimsApi, Locate<Vec<u8>, KitPeer>>,
+{
+    fn handle(
+        &mut self,
+        msg: Locate<Vec<u8>, KitPeer>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Located<KitPeer>, NoReply>> {
+        let me = self.me;
+        async move {
+            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+                .await
+                .map_err(NoReply::from)
+        }
+    }
+}
+
+impl<C> LocalQuery<Renew, C> for KitDirectory
+where
+    C: LocalOnSilo<KitClaimsApi, Renew> + LocalOnSilo<KitClaimsApi, Hung>,
+{
+    fn query(
+        &self,
+        msg: Renew,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> {
+        let me = self.me;
+        async move {
+            if LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, Hung(me, Asked::Renewal))
+                .await?
+            {
+                pending::<()>().await;
             }
+            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+                .await
+                .map_err(NoReply::from)
+        }
+    }
+}
+
+impl<C> LocalQuery<Advertise<Vec<u8>>, C> for KitDirectory
+where
+    C: LocalOnSilo<KitClaimsApi, Advertise<Vec<u8>>> + LocalOnSilo<KitClaimsApi, Hung>,
+{
+    fn query(
+        &self,
+        msg: Advertise<Vec<u8>>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        let me = self.me;
+        async move {
+            let asked = Asked::from(&msg);
+            let answer = LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await;
+            if answer.is_err()
+                && LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, Hung(me, asked)).await?
+            {
+                pending::<()>().await;
+            }
+            answer.map_err(NoReply::from)
         }
     }
 }

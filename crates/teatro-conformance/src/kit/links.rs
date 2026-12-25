@@ -10,7 +10,6 @@ use derive_where::derive_where;
 use duplicate::duplicate;
 use teatro::Activation as _;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::NoReply;
@@ -30,11 +29,14 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
 use teatro_silo::Declined;
+use teatro_silo::Flavor;
 use teatro_silo::LocalTask;
 use teatro_silo::SendChannels;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
 use teatro_silo::SpawnLocal;
+use teatro_silo::binding::Local;
+use teatro_silo::binding::Shared;
 
 use crate::Ear;
 use crate::KitPeer;
@@ -145,7 +147,7 @@ pub type KitHold<B> = <<B as Binding>::Channels as Channels>::Sender<KitDecision
 /// A silo's links to its peers: each frame goes straight into the channel
 /// its peer's reader task drains, and the link settles it once the reader
 /// tells whether the peer took it.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 pub struct KitLink<B: Binding> {
     pub(crate) me: KitPeer,
     pub(crate) peers: Vec<(KitPeer, KitFrames<B>)>,
@@ -240,72 +242,100 @@ pub(crate) async fn kit_answered<B: Binding>(
     }
 }
 
+/// How a [`KitLink`] on silo `S` settles a frame it took, as the flavour of
+/// `S` starts tasks.
+pub trait Settles<S>: Flavor
+where
+    S: Silo<Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
+{
+    /// Settle `kept`, sent to `to`, as `answer` tells, in a task of its own,
+    /// and tell whether the binding took the task.
+    fn settle(
+        silo: &'static S,
+        to: KitPeer,
+        kept: KitFrame,
+        answer: KitAnswer<S::Binding>,
+    ) -> impl Future<Output = bool>;
+}
+
 duplicate! {
     [
-        handle_trait spawn_trait offer_method settle_method answered_method maybe_send shared_bounds;
-        [LocalHandle] [SpawnLocal] [offer_local] [settle_local] [settle_answered_local] [] [];
-        [Handle] [teatro_silo::Spawn] [offer] [settle] [settle_answered] [+ Send] [
+        flavor spawn_trait offer_method settle_method answered_method shared_bounds;
+        [Local] [SpawnLocal] [offer_local] [settle_local] [settle_answered_local] [];
+        [Shared] [teatro_silo::Spawn] [offer] [settle] [settle_answered] [
             S: SharedSilo,
-            B: Sync,
-            B::Channels: SendChannels,
-            KitFrames<B>: Send + Sync,
-            KitHold<B>: Send + Sync,
-            KitAnswer<B>: Send,
-            <B::Channels as Channels>::Receiver<bool>: Send,
+            S::Binding: Sync,
+            <S::Binding as Binding>::Channels: SendChannels,
+            KitAnswer<S::Binding>: Send,
         ];
     ]
-    impl<B, S> handle_trait<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for KitLink<B>
+    impl<S> Settles<S> for flavor
     where
-        B: Binding + spawn_trait,
-        S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
+        S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
         shared_bounds
     {
-        fn handle(
-            &mut self,
-            Transmit(frame): Transmit<Vec<u8>, KitPeer>,
-            cx: &mut Cx<S, LinkApi<Vec<u8>, KitPeer>>,
-        ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> maybe_send {
-            let silo = cx.silo();
-            let to = *cx.id().key();
-            let from = self.me;
-            let wire = self
-                .peers
-                .iter()
-                .find(|(peer, _)| *peer == to)
-                .map(|(_, wire)| wire.clone());
-            let held = self
-                .hold
-                .as_ref()
-                .filter(|_| self.every || matches!(frame.header.kind, Kind::Call(_) | Kind::Send))
-                .map(|hold| {
-                    let (decide, decided) = B::Channels::channel(Capacity::ONE);
-                    let _test_gone = B::Channels::try_send(hold, decide);
-                    decided
-                });
-            async move {
-                if let Some(mut decided) = held
-                    && B::Channels::recv(&mut decided).await != Some(true)
-                {
-                    return Ok(Err(Refused));
-                }
-                let (answer, kept) = match Self::transmit(from, wire.as_ref(), frame) {
-                    Ok(sent) => sent,
-                    Err(refused) => return Ok(Err(refused)),
-                };
-                let started = silo.binding().now();
-                let settled = Box::pin(async move {
-                    let client = Client::new(silo);
-                    match kit_answered::<B>(answer).await {
-                        Ok(reply) => client.answered_method(to, kept, *reply).await,
-                        Err(fate) => {
-                            let elapsed = silo.binding().now().saturating_sub(started);
-                            client.settle_method(to, kept, fate, elapsed).await;
-                        }
+        fn settle(
+            silo: &'static S,
+            to: KitPeer,
+            kept: KitFrame,
+            answer: KitAnswer<S::Binding>,
+        ) -> impl Future<Output = bool> {
+            let started = silo.binding().now();
+            let settled = Box::pin(async move {
+                let client = Client::new(silo);
+                match kit_answered::<S::Binding>(answer).await {
+                    Ok(reply) => client.answered_method(to, kept, *reply).await,
+                    Err(fate) => {
+                        let elapsed = silo.binding().now().saturating_sub(started);
+                        client.settle_method(to, kept, fate, elapsed).await;
                     }
-                });
-                let settling = silo.binding().offer_method(settled).await;
-                Ok(settling.map_err(|_task| Refused))
+                }
+            });
+            async move { silo.binding().offer_method(settled).await.is_ok() }
+        }
+    }
+}
+
+impl<B, S> LocalHandle<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for KitLink<B>
+where
+    B: Binding,
+    S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
+    S::Flavor: Settles<S>,
+{
+    fn handle(
+        &mut self,
+        Transmit(frame): Transmit<Vec<u8>, KitPeer>,
+        cx: &mut Cx<S, LinkApi<Vec<u8>, KitPeer>>,
+    ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> {
+        let silo = cx.silo();
+        let to = *cx.id().key();
+        let from = self.me;
+        let wire = self
+            .peers
+            .iter()
+            .find(|(peer, _)| *peer == to)
+            .map(|(_, wire)| wire.clone());
+        let held = self
+            .hold
+            .as_ref()
+            .filter(|_| self.every || matches!(frame.header.kind, Kind::Call(_) | Kind::Send))
+            .map(|hold| {
+                let (decide, decided) = B::Channels::channel(Capacity::ONE);
+                let _test_gone = B::Channels::try_send(hold, decide);
+                decided
+            });
+        async move {
+            if let Some(mut decided) = held
+                && B::Channels::recv(&mut decided).await != Some(true)
+            {
+                return Ok(Err(Refused));
             }
+            let (answer, kept) = match Self::transmit(from, wire.as_ref(), frame) {
+                Ok(sent) => sent,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            let taken = <S::Flavor as Settles<S>>::settle(silo, to, kept, answer).await;
+            Ok(taken.then_some(()).ok_or(Refused))
         }
     }
 }
@@ -338,8 +368,9 @@ impl<B: Binding> Pinned for WideLink<B> {}
 
 impl<B, S> LocalQuery<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for WideLink<B>
 where
-    B: Binding + SpawnLocal,
+    B: Binding,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
+    S::Flavor: Settles<S>,
 {
     async fn query(
         &self,
@@ -382,8 +413,9 @@ impl<B: Binding> Pinned for FailingLink<B> {}
 impl<B, S> LocalHandle<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>>
     for FailingLink<B>
 where
-    B: Binding + SpawnLocal,
+    B: Binding,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
+    S::Flavor: Settles<S>,
 {
     async fn handle(
         &mut self,
