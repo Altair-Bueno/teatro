@@ -11,17 +11,14 @@ use std::io::stdout;
 
 use chat_room::Chat;
 use chat_room::Heard;
-use chat_room::Inbox;
-use chat_room::Join;
-use chat_room::Leave;
 use chat_room::Line;
 use chat_room::Show;
 use chat_room::TerminalApi;
 use chat_room::User;
 use chat_room::UserApi;
+use chat_room::UserRef;
 use teatro::Dispatch;
 use teatro::grain::Grain;
-use teatro::grain::GrainId;
 use teatro::grain::Handle;
 use teatro::grain::Pinned;
 use teatro::messaging::NoReply;
@@ -188,52 +185,49 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 /// Run one command of the user `acting`: what to answer, or a break to stop.
 async fn command(
     client: &Client<Node>,
-    acting: &mut Option<GrainId<UserApi>>,
+    acting: &mut Option<UserRef<Client<Node>>>,
     input: &str,
 ) -> Result<ControlFlow<(), String>, Box<dyn Error + Send + Sync>> {
     let (command, rest) = split(input);
-    let answer = match (command, rest, acting.as_ref()) {
+    let answer = match (command, rest, acting.as_mut()) {
         ("/quit", "", _) => return Ok(ControlFlow::Break(())),
         ("/wait", "", _) => {
             tokio::time::sleep(WAIT).await;
             String::new()
         }
         ("/as", name, _) if !name.is_empty() => {
-            *acting = Some(GrainId::new(name.to_owned()));
+            *acting = Some(client.grain::<UserApi>(name));
             String::new()
         }
         ("/join" | "/leave" | "/say" | "/read", _, None) => {
             "Say who you are first: /as NAME".to_owned()
         }
         ("/join", room, Some(user)) if !room.is_empty() => {
-            let room = room.to_owned();
-            client.request(user, Join { room }).await?.reply().await?;
+            user.join(room.to_owned()).await?;
             String::new()
         }
         ("/leave", room, Some(user)) if !room.is_empty() => {
-            let room = room.to_owned();
-            client.request(user, Leave { room }).await?.reply().await?;
+            user.leave(room.to_owned()).await?;
             String::new()
         }
         ("/say", said, Some(user)) => match split(said) {
             (_, "") => HELP.to_owned(),
             (room, text) => {
                 // The publisher: it names a room and no listener.
-                let room = GrainId::<TopicApi<Chat>>::new(room.to_owned());
                 let line = Line {
-                    from: user.key().clone(),
+                    from: user.id().key().clone(),
                     text: text.to_owned(),
                 };
-                client.request(&room, Publish(line)).await?.reply().await?;
+                let mut room = client.grain::<TopicApi<Chat>>(room);
+                room.publish(Publish(line)).await?;
                 String::new()
             }
         },
         ("/read", "", Some(user)) => {
-            let inbox = client.request(user, Inbox).await?.reply().await?;
-            let count = format!("{} received {} lines.", user.key(), inbox.len());
-            let lines = inbox
-                .iter()
-                .map(|(room, line)| received(user.key(), room, line));
+            let inbox = user.inbox().await?;
+            let name = user.id().key();
+            let count = format!("{name} received {} lines.", inbox.len());
+            let lines = inbox.iter().map(|(room, line)| received(name, room, line));
             once(count).chain(lines).collect::<Vec<_>>().join("\n")
         }
         _ => HELP.to_owned(),
