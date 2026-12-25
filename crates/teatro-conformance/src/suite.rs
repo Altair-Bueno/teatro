@@ -785,172 +785,12 @@ macro_rules! conformance_tests {
             }
         )*
     };
-    (@executor $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::executor::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@starting $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::starting::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@answers $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::answers::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@blocking $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::blocking::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@full $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::full::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@held_back $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::held_back::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@queues $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::queues::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@delivery $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::delivery::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@timeouts $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::timeouts::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@firings $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::firings::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@refusals $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::refusals::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@replay $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::replay::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
     (@channel $harness:ty; $($scenario:ident),* $(,)?) => {
         $(
             #[test]
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::replay::channel::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@topics $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::topics::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@drains $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::drains::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@losses $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::losses::$scenario::<$harness>,
-                );
-            }
-        )*
-    };
-    (@elsewhere $harness:ty; $($scenario:ident),* $(,)?) => {
-        $(
-            #[test]
-            fn $scenario() {
-                <$harness as $crate::Harness>::run(
-                    $crate::elsewhere::$scenario::<$harness>,
                 );
             }
         )*
@@ -981,6 +821,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::$scenario,
+                );
+            }
+        )*
+    };
+    (@$module:ident $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::$module::$scenario::<$harness>,
                 );
             }
         )*
