@@ -28,13 +28,15 @@ use crate::host::Stopper;
 /// `reply` gets the mailbox that takes messages in for an activation still
 /// retiring, when its message can cross to another silo, or else waits for
 /// that activation to end; it waits for the directory to say where the grain
-/// lives, and is told to ask again while no other silo may host it. It is also
-/// told so while the only silos that may have hosted the grain are other ones
-/// that drain. `reply` is dropped unanswered when the message can go nowhere,
-/// as on a drained standalone silo, or when the directory names no silo that
-/// may host the grain, nor one that drains, or does not answer: a sender
-/// told of a drain before keeps asking even then, until its message's
-/// deadline, and any other fails at once.
+/// lives, and is told to ask again while no other silo may host it. For the
+/// outcome of a call, this silo then claims the grain and starts it, until the
+/// [last](Drain::last) drain. `reply` is also told to ask again while the only
+/// silos that may have hosted the grain are other ones that drain. It is
+/// dropped unanswered when the message can go nowhere, as on a drained
+/// standalone silo, or when the directory names no silo that may host the
+/// grain, nor one that drains, or does not answer: a sender told of a drain
+/// before keeps asking even then, until its message's deadline, and any other
+/// fails at once.
 #[derive(Message)]
 #[message(name = "_teatro.activator.resolve", reply = ())]
 pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {

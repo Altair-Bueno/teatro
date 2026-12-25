@@ -97,13 +97,14 @@ where
     /// more.
     pub(super) async fn drain(silo: &'static S, until: Option<Duration>, last: bool) -> Drained {
         let (done, finished) = ChannelsOf::<S>::channel(Capacity::ONE);
+        // The activator, which looks later, waits for nothing once this is
+        // late.
+        let late = last && until.is_some_and(|until| until <= silo.binding().now());
         if !Self::tell(silo, Drain::<S> { done, until, last }).await {
             return Drained::default();
         }
         let finished = crate::host::finished::<S>(finished);
-        // The activator waits for nothing once the last one is late.
-        let late = |until: &Duration| last && *until <= silo.binding().now();
-        let Some(until) = until.filter(|until| !late(until)) else {
+        let Some(until) = until.filter(|_| !late) else {
             finished.await;
             return Drained::default();
         };
