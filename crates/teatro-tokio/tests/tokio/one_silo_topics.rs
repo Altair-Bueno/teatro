@@ -1,4 +1,4 @@
-//! Topics on one silo, without a network, on both bindings.
+//! Topics on one silo, without a network.
 
 extern crate alloc;
 
