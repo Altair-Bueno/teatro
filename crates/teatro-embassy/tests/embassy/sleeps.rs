@@ -99,6 +99,16 @@ fn dropped_sleeps_are_forgotten_before_their_deadline() {
     });
 }
 
+#[test]
+fn sleeps_dropped_before_the_driving_task_runs_are_forgotten() {
+    let (binding, _tasks) = Small::new();
+    let kept: Vec<_> = (0..1000)
+        .map(|_| poll_elsewhere(binding.sleep(LONG)))
+        .collect();
+    let kept = kept.iter().filter(|kept| kept.try_recv().is_err()).count();
+    assert!(kept <= 5, "{kept} dropped sleeps are kept");
+}
+
 /// Neither the driving task nor those that sleep are polled again and again
 /// while they wait.
 #[test]

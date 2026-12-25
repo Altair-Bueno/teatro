@@ -64,7 +64,7 @@ struct Queue<T, const N: usize> {
     values: Channel<NoopRawMutex, T, N>,
     closed: Channel<NoopRawMutex, (), 1>,
     slots: Channel<NoopRawMutex, (), N>,
-    /// Always holds its one value, except inside [`Queue::with_waiting`].
+    /// Always holds its one value, except inside [`Lent::with`].
     waiting: Lent<Waiters>,
 }
 

@@ -36,6 +36,9 @@ struct Asked {
 #[derive(Default)]
 struct Asks {
     asked: Vec<Asked>,
+    /// How many may ask before the dropped ones among them are forgotten, as
+    /// the driving task may not run for long.
+    room: usize,
     /// The driving task's, until the next sleep to ask wakes it. No channel
     /// keeps it, as embassy's run it while they are borrowed, and it may poll
     /// the driving task at once.
@@ -60,11 +63,20 @@ impl Sleeps {
         let Some(asks) = self.0.upgrade() else {
             return;
         };
-        let driver = asks.with(|asks| {
+        let taken = asks.with(|asks| {
+            let mut dropped = Vec::new();
+            if asks.asked.len() >= asks.room {
+                let gone = |asked: &mut Asked| asked.awaited.strong_count() == 0;
+                dropped.extend(asks.asked.extract_if(.., gone));
+                asks.room = asks.asked.len() * 2 + 1;
+            }
             asks.asked.push(ask);
-            asks.driver.take()
+            (asks.driver.take(), dropped)
         });
-        if let Some(driver) = driver.flatten() {
+        let Some((driver, _dropped_with_the_list_back)) = taken else {
+            return;
+        };
+        if let Some(driver) = driver {
             driver.wake();
         }
     }
@@ -169,6 +181,7 @@ impl Sleepers {
         let waker = cx.waker().clone();
         let taken = self.asks.with(|asks| {
             let earlier = asks.driver.replace(waker);
+            asks.room = 0;
             (mem::take(&mut asks.asked), earlier)
         });
         taken.map_or_default(|(asked, _dropped_with_the_list_back)| asked)
