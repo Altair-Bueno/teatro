@@ -7,7 +7,37 @@ use core::pin::pin;
 use futures_util::future::Either;
 use futures_util::future::select;
 
-use super::*;
+use super::ASTRAY;
+use super::Binding;
+use super::CallError;
+use super::Capacity;
+use super::Channels as _;
+use super::Client;
+use super::Depot;
+use super::DrainConfig;
+use super::Drained;
+use super::Future;
+use super::GrainId;
+use super::HERE;
+use super::Harness;
+use super::KioskApi;
+use super::Kiosks;
+use super::KitPeer;
+use super::Located;
+use super::NONE;
+use super::ONE;
+use super::Occupy;
+use super::PATIENCE;
+use super::Ran;
+use super::Relief;
+use super::SpawnLocal;
+use super::StallApi;
+use super::Stow;
+use super::TWO;
+use super::Yard;
+use super::answering;
+use super::heard;
+use super::join;
 
 /// What is sent to the grain.
 const ITEM: u32 = 7;
