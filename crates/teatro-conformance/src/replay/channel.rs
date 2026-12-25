@@ -1459,6 +1459,31 @@ pub async fn a_drained_silo_keeps_what_no_other_can_run<H: Harness>(binding: H::
     }
 }
 
+/// A silo that stops while a turn outlasts its window gives up none of the
+/// messages in its log: each that is not settled runs once a silo starts on
+/// that log again, also the one whose turn was cut off.
+pub async fn a_stopped_silo_leaves_its_messages_in_its_log<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms {
+        patience: BRIEF,
+        ..Terms::of(LEFT)
+    });
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let _never_released = books.reading.pausing().await;
+    life.enter(2..=4).await;
+    let window = DrainConfig::builder().window(Some(BRIEF / 5)).build();
+    let drained = life.running.stop(window).await;
+    assert!(drained.cut_short, "{drained:?}");
+    assert_eq!(books.told(), (Vec::from([1]), Vec::new()));
+    assert_eq!(books.entries().await, 4);
+
+    let life = books.start::<H>(Terms::of(NEXT));
+    drop(books.reading.pausing().await);
+    books.holds(0).await;
+    assert_eq!(books.told(), ((1..=4).collect(), Vec::new()));
+    assert_eq!(life.numbers(KEY).await, Ok((1..=4).collect()));
+}
+
 /// A message that is held leaves a drain the time to end cleanly within its
 /// window, however many drains there are.
 pub async fn a_held_message_cuts_no_drain_short<H: Harness>(binding: H::Binding) {

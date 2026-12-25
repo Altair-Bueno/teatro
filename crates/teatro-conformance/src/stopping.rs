@@ -194,11 +194,20 @@ impl Play {
     }
 }
 
+/// Suite message `kit.stage.watch`: play an act beside other reads, without a
+/// [`Trace`].
+#[derive(Message)]
+#[message(name = "kit.stage.watch", reply = u32)]
+struct Watch(Play);
+
 /// Virtual grains.
 #[teatro::interface(name = "kit.stage.star", version = 1, key = u32, placement = Anywhere)]
 trait StarApi {
     #[accepts]
     fn play(_: Play);
+    #[accepts]
+    #[query]
+    fn watch(_: Watch);
 }
 
 /// Stateless grains.
@@ -215,6 +224,10 @@ trait LeadApi {
     #[accepts]
     #[silo_only]
     fn play(_: Play);
+    #[accepts]
+    #[query]
+    #[silo_only]
+    fn watch(_: Watch);
 }
 
 /// Pools of one member.
@@ -251,6 +264,12 @@ impl<C> LocalHandle<Play, C> for Star {
     }
 }
 
+impl<C> LocalQuery<Watch, C> for Star {
+    fn query(&self, watch: Watch, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        watch.0.run()
+    }
+}
+
 #[derive(Default, teatro::LocalDispatch)]
 struct Lead {
     kept: Vec<Trace>,
@@ -267,6 +286,12 @@ impl<C> LocalHandle<Play, C> for Lead {
     fn handle(&mut self, play: Play, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.kept.push(play.trace());
         play.run()
+    }
+}
+
+impl<C> LocalQuery<Watch, C> for Lead {
+    fn query(&self, watch: Watch, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        watch.0.run()
     }
 }
 
@@ -416,18 +441,19 @@ fn at_once() -> LocalBoxFuture<'static, ()> {
     Box::pin(ready(()))
 }
 
-async fn sent<B, I>(
+async fn sent<B, I, M>(
     client: Client<Stage<B>>,
-    play: Play,
+    msg: M,
 ) -> Result<Awaiting<Stage<B>, u32>, CallError>
 where
     B: Binding + SpawnLocal,
     Stage<B>: Route<I>,
-    I: Accepts<Play>
-        + GrainInterface<Key = u32, Placement: Sends<Stage<B>, I, Play> + Awaits<Stage<B>, I, Play>>,
+    I: Accepts<M>
+        + GrainInterface<Key = u32, Placement: Sends<Stage<B>, I, M> + Awaits<Stage<B>, I, M>>,
+    M: Message<Reply = u32>,
 {
     let grain = GrainId::<I>::new(HERE);
-    let sent = client.request_local(&grain, play).await;
+    let sent = client.request_local(&grain, msg).await;
     sent.map_err(|_handed_back| CallError::Refused(Refusal::Other))
 }
 
@@ -438,10 +464,10 @@ async fn call<B: Binding + SpawnLocal>(
     play: Play,
 ) -> Result<Awaiting<Stage<B>, u32>, CallError> {
     match kind {
-        Kind::Virtual => sent::<B, StarApi>(client, play).await,
-        Kind::Stateless => sent::<B, ExtraApi>(client, play).await,
-        Kind::Pinned => sent::<B, LeadApi>(client, play).await,
-        Kind::Pooled => sent::<B, ChorusApi>(client, play).await,
+        Kind::Virtual => sent::<B, StarApi, _>(client, play).await,
+        Kind::Stateless => sent::<B, ExtraApi, _>(client, play).await,
+        Kind::Pinned => sent::<B, LeadApi, _>(client, play).await,
+        Kind::Pooled => sent::<B, ChorusApi, _>(client, play).await,
     }
 }
 
@@ -637,6 +663,54 @@ pub async fn stops_drop_reads_that_never_end<H: Harness>(binding: H::Binding) {
     assert_eq!(closed.log.told(), [Told::Dropped(1)]);
 }
 
+/// A write that a grain took and holds back until its reads end is refused, or
+/// the silo hears once that it was lost, when a read never ends.
+pub async fn stops_refuse_writes_held_behind_reads<H: Harness>(binding: H::Binding) {
+    for (kind, awaited) in [
+        (Kind::Virtual, true),
+        (Kind::Virtual, false),
+        (Kind::Pinned, true),
+        (Kind::Pinned, false),
+    ] {
+        let case = if awaited { "a call" } else { "a post" };
+        let mut house = House::open(binding.clone());
+        let watch = Watch(house.play(1, forever()));
+        let watched = if kind == Kind::Virtual {
+            sent::<_, StarApi, _>(house.client, watch).await
+        } else {
+            sent::<_, LeadApi, _>(house.client, watch).await
+        };
+        let Ok(watched) = watched else {
+            unreachable!("the {kind:?} grain took no read");
+        };
+        assert_eq!(house.log.next().await, Some(Told::Began(1)));
+        let write = house.play(2, at_once());
+        let behind = if awaited {
+            let Ok(behind) = call(house.client, kind, write).await else {
+                unreachable!("the {kind:?} grain queued no call");
+            };
+            Some(behind)
+        } else {
+            assert!(post(house.client, kind, write).await);
+            None
+        };
+        let (drained, mut closed) = house.stop(WINDOW).await;
+        assert!(drained.cut_short, "{kind:?}, {case}: {drained:?}");
+        let counted = usize::from(kind == Kind::Pinned && !awaited);
+        assert_eq!(drained.unfinished, counted, "{kind:?}, {case}: {drained:?}");
+        let expected: &[Told] = if awaited { &[] } else { &[Told::Lost] };
+        assert_eq!(closed.log.told(), expected, "{kind:?}, {case}");
+        assert_eq!(watched.reply().await, Err(CallError::NoReply), "{kind:?}");
+        if let Some(behind) = behind {
+            assert_eq!(
+                behind.reply().await,
+                Err(CallError::Refused(Refusal::Other)),
+                "{kind:?}"
+            );
+        }
+    }
+}
+
 /// Whoever sends to a grain of a silo that stopped learns so at once: a call is
 /// refused, and a message nobody awaits is handed back.
 pub async fn stopped_silos_refuse_their_clients<H: Harness>(binding: H::Binding) {
@@ -668,20 +742,37 @@ pub async fn stopped_silos_refuse_their_clients<H: Harness>(binding: H::Binding)
     );
 }
 
-/// A call that waits for room in a full mailbox as its silo stops is refused.
+/// Calls that wait for room in a full mailbox as their silo stops are refused.
+/// The drain makes room for a few of them, so there are more than that, and at
+/// least one of them never got any.
 pub async fn stops_refuse_callers_waiting_for_room<H: Harness>(binding: H::Binding) {
     for kind in Kind::SERIAL {
         let mut house = House::with_room(binding.clone(), Capacity::ONE);
         let _held = house.hold(kind, 1).await;
         let _queued = call(house.client, kind, house.play(2, at_once())).await;
-        let waiting = asked(house.client, kind, house.play(3, at_once()));
+        let client = house.client;
+        let waiting = (3..=18).map(|act| {
+            let play = house.play(act, at_once());
+            async move {
+                match call(client, kind, play).await {
+                    Ok(queued) => (true, queued.reply().await),
+                    Err(refused) => (false, Err(refused)),
+                }
+            }
+        });
+        let waiting = join_all(waiting);
         let waiting = ended_within(&binding, RESPONSE_TIMEOUT * 2, waiting);
-        let (refused, (drained, _)) = join(waiting, house.stop(WINDOW)).await;
-        assert_eq!(
-            refused,
-            Some(Err(CallError::Refused(Refusal::Other))),
-            "{kind:?}"
+        let (ended, (drained, _)) = join(waiting, house.stop(WINDOW)).await;
+        let Some(ended) = ended else {
+            unreachable!("a caller of the {kind:?} grain still waits");
+        };
+        assert!(
+            ended.iter().any(|(queued, _)| !queued),
+            "every caller of the {kind:?} grain got room"
         );
+        for (_, answer) in ended {
+            assert_eq!(answer, Err(CallError::Refused(Refusal::Other)), "{kind:?}");
+        }
         assert!(drained.cut_short, "{kind:?}: {drained:?}");
     }
 }
@@ -769,31 +860,93 @@ pub async fn silos_start_where_others_stopped<H: Harness>(binding: H::Binding) {
     }
 }
 
-/// A silo that stops while many clients call it answers each: a call ran, or
-/// was refused, and none is left without an answer.
+/// How many clients call a grain at once as its silo stops.
+const CLIENTS: usize = 4;
+
+/// What a client sent until it was refused.
+struct Sending {
+    /// The messages nobody awaits that the grain took.
+    posted: Vec<u32>,
+    called: Vec<(u32, Result<u32, CallError>)>,
+}
+
+/// Call the grain of `kind` until it refuses, playing the acts from `first` on
+/// that no other client plays. A grain whose lost messages a report counts one
+/// by one is sent one that nobody awaits before each call.
+async fn call_until_refused<B: Binding + SpawnLocal>(
+    client: Client<Stage<B>>,
+    kind: Kind,
+    tell: &Tell,
+    first: u32,
+) -> Sending {
+    let play = |act| Play {
+        act,
+        until: at_once(),
+        tell: Rc::clone(tell),
+    };
+    let mut sending = Sending {
+        posted: Vec::new(),
+        called: Vec::new(),
+    };
+    for act in (first..).step_by(CLIENTS * 2) {
+        let posts = matches!(kind, Kind::Pinned | Kind::Pooled);
+        if posts && post(client, kind, play(act)).await {
+            sending.posted.push(act);
+        }
+        let act = act + 1;
+        let answer = asked(client, kind, play(act)).await;
+        let refused = answer.is_err();
+        sending.called.push((act, answer));
+        if refused {
+            break;
+        }
+    }
+    sending
+}
+
+/// A silo that stops while clients go on calling it answers each: a call ran,
+/// or was refused. The silo hears of each message nobody awaits that a pinned
+/// grain or a pool took and did not run, and the report counts it.
 pub async fn stops_answer_everyone_who_calls_meanwhile<H: Harness>(binding: H::Binding) {
-    let house = House::open(binding);
-    let plays: Vec<_> = Kind::ALL
-        .into_iter()
-        .cycle()
-        .zip(1..=40)
-        .map(|(kind, act)| (kind, act, house.play(act, at_once())))
-        .collect();
-    let client = house.client;
-    let calls = plays
-        .into_iter()
-        .map(|(kind, act, play)| async move { (act, asked(client, kind, play).await) });
-    let (answers, (_, mut closed)) =
-        join(join_all(calls), house.stop(DrainConfig::default())).await;
-    let told = closed.log.told();
-    for (act, answer) in answers {
-        let ran = told.contains(&Told::Began(act));
-        let expected = if ran {
-            Ok(act)
-        } else {
-            Err(CallError::Refused(Refusal::Other))
+    for kind in Kind::ALL {
+        let House {
+            client,
+            running,
+            tell,
+            mut log,
+        } = House::open(binding.clone());
+        let clients = (1..).step_by(2).take(CLIENTS);
+        let clients = clients.map(|first| call_until_refused(client, kind, &tell, first));
+        let mut told = Vec::new();
+        let (sendings, drained) = {
+            let stopping = pin!(join(join_all(clients), running.stop(WINDOW)));
+            // A binding may bound what the log holds.
+            let reading = pin!(async {
+                while let Some(word) = log.next().await {
+                    told.push(word);
+                }
+            });
+            let Either::Left((ended, _)) = select(stopping, reading).await else {
+                unreachable!("the test keeps its end of the log");
+            };
+            ended
         };
-        assert_eq!(answer, expected, "call {act}");
+        told.extend(log.told());
+        let began = |act| told.contains(&Told::Began(act));
+        for (act, answer) in sendings.iter().flat_map(|sending| &sending.called) {
+            let expected = if began(*act) {
+                Ok(*act)
+            } else {
+                Err(CallError::Refused(Refusal::Other))
+            };
+            assert_eq!(*answer, expected, "{kind:?}, call {act}");
+        }
+        let posted = sendings.iter().flat_map(|sending| &sending.posted);
+        let never_ran = posted.filter(|act| !began(**act)).count();
+        assert_eq!(lost(&told), never_ran, "{kind:?}: {drained:?}");
+        if matches!(kind, Kind::Pinned | Kind::Pooled) {
+            assert_eq!(drained.unfinished, never_ran, "{kind:?}: {drained:?}");
+        }
     }
 }
 
@@ -813,6 +966,7 @@ pub async fn stops_cut_short_let_their_claims_lapse<H: Harness>(binding: H::Bind
         leased_cluster::<H>(&binding, lease, renew_every).await;
     let left = Client::new(left);
     let held = held_turn(&binding, Client::new(silo), &mut entering).await;
+    let began = binding.now();
     let drained = running.stop(WINDOW).await;
     assert!(drained.cut_short, "{drained:?}");
     assert_eq!(reply(held).await, Err(CallError::NoReply));
@@ -823,6 +977,9 @@ pub async fn stops_cut_short_let_their_claims_lapse<H: Harness>(binding: H::Bind
     );
     drop(release);
     crate::let_go(&binding, left, HELD).await;
+    // The silo renewed its lease until it stopped.
+    let lapsed = binding.now().saturating_sub(began);
+    assert!(lapsed >= lease / 2, "the claim ended after {lapsed:?}");
     assert!(count(left, HELD).await.is_ok(), "the grain never moved");
 }
 

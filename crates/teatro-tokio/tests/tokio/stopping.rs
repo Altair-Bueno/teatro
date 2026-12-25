@@ -189,7 +189,7 @@ async fn stopped_silos_drop_grains_on_every_thread_and_refuse_every_client() {
         .map(|first| tokio::spawn(greet_until_refused(client, first)))
         .collect();
     let window = DrainConfig::builder()
-        .window(Some(Duration::from_millis(50)))
+        .window(Some(Duration::from_secs(1)))
         .build();
     let drained = running.stop(window).await;
     assert!(drained.cut_short, "{drained:?}");
