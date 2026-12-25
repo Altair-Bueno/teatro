@@ -13,9 +13,14 @@ pub use awaiting::Awaiting;
 pub use awaiting::Pending;
 pub(crate) use awaiting::ask;
 use derive_where::derive_where;
+pub use frames::Answering;
 pub use frames::Declined;
+#[cfg(test)]
+pub(crate) use frames::WORDS_AND_REPLY;
 pub(crate) use frames::receipt_for_drop_and_decline;
 pub(crate) use frames::taken;
+#[cfg(test)]
+pub(crate) use frames::taken_or_answered;
 pub(crate) use outcome::Bringing;
 pub(crate) use outcome::acknowledged_into;
 pub(crate) use outcome::downcast;

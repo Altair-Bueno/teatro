@@ -487,10 +487,10 @@ pub async fn offered_calls_get_their_turn_among_callers_on_the_silo<H: Harness>(
 
 /// A frame that came down a wire, and where its sender's link hears whether
 /// the peer took it.
-type Came<B> = (KitFrame, KitReceipt<B>);
+pub(crate) type Came<B> = (KitFrame, KitReceipt<B>);
 
 /// The next frame down `wire`.
-async fn comes<B: Binding>(binding: &B, wire: &mut KitInbox<B>) -> Came<B> {
+pub(crate) async fn comes<B: Binding>(binding: &B, wire: &mut KitInbox<B>) -> Came<B> {
     let came = in_time(binding, "a frame", B::Channels::recv(wire)).await;
     let Some((received, receipt)) = came else {
         unreachable!("the silo outlives the scenario");
@@ -501,7 +501,7 @@ async fn comes<B: Binding>(binding: &B, wire: &mut KitInbox<B>) -> Came<B> {
 /// Tell the link of the sender of `came` how its frame fared, and hand back
 /// the frame.
 fn told<B: Binding>((frame, receipt): Came<B>, taken: Result<(), Declined>) -> KitFrame {
-    assert!(B::Channels::try_send(&receipt, taken).is_ok());
+    assert!(B::Channels::try_send(&receipt, taken.map(|()| None)).is_ok());
     frame
 }
 

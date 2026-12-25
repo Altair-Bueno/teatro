@@ -24,9 +24,9 @@ use crate::delivery::times::until;
 use crate::flavor::Carries;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
-use crate::host::ReplySender;
 use crate::host::Sink;
 use crate::host::Target;
+use crate::host::Waiter;
 
 type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
 
@@ -180,7 +180,7 @@ impl<F> Delivery<F> {
         silo: &'static S,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
-        receipt: ReplySender<S>,
+        receipt: Waiter<S>,
         until: Duration,
     ) -> bool
     where
@@ -193,7 +193,7 @@ impl<F> Delivery<F> {
             Some(network) => network
                 .ingress
                 .try_deliver(silo, (), value, |key, (msg, receipt)| {
-                    Envelope::new(key, msg.into(), Sink::awaiting(receipt), None)
+                    Envelope::new(key, msg.into(), Sink::telling(receipt), None)
                 }),
             None => return false,
         };
@@ -210,7 +210,7 @@ impl<F> Delivery<F> {
                 let Some(permit) = room.await else {
                     return false;
                 };
-                let envelope = Envelope::new((), msg.into(), Sink::awaiting(receipt), Some(until));
+                let envelope = Envelope::new((), msg.into(), Sink::telling(receipt), Some(until));
                 ChannelsOf::<S>::send(permit, envelope);
                 true
             }

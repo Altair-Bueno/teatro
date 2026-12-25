@@ -134,7 +134,7 @@ pub async fn calls_leave_a_hung_holder_once_its_location_lapsed<H: Harness>(bind
         let Kind::Call(id) = frame.header.kind else {
             unreachable!("only the call was sent");
         };
-        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
         let add = Fingerprint::message::<Add>();
         let answer = raw::<CounterApi>(key, add, Kind::Reply(id), 4_u32.to_le_bytes().to_vec());
         from_right(silo, answer).await;

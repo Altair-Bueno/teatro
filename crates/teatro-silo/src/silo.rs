@@ -420,6 +420,7 @@ use crate::cluster::Network;
 use crate::cluster::PeerOf;
 use crate::cluster::Undeliverable;
 pub use crate::config::SiloConfig;
+pub use crate::context::Answering;
 pub use crate::context::Awaiting;
 pub use crate::context::Client;
 pub use crate::context::Cx;
@@ -427,6 +428,7 @@ pub use crate::context::Declined;
 pub use crate::context::Pending;
 pub use crate::context::Responder;
 use crate::host::Host;
+pub use crate::host::answer::Replying;
 
 /// A deployment: the grains and capabilities one silo hosts, declared as a
 /// type so that a grain asking for a capability the silo lacks fails to

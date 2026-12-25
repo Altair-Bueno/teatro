@@ -43,6 +43,7 @@ use crate::host::ChannelsOf;
 use crate::host::Done;
 use crate::host::Envelope;
 use crate::host::Mail;
+use crate::host::Receipt;
 use crate::host::Reply;
 use crate::host::Resolved;
 use crate::host::Sight;
@@ -90,6 +91,8 @@ duplicate! {
                 Channels: SendChannels<
                     Sender<Answered>: Send,
                     Receiver<Answered>: Send,
+                    Sender<Receipt<this>>: Send,
+                    Receiver<Receipt<this>>: Send,
                     Sender<()>: Send,
                     Receiver<()>: Send,
                     Sender<Duration>: Send,

@@ -123,8 +123,9 @@ where
 }
 
 /// Where the reader of a frame tells its sender whether the silo took it,
-/// or why not.
-pub type KitReceipt<B> = <<B as Binding>::Channels as Channels>::Sender<Result<(), Declined>>;
+/// or why not, with the reply to the call in it when it answers with that.
+pub type KitReceipt<B> =
+    <<B as Binding>::Channels as Channels>::Sender<Result<Option<Box<KitFrame>>, Declined>>;
 
 /// A frame on its way to one silo of the suite's cluster.
 pub type KitWired = Receive<Vec<u8>, KitPeer>;
@@ -218,28 +219,32 @@ impl<B: Binding> KitLink<B> {
 }
 
 /// A frame between the suite's silos.
-pub(crate) type KitFrame = Frame<Vec<u8>, KitPeer>;
+pub type KitFrame = Frame<Vec<u8>, KitPeer>;
 
-/// Where a [`KitLink`] hears whether the peer took a frame, or why not.
+/// Where a [`KitLink`] hears whether the peer took a frame, or why not, and
+/// gets the reply that the peer answers with.
 pub(crate) type KitAnswer<B> =
-    <<B as Binding>::Channels as Channels>::Receiver<Result<(), Declined>>;
+    <<B as Binding>::Channels as Channels>::Receiver<Result<Option<Box<KitFrame>>, Declined>>;
 
-/// How a frame fared, as its reader answered on `answer`.
-pub(crate) async fn kit_fate<B: Binding>(mut answer: KitAnswer<B>) -> Fate {
+/// The reply that the reader of a frame answered on `answer` with, or how the
+/// frame fared.
+pub(crate) async fn kit_answered<B: Binding>(
+    mut answer: KitAnswer<B>,
+) -> Result<Box<KitFrame>, Fate> {
     match B::Channels::recv(&mut answer).await {
-        Some(Ok(())) => Fate::Arrived,
-        Some(Err(Declined::Busy)) => Fate::Declined,
-        Some(Err(Declined::Full)) => Fate::Full,
-        Some(Err(Declined::Fenced(lapse_in))) => Fate::Fenced(lapse_in),
-        Some(Err(Declined::Unknown)) | None => Fate::Unknown,
+        Some(Ok(reply)) => reply.ok_or(Fate::Arrived),
+        Some(Err(Declined::Busy)) => Err(Fate::Declined),
+        Some(Err(Declined::Full)) => Err(Fate::Full),
+        Some(Err(Declined::Fenced(lapse_in))) => Err(Fate::Fenced(lapse_in)),
+        Some(Err(Declined::Unknown)) | None => Err(Fate::Unknown),
     }
 }
 
 duplicate! {
     [
-        handle_trait spawn_trait offer_method settle_method maybe_send shared_bounds;
-        [LocalHandle] [SpawnLocal] [offer_local] [settle_local] [] [];
-        [Handle] [teatro_silo::Spawn] [offer] [settle] [+ Send] [
+        handle_trait spawn_trait offer_method settle_method answered_method maybe_send shared_bounds;
+        [LocalHandle] [SpawnLocal] [offer_local] [settle_local] [settle_answered_local] [] [];
+        [Handle] [teatro_silo::Spawn] [offer] [settle] [settle_answered] [+ Send] [
             S: SharedSilo,
             B: Sync,
             B::Channels: SendChannels,
@@ -289,9 +294,14 @@ duplicate! {
                 };
                 let started = silo.binding().now();
                 let settled = Box::pin(async move {
-                    let fate = kit_fate::<B>(answer).await;
-                    let elapsed = silo.binding().now().saturating_sub(started);
-                    Client::new(silo).settle_method(to, kept, fate, elapsed).await;
+                    let client = Client::new(silo);
+                    match kit_answered::<B>(answer).await {
+                        Ok(reply) => client.answered_method(to, kept, *reply).await,
+                        Err(fate) => {
+                            let elapsed = silo.binding().now().saturating_sub(started);
+                            client.settle_method(to, kept, fate, elapsed).await;
+                        }
+                    }
                 });
                 let settling = silo.binding().offer_method(settled).await;
                 Ok(settling.map_err(|_task| Refused))

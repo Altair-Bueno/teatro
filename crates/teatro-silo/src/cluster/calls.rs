@@ -63,6 +63,7 @@ use crate::flavor::Local;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::host::ChannelsOf;
+use crate::host::ReceiptSender;
 use crate::host::Reply;
 use crate::host::ReplySender;
 use crate::host::Teller;
@@ -718,6 +719,7 @@ where
     Self: Send,
     S: Route<SpawnApi<SendTask>, Binding: Spawn> + Sync,
     ReplySender<S>: Send,
+    ReceiptSender<S>: Send,
 {
     fn handle(
         &mut self,

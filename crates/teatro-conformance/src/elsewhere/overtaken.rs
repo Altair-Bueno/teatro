@@ -40,7 +40,7 @@ const OWN: u32 = 10;
 /// What [`THIRD`] hears of its call.
 async fn answered<B: Binding>(wire: &mut KitInbox<B>) -> Option<Kind> {
     while let Some((received, receipt)) = B::Channels::recv(wire).await {
-        let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+        let _sender_gone = B::Channels::try_send(&receipt, Ok(None));
         let kind = received.frame.header.kind;
         if matches!(kind, Kind::Reply(_) | Kind::NoReply(..)) {
             return Some(kind);

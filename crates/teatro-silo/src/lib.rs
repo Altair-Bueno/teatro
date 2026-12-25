@@ -447,6 +447,12 @@ pub use host::Pools;
 #[doc(hidden)]
 pub use host::Prepend;
 #[doc(hidden)]
+pub use host::Receipt;
+#[doc(hidden)]
+pub use host::ReceiptReceiver;
+#[doc(hidden)]
+pub use host::ReceiptSender;
+#[doc(hidden)]
 pub use host::Reply;
 #[doc(hidden)]
 pub use host::ReplyReceiver;
@@ -541,6 +547,8 @@ pub use seed::Draws;
 #[doc(hidden)]
 pub use seed::Seed;
 #[doc(hidden)]
+pub use silo::Answering;
+#[doc(hidden)]
 pub use silo::Awaiting;
 #[doc(hidden)]
 pub use silo::Client;
@@ -550,6 +558,8 @@ pub use silo::Cx;
 pub use silo::Declined;
 #[doc(hidden)]
 pub use silo::Pending;
+#[doc(hidden)]
+pub use silo::Replying;
 #[doc(hidden)]
 pub use silo::Responder;
 #[doc(hidden)]

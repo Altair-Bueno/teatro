@@ -67,6 +67,7 @@ use crate::host::Envelope;
 use crate::host::Mail;
 use crate::host::Mailbox;
 use crate::host::NotStarted;
+use crate::host::ReceiptSender;
 use crate::host::Reply;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
@@ -534,6 +535,7 @@ where
     BufferOf<S>: Send,
     PeerOf<S>: Send,
     ReplySender<S>: Send,
+    ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,
     Mailbox<J, S, Mail<J, S>>: Send,
     Envelope<J, S, Mail<J, S>>: Send,

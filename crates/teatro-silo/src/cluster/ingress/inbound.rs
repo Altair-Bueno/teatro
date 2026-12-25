@@ -46,6 +46,7 @@ use crate::ActivatorApi;
 use crate::attempt::Attempts;
 use crate::attempt::Offered;
 use crate::binding::Binding;
+use crate::binding::Channels as _;
 use crate::binding::Route;
 use crate::binding::SendChannels;
 use crate::binding::SendTask;
@@ -81,9 +82,11 @@ use crate::host::Mail;
 use crate::host::Mailbox;
 use crate::host::Owed;
 use crate::host::Proceed;
+use crate::host::ReceiptSender;
 use crate::host::Reply;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
+use crate::host::Replying;
 use crate::host::Resolution;
 use crate::host::Resolver;
 use crate::host::Sink;
@@ -129,7 +132,7 @@ impl<S: Silo> Terms<S> {
     fn of(arrival: &Arrival<S>) -> Self {
         let (silo, frame, peer) = (arrival.silo, &arrival.frame, &arrival.peer);
         let (header, need) = (frame.header, need_of::<S>(frame));
-        let awaited = arrival.receipt.awaited().is_some();
+        let awaited = arrival.receipt.waiter().is_some();
         let waits = arrival.attempt.again() || !awaited;
         let foreign = silo.network().is_none_or(|network| network.me != *peer);
         let call = matches!(header.kind, Kind::Call(_));
@@ -281,6 +284,7 @@ duplicate! {
         ChannelsOf<S>: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         ReplySender<S>: Send,
+        ReceiptSender<S>: Send,
         ReplyReceiver<S>: Send,
         Finished<S>: Send,
         DeadlineReceiver<S>: Send,
@@ -494,7 +498,8 @@ where
             let terms = Terms::of(&arrival);
             let until = delivery::until(silo, times.leaves_by());
             let held = arrival.passage.held.clone();
-            let sink = Self::sink_of(silo, &arrival.frame, &terms.origin, times.ends, held);
+            let mut sink = Self::sink_of(silo, &arrival.frame, &terms.origin, times.ends, held);
+            sink.answer_on(answer_of(&arrival.frame, &arrival.peer, &arrival.receipt));
             let Some((mut key, request)) = Self::decoded(silo, &arrival.frame) else {
                 return terms.lost(silo, Loss::Undecodable, sink, arrival.receipt);
             };
@@ -552,7 +557,8 @@ where
                     Refusal::Remote(holder, _, (_, sink)) if terms.returns(&holder, peer) => {
                         return terms.lost(silo, Loss::Lost, sink, arrival.receipt);
                     }
-                    Refusal::Remote(holder, at, (_, sink)) => {
+                    Refusal::Remote(holder, at, (_, mut sink)) => {
+                        sink.answer_on(None);
                         let receipt = answers_for(arrival.receipt);
                         let (sender, to) = (terms.origin.clone(), (holder, at));
                         let frame = arrival.frame;
@@ -666,7 +672,7 @@ where
         }
         match (header.kind, frame.continuation.clone()) {
             (Kind::Call(id), _) => {
-                let answer: Continue<S> = Box::new(Answering::<F, S> {
+                let answer: Continue<S> = Box::new(Returning::<F, S> {
                     peer: origin.clone(),
                     id,
                     header,
@@ -757,9 +763,11 @@ where
                 return Relay::<F, S>::overdue(silo, peer, frame, (attempt, times), what).await;
             }
             let header = frame.header;
+            let answer = answer_of(&frame, &peer, &receipt);
             let origin = frame.peer.clone().unwrap_or(peer);
             let need = need_of::<S>(&frame);
-            let sink = Self::sink_of(silo, &frame, &origin, times.ends, passage.held);
+            let mut sink = Self::sink_of(silo, &frame, &origin, times.ends, passage.held);
+            sink.answer_on(answer);
             let receipt = answers_for(receipt);
             let decoded = silo.network().and_then(|network| {
                 let key = network.codec.decode(frame.key.as_ref()).ok()?;
@@ -779,6 +787,8 @@ where
                 Offered::Queued(answer) => crate::attempt::answered::<S>(answer).await,
                 Offered::Answered(progress) => Some(progress),
                 Offered::Elsewhere(holder) => {
+                    // That no answer comes is told after where the grain is.
+                    sink.answer_on(None);
                     let empty = BufferOf::<S>::from(Vec::new());
                     let notice = Frame::moved(header, frame.key, empty, holder);
                     let notice = Relay::<F, S>::send_frame(silo, origin, notice, Sink::nobody());
@@ -851,10 +861,44 @@ fn acknowledged<S: Silo>(outcome: Result<Reply, CallError>) -> Result<BufferOf<S
     Ok(BufferOf::<S>::from(ended.as_bytes().to_vec()))
 }
 
+/// Where the reply to the call in `frame` goes if the link that `peer` brought
+/// it on waits for it with the `receipt`. The reply to a call that another silo
+/// made goes to that silo instead.
+fn answer_of<S: Silo>(
+    frame: &Frame<BufferOf<S>, PeerOf<S>>,
+    peer: &PeerOf<S>,
+    receipt: &Sink<S>,
+) -> Option<ReceiptSender<S>> {
+    let call = matches!(frame.header.kind, Kind::Call(_));
+    let from_caller = frame.peer.as_ref().is_none_or(|origin| origin == peer);
+    (call && from_caller).then(|| receipt.answer()).flatten()
+}
+
+/// Send `frame`, the reply that is `owed` to a call from `peer`, across the
+/// link: from a task of the silo's spawner, or, while that has no room, from
+/// the silo's [ingress](respond).
+fn send_back<F, S>(
+    silo: &'static S,
+    peer: PeerOf<S>,
+    frame: Frame<BufferOf<S>, PeerOf<S>>,
+    owed: Owed<S>,
+) where
+    F: Joins<S>,
+    S: Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
+{
+    let answer = (peer, frame, owed);
+    let sent = try_spawn_with(silo, answer, |(peer, frame, owed)| {
+        Relay::<F, S>::send_frame(silo, peer, frame, Sink::owing(owed))
+    });
+    if let Err((peer, frame, owed)) = sent {
+        respond(silo, peer, frame, owed);
+    }
+}
+
 /// The outcome of call `id` from `peer`, made with `header`, on its way back
-/// across the link: from a task of the silo's spawner, or, while that has no
-/// room, from the silo's [ingress](respond).
-struct Answering<F, S: Silo> {
+/// across the link: in the answer of the link that brought the call, while that
+/// waits for it, or else [in a frame of its own](send_back).
+struct Returning<F, S: Silo> {
     peer: PeerOf<S>,
     id: u64,
     header: Header,
@@ -863,7 +907,18 @@ struct Answering<F, S: Silo> {
     tasks: PhantomData<fn() -> F>,
 }
 
-impl<F, S> Proceed<S> for Answering<F, S>
+impl<F, S: Silo> Returning<F, S> {
+    /// The frame carrying `outcome`, and the peer it goes to.
+    fn framed(
+        self,
+        outcome: Result<Reply, CallError>,
+    ) -> (PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>) {
+        let frame = answer_frame::<S>(self.header, self.id, encoded::<S>(outcome));
+        (self.peer, frame)
+    }
+}
+
+impl<F, S> Proceed<S> for Returning<F, S>
 where
     F: Joins<S>,
     S: Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
@@ -874,18 +929,22 @@ where
         outcome: Result<Reply, CallError>,
         owed: Owed<S>,
     ) {
-        let reply = encoded::<S>(outcome);
-        let Self {
-            peer, id, header, ..
-        } = *self;
-        let frame = answer_frame::<S>(header, id, reply);
-        let answer = (peer, frame, owed);
-        let sent = try_spawn_with(silo, answer, |(peer, frame, owed)| {
-            Relay::<F, S>::send_frame(silo, peer, frame, Sink::owing(owed))
-        });
-        if let Err((peer, frame, owed)) = sent {
-            respond(silo, peer, frame, owed);
+        let (peer, frame) = self.framed(outcome);
+        send_back::<F, S>(silo, peer, frame, owed);
+    }
+
+    fn answer(
+        self: Box<Self>,
+        silo: &'static S,
+        outcome: Result<Reply, CallError>,
+        owed: Owed<S>,
+        answer: ReceiptSender<S>,
+    ) {
+        if ChannelsOf::<S>::room(&answer).is_none() {
+            return self.proceed(silo, outcome, owed);
         }
+        let framed = self.framed(outcome);
+        Replying::offer(&answer, silo, framed, owed, send_back::<F, S>);
     }
 
     fn continuation(&self, _: &'static S) -> Option<Continuation<BufferOf<S>>> {
@@ -956,4 +1015,39 @@ where
         F::task(Delivering::<I, S>(arrival, PhantomData))
     };
     start::<F, S>(silo, task)
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use teatro::system::Kind;
+
+    use super::answer_of;
+    use crate::activator::model::Node;
+    use crate::binding::Channels as _;
+    use crate::cluster::ingress::requests::tests::frame;
+    use crate::context::WORDS_AND_REPLY;
+    use crate::host::ChannelsOf;
+    use crate::host::Sink;
+    use crate::host::Waiter;
+
+    const PEER: u8 = 2;
+    const CALLER: u8 = 3;
+
+    #[rstest]
+    #[case::a_call(Kind::Call(7), None, true)]
+    #[case::a_call_that_names_the_peer_itself(Kind::Call(7), Some(PEER), true)]
+    #[case::a_call_of_another_silo(Kind::Call(7), Some(CALLER), false)]
+    #[case::a_message(Kind::Send, None, false)]
+    fn only_the_caller_gets_the_reply_in_an_answer(
+        #[case] kind: Kind,
+        #[case] origin: Option<u8>,
+        #[case] answers: bool,
+    ) {
+        let (sender, _words) = ChannelsOf::<Node>::channel(WORDS_AND_REPLY);
+        let receipt = Sink::<Node>::telling(Waiter::Answer(sender));
+        let mut frame = frame(kind);
+        frame.peer = origin;
+        assert_eq!(answer_of(&frame, &PEER, &receipt).is_some(), answers);
+    }
 }

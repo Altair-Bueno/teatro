@@ -385,7 +385,7 @@ impl<S: Silo> Requests<S> {
 mod model;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use alloc::task::Wake;
@@ -424,7 +424,7 @@ mod tests {
 
     type Wires = ChannelsOf<Node>;
 
-    pub(super) fn frame(kind: Kind) -> Frame<Vec<u8>, u8> {
+    pub(in crate::cluster::ingress) fn frame(kind: Kind) -> Frame<Vec<u8>, u8> {
         Frame {
             header: Header {
                 interface: Fingerprint::interface::<IngressApi<Vec<u8>, u8>>(),

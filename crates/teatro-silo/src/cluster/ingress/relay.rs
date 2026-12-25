@@ -68,6 +68,7 @@ use crate::host::Hold;
 use crate::host::Mail;
 use crate::host::Mailbox;
 use crate::host::Owed;
+use crate::host::ReceiptSender;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::host::Sink;
@@ -221,6 +222,7 @@ duplicate! {
         ChannelsOf<S>: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         ReplySender<S>: Send,
+        ReceiptSender<S>: Send,
         ReplyReceiver<S>: Send,
         Envelope<CallsApi<S>, S>: Send,
         Mailbox<CallsApi<S>, S>: Send,
@@ -475,7 +477,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         if let Attempt::Allowed { .. } = attempt {
             drop(turn_until(silo, (&header, frame.id), &origin, times.leave));
         }
-        if receipt.awaited().is_some() {
+        if receipt.waiter().is_some() {
             return decline(receipt, crate::Declined::Busy);
         }
         let continuation = frame.continuation.filter(|_| header.kind == Kind::Send);

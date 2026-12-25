@@ -41,6 +41,7 @@ use crate::config::ReplayConfig;
 use crate::context::Cx;
 use crate::delivery::Need;
 use crate::host::ChannelsOf;
+use crate::host::ReceiptSender;
 use crate::host::Reply;
 use crate::host::ReplySender;
 use crate::seed::Seed;
@@ -322,6 +323,7 @@ impl<S: Silo, M: Message<Reply = ()>> Handle<M, Cx<S, ChannelApi<S>>> for Channe
 where
     Self: Takes<M, S>,
     ReplySender<S>: Send,
+    ReceiptSender<S>: Send,
 {
     fn handle(
         &mut self,

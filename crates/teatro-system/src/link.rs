@@ -110,6 +110,30 @@
 //! before the request's place is free: the grain's mailbox may be full until a
 //! turn that waits for that place ends.
 //!
+//! # Answering with the reply
+//!
+//! A transport that answers each frame, as NATS and gRPC do, can carry the
+//! reply to a call in that answer, so that a quick call takes two messages and
+//! not four. The link that reads the frame hands it to its silo through
+//! `receive_answering` of the client instead of `receive`, and waits for the
+//! reply for a time of its own choice, which has to end well before the peer
+//! gives up on the answer. The peer hears only then that the frame arrived,
+//! unless the silo declines it, which the link hears as early as ever. Until
+//! then the call keeps its room on a [bounded link](#bounded-links). A slower
+//! reply crosses in a frame of its own. So does each reply to a call that
+//! another silo sent on, since the peer that brought it is not the one that
+//! waits.
+//!
+//! The link that gets such an answer hands it to its silo through
+//! `settle_answered`, as it does with an outcome. One that waits for the answer
+//! and never gets it cannot know whether the call ran, and settles it as
+//! [`Fate::Unknown`]: the call is not sent again, and its caller gets [no
+//! reply](teatro_core::messaging::CallError::NoReply). The silo that answered
+//! hears nothing of it, as its link had said that the reply was sent.
+//!
+//! A link whose transport has no such answers, such as a serial line, does
+//! none of this: [`LinkApi`] is the same for both.
+//!
 //! # Giving up
 //!
 //! A peer that declines a one-way frame as [`Loss::Refused`] or

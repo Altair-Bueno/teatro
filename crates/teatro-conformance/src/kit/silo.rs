@@ -99,6 +99,9 @@ use crate::pool_config;
 pub struct Kit<B: Binding> {
     pub(crate) binding: B,
     pub(crate) config: SiloConfig,
+    /// How long a reader of its links waits for the reply to a call, to answer
+    /// with it, if it does.
+    pub(crate) answers: Option<Duration>,
     pub(crate) spawner: Host<SpawnApi<LocalTask>, Self>,
     pub(crate) counters: Host<CounterApi, Self, CounterMail>,
     pub(crate) counter_store: Host<StoreApi<Counter>, Self>,
@@ -488,6 +491,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config,
+            answers: None,
             spawner: local::spawner(&mut boot, spawner),
             counters: local::host_virtual::<Counter, _>(&mut boot, counters),
             counter_store: local::pin_all(&mut boot, counter_store, HeldStore::<B>::new(gate)),

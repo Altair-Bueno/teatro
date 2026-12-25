@@ -34,7 +34,7 @@ use teatro_silo::SpawnLocal;
 use super::links::KitFrame;
 use super::links::KitFrames;
 use super::links::KitLink;
-use super::links::kit_fate;
+use super::links::kit_answered;
 use crate::KitPeer;
 
 /// How many frames of each kind a [`BoundedLink`] has unanswered at once.
@@ -160,31 +160,37 @@ async fn pump<B, S>(
                     KitLink::<B>::transmit(from, wire.map(|(_, wire)| wire), frame)
                 else {
                     // The peer's reader is gone, with its silo.
-                    settling.push(settle(silo, to, refused, Fate::Unknown, Duration::ZERO));
+                    settling.push(settle(
+                        silo,
+                        to,
+                        refused,
+                        Err(Fate::Unknown),
+                        Duration::ZERO,
+                    ));
                     continue;
                 };
                 taken[kind] += 1;
                 flying.push(async move {
-                    let fate = kit_fate::<B>(answer).await;
+                    let answered = kit_answered::<B>(answer).await;
                     let elapsed = silo.binding().now().saturating_sub(started);
-                    (kind, to, kept, fate, elapsed)
+                    (kind, to, kept, answered, elapsed)
                 });
             }
         }
-        let (came, answered) = poll_fn(|cx| {
+        let (came, landed) = poll_fn(|cx| {
             while let Poll::Ready(Some(())) = settling.poll_next_unpin(cx) {}
             let came = match B::Channels::poll_recv(&mut queued, cx) {
                 Poll::Ready(came) => Some(came),
                 Poll::Pending => None,
             };
-            let answered = match flying.poll_next_unpin(cx) {
-                Poll::Ready(answered) => answered,
+            let landed = match flying.poll_next_unpin(cx) {
+                Poll::Ready(landed) => landed,
                 Poll::Pending => None,
             };
-            if came.is_none() && answered.is_none() {
+            if came.is_none() && landed.is_none() {
                 Poll::Pending
             } else {
-                Poll::Ready((came, answered))
+                Poll::Ready((came, landed))
             }
         })
         .await;
@@ -196,10 +202,10 @@ async fn pump<B, S>(
             Some(None) => return,
             None => {}
         }
-        if let Some((kind, to, kept, fate, elapsed)) = answered {
+        if let Some((kind, to, kept, answered, elapsed)) = landed {
             taken[kind] -= 1;
             // Settling may wait, and no slot is to be kept meanwhile.
-            settling.push(settle(silo, to, kept, fate, elapsed));
+            settling.push(settle(silo, to, kept, answered, elapsed));
         }
     }
 }
@@ -212,12 +218,20 @@ fn take_off(header: &mut Header, waited: Duration) {
     header.leave = header.leave.map(rest);
 }
 
-async fn settle<B, S>(silo: &'static S, to: KitPeer, frame: KitFrame, fate: Fate, elapsed: Duration)
-where
+/// Hand back `frame`, which was answered with a reply or fared as said.
+async fn settle<B, S>(
+    silo: &'static S,
+    to: KitPeer,
+    frame: KitFrame,
+    answered: Result<Box<KitFrame>, Fate>,
+    elapsed: Duration,
+) where
     B: Binding + SpawnLocal,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
 {
-    Client::new(silo)
-        .settle_local(to, frame, fate, elapsed)
-        .await;
+    let client = Client::new(silo);
+    match answered {
+        Ok(reply) => client.settle_answered_local(to, frame, *reply).await,
+        Err(fate) => client.settle_local(to, frame, fate, elapsed).await,
+    }
 }

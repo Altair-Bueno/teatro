@@ -54,6 +54,7 @@ use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
 use crate::host::Mailbox;
+use crate::host::ReceiptSender;
 use crate::host::Reply;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
@@ -250,6 +251,7 @@ duplicate! {
         S::Binding: Binding<Sleep: Send>,
         ChannelsOf<S>: SendChannels,
         ReplySender<S>: Send,
+        ReceiptSender<S>: Send,
         ReplyReceiver<S>: Send,
         Told<S>: Send,
         Mailbox<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,

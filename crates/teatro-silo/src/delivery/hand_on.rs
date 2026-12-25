@@ -324,7 +324,9 @@ impl<F> Delivery<F> {
             return Crossed::Unfit(envelope);
         };
         let deadline = envelope.deadline();
-        let sink = core::mem::replace(&mut envelope.sink, Sink::ignore());
+        let mut sink = core::mem::replace(&mut envelope.sink, Sink::ignore());
+        // The silo it goes to may answer it: the link here waits no longer.
+        sink.answer_on(None);
         let to = (Fingerprint::interface::<J>(), J::VERSION, message);
         let (refused, sink) = if let Some((origin, id)) = sink.caller() {
             let now = silo.binding().now();

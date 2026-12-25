@@ -1,6 +1,9 @@
 //! What becomes of a frame: what its sender, the silo and whoever waits for its
 //! outcome hear of it.
 
+#[cfg(test)]
+mod model;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
@@ -95,10 +98,10 @@ pub(crate) fn took<S: Silo>(receipt: Sink<S>) {
 /// the place of a peer's request among those that the ingress holds: keep it
 /// until the frame left or was given up.
 pub(super) fn answers_for<S: Silo>(receipt: Sink<S>) -> Sink<S> {
-    let Some(sender) = receipt.awaited() else {
+    let Some(waiter) = receipt.waiter() else {
         return receipt;
     };
-    took(Sink::<S>::awaiting(sender));
+    took(Sink::<S>::telling(waiter));
     receipt.heard()
 }
 

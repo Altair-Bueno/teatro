@@ -11,6 +11,7 @@ use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::time::Duration;
 
+pub use brought::*;
 use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::select;
@@ -93,6 +94,7 @@ use super::watched;
 use super::watched_draining;
 use super::watched_with;
 
+mod brought;
 pub(crate) mod senders;
 
 /// The counter of [`THIRD`] that waits for the outcomes of the scenarios.
@@ -118,7 +120,7 @@ async fn answers<B: Binding>(binding: &B, wire: &mut KitInbox<B>) -> Vec<Kind> {
     let mut answers = Vec::new();
     let mut read = || {
         while let Some((received, receipt)) = B::Channels::try_recv(wire) {
-            let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+            let _sender_gone = B::Channels::try_send(&receipt, Ok(None));
             let kind = received.frame.header.kind;
             if matches!(kind, Kind::NoReply(..) | Kind::NoOutcome(_)) {
                 answers.push(kind);
@@ -304,7 +306,7 @@ pub async fn drains_wait_for_the_outcome_of_a_call_a_peer_declines<H: Harness>(
     let Either::Right((Some((received, taking)), drain)) = select(drain, word).await else {
         unreachable!("the drain returned before the word left");
     };
-    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taking, Ok(()));
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taking, Ok(None));
     assert_eq!(drain.await, Drained::default());
     let mut told = alloc::vec![received.frame.header.kind];
     while let Some((received, _)) = <H::Binding as Binding>::Channels::try_recv(&mut third) {

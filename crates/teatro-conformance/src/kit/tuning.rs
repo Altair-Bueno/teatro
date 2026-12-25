@@ -26,6 +26,7 @@ use teatro_silo::LocalTask;
 use teatro_silo::MemoryStore;
 use teatro_silo::MemoryStores;
 use teatro_silo::ReminderHosts;
+use teatro_silo::Replying;
 use teatro_silo::Silo as _;
 use teatro_silo::SiloConfig;
 use teatro_silo::SpawnLocal;
@@ -179,6 +180,9 @@ pub(crate) struct Tuning {
     /// How long a silo trusts where it was told a counter lives, when not
     /// as long as [`HostConfig`]'s default.
     pub(crate) short_location_ttl: Option<Duration>,
+    /// How long the readers of the silos' links wait for the reply to a call,
+    /// to answer with it, if they do.
+    pub(crate) answers: Option<Duration>,
 }
 
 impl Tuning {
@@ -205,6 +209,7 @@ impl Tuning {
         scan: None,
         older: None,
         short_location_ttl: None,
+        answers: None,
     };
 
     /// The settings of each silo's clock, which tells a grain again five
@@ -236,6 +241,15 @@ impl Tuning {
             counters.location_ttl = Some(ttl);
         }
         counters
+    }
+
+    /// What the silo `me` reads and writes frames with.
+    fn codec(&self, me: KitPeer) -> KitCodec {
+        KitCodec(if self.older == Some(me) {
+            Version::Older
+        } else {
+            Version::Current
+        })
     }
 
     /// The settings of a silo tuned so: its response timeout, and
@@ -271,7 +285,23 @@ pub(crate) enum Mishap {
 /// silo took it.
 pub(crate) fn tell_sender<B: Binding>(receipt: Option<KitReceipt<B>>, taken: Result<(), Declined>) {
     if let Some(receipt) = receipt {
-        let _sender_gone = B::Channels::try_send(&receipt, taken);
+        let _sender_gone = B::Channels::try_send(&receipt, taken.map(|()| None));
+    }
+}
+
+/// Answer the sender of a frame with `reply`, which goes in a frame of its own
+/// when the sender does not get it, or that the silo took its frame. Kept from
+/// the sender, the answer is lost after it was sent.
+fn answer_sender<B: Binding>(receipt: Option<KitReceipt<B>>, reply: Option<Replying<Kit<B>>>) {
+    let Some(receipt) = receipt else {
+        reply.into_iter().for_each(Replying::sent);
+        return;
+    };
+    let frame = reply.as_ref().map(|reply| Box::new(reply.frame().clone()));
+    if B::Channels::try_send(&receipt, Ok(frame)).is_ok()
+        && let Some(reply) = reply
+    {
+        reply.sent();
     }
 }
 
@@ -357,11 +387,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let (lending, keepers) = Self::lent(&mut boot, role);
         let joining = Joining {
             me,
-            codec: KitCodec(if tuning.older == Some(me) {
-                Version::Older
-            } else {
-                Version::Current
-            }),
+            codec: tuning.codec(me),
             seed: seed.child(u64::from(me)),
             config: cluster.clone(),
             links,
@@ -371,6 +397,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config: tuning.silo(),
+            answers: tuning.answers,
             spawner: local::pin_all(
                 &mut boot,
                 HostConfig::builder().mailbox(tuning.tight.spawner).build(),
@@ -537,8 +564,18 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                     }
                 }
                 let taking: LocalTask = Box::pin(async move {
-                    let taken = Client::new(silo).receive_local(from, frame).await;
-                    tell_sender::<B>(receipt, taken);
+                    let client = Client::new(silo);
+                    let Some(within) = silo.answers else {
+                        let taken = client.receive_local(from, frame).await;
+                        return tell_sender::<B>(receipt, taken);
+                    };
+                    match client.receive_answering_local(from, frame).await {
+                        Ok(answering) => {
+                            let reply = answering.reply(within).await;
+                            answer_sender::<B>(receipt, reply);
+                        }
+                        Err(why) => tell_sender::<B>(receipt, Err(why)),
+                    }
                 });
                 let _executor_gone = silo.binding().offer_local(taking).await;
             }

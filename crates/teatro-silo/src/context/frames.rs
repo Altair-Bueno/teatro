@@ -3,6 +3,8 @@
 use core::future::Future;
 use core::time::Duration;
 
+use derive_where::derive_where;
+use teatro::CallError;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::IngressApi;
@@ -26,8 +28,14 @@ use crate::flavor::Shared;
 use crate::flavor::SharedSilo;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
+use crate::host::Receipt;
+use crate::host::ReceiptReceiver;
+use crate::host::Reply;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
+use crate::host::Replying;
+use crate::host::Waiter;
+use crate::host::recv_until;
 
 /// The silo did not take a frame from a peer. The peer learns why, as the
 /// link's [`Fate`](teatro::system::Fate).
@@ -82,6 +90,9 @@ pub(crate) fn receipt_for_drop_and_decline<S: Silo>() -> (ReplySender<S>, ReplyR
     ChannelsOf::<S>::channel(Capacity::from_const(2))
 }
 
+/// Room for what [`receipt_for_drop_and_decline`] has room for, and the reply.
+pub(crate) const WORDS_AND_REPLY: Capacity = Capacity::from_const(3);
+
 /// Whether the sender of a frame waiting on `receipt`, a `call` or not,
 /// learnt that the silo took it. When the task delivering the frame ended
 /// without telling, and nobody else says why, it may have reached its grain:
@@ -92,23 +103,108 @@ pub(crate) async fn taken<S: Silo>(
     call: bool,
 ) -> Result<(), Declined> {
     loop {
-        match ChannelsOf::<S>::recv(&mut receipt).await {
-            Some(Ok(reply)) => {
-                return reply
-                    .0
-                    .downcast::<Declined>()
-                    .map_or(Ok(()), |declined| Err(*declined));
-            }
-            Some(Err(_)) => {}
+        match ChannelsOf::<S>::recv(&mut receipt).await.map(verdict) {
+            Some(Some(said)) => return said,
+            Some(None) => {}
             None if call => return Ok(()),
             None => return Err(Declined::Unknown),
         }
     }
 }
 
+/// Whether the silo says in `told` that it took the frame, or why not; `None`
+/// when only the task delivering the frame ended.
+fn verdict(told: Result<Reply, CallError>) -> Option<Result<(), Declined>> {
+    let declined = told.ok()?.0.downcast::<Declined>();
+    Some(declined.map_or(Ok(()), |declined| Err(*declined)))
+}
+
+/// [`taken`], for a link that waits for the reply to a `call` on `words` too.
+/// A reply that comes first says that the silo took the call.
+pub(crate) async fn taken_or_answered<S: Silo>(
+    silo: &'static S,
+    mut words: ReceiptReceiver<S>,
+    call: bool,
+) -> Result<Answering<S>, Declined> {
+    let reply = loop {
+        match ChannelsOf::<S>::recv(&mut words).await {
+            Some(Receipt::Reply(reply)) => break Some(reply),
+            Some(Receipt::Told(told)) => {
+                if let Some(said) = verdict(told) {
+                    said?;
+                    break None;
+                }
+            }
+            None if call => break None,
+            None => return Err(Declined::Unknown),
+        }
+    };
+    Ok(Answering { silo, reply, words })
+}
+
+/// A frame the silo took, for a link whose transport has an answer that can
+/// carry the [`reply`](Self::reply) to the call in it. Dropped, or once its wait
+/// is over, the link answers that the silo took the frame, as with
+/// [`receive`](Client::receive), and the reply comes in a frame of its own.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
+#[must_use = "the reply to a call is sent in a frame of its own once this is dropped"]
+pub struct Answering<S: Silo> {
+    silo: &'static S,
+    /// The reply, when it came before the silo said that it took the call.
+    reply: Option<Replying<S>>,
+    words: ReceiptReceiver<S>,
+}
+
+impl<S: Silo> Answering<S> {
+    /// Wait for the reply to the call, for as long as `within` at most. `None`
+    /// once that is over, and at once when no reply can come this way: when the
+    /// frame is no call, when another silo than the peer that sent the frame
+    /// made the call, and when the silo sent the call on to another, or handed
+    /// it over to one. The link then answers that the silo took the frame, and
+    /// a reply that is yet to come leaves the ordinary way.
+    ///
+    /// The peer hears that the silo took its call only once the link answers,
+    /// so `within` has to end well before the peer gives up on the answer.
+    pub async fn reply(self, within: Duration) -> Option<Replying<S>> {
+        let Self {
+            silo,
+            reply,
+            mut words,
+        } = self;
+        if reply.is_some() {
+            return reply;
+        }
+        let until = silo.binding().now().saturating_add(within);
+        loop {
+            if let Receipt::Reply(reply) = recv_until(silo, &mut words, until).await? {
+                return Some(reply);
+            }
+        }
+    }
+}
+
+/// Queue `frame`, which a link read from `from`, for the silo's ingress, as
+/// [`Delivery::admit`] does. `waiter` hears whether the silo took it.
+fn admitted<F, S>(
+    silo: &'static S,
+    from: PeerOf<S>,
+    mut frame: Frame<BufferOf<S>, PeerOf<S>>,
+    waiter: Waiter<S>,
+) -> impl Future<Output = bool> + use<F, S>
+where
+    S: Silo,
+    F: Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>,
+{
+    frame.id = None;
+    let until = delivery::until(silo, deadline_of_frame(silo, &frame.header));
+    Delivery::<F>::admit(silo, from, frame, waiter, until)
+}
+
 macro_rules! links_side {
     (
-        $receive:ident, $settle:ident, $settle_answered:ident, $kind:ty,
+        $receive:ident, $receive_answering:ident, $settle:ident,
+        $settle_answered:ident, $kind:ty,
         [$($send:tt)*], [$($bounds:tt)*]
     ) => {
         impl<S: Silo> Client<S> {
@@ -131,6 +227,8 @@ macro_rules! links_side {
             /// once the ingress reads the frame. Replies wait for room in the
             /// mailbox alone. Links call it from the task that reads their
             /// transport, one per frame, and answer the peer once it returns.
+            /// One whose answer can carry the reply to a call may use
+            /// [`receive_answering`](Self::receive_answering) instead.
             ///
             /// # Errors
             ///
@@ -162,19 +260,56 @@ macro_rules! links_side {
             where
                 $($bounds)*
             {
-                let silo = self.silo;
-                let mut frame = frame;
-                frame.id = None;
-                let deadline = deadline_of_frame(silo, &frame.header);
                 let call = matches!(frame.header.kind, Kind::Call(_));
                 let (sender, receipt) = receipt_for_drop_and_decline::<S>();
-                let until = delivery::until(silo, deadline);
-                let queued = Delivery::<$kind>::admit(silo, from, frame, sender, until);
+                let waiter = Waiter::Receipt(sender);
+                let queued = admitted::<$kind, S>(self.silo, from, frame, waiter);
                 async move {
                     if !queued.await {
                         return Err(Declined::Busy);
                     }
                     taken::<S>(receipt, call).await
+                }
+            }
+
+            /// [`receive`](Self::receive), for a link whose transport has an
+            /// answer of its own, such as the response of a request, which can
+            /// carry the reply to a call: two messages then do what four do.
+            /// Once the silo took the frame, wait for the
+            /// [`reply`](Answering::reply) for as long as the peer may do
+            /// without an answer. Send what it gives as the answer, and say so
+            /// with [`Replying::sent`]; without one, answer that the silo took
+            /// the frame. The peer hands an answer with a reply to
+            /// [`settle_answered`](Self::settle_answered). See [answering with
+            /// the reply](teatro::system::link#answering-with-the-reply).
+            ///
+            /// The reply leaves once: in the answer if the link says that it
+            /// was sent, and otherwise in a frame of its own. A drain of the
+            /// silo waits until then. On a binding that bounds its channels a
+            /// silo may have no room for that frame, as for any reply, which is
+            /// then lost, and a drain that waits says so.
+            ///
+            /// # Errors
+            ///
+            /// What [`receive`](Self::receive) declines a frame with, as early.
+            pub fn $receive_answering(
+                &self,
+                from: PeerOf<S>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+            ) -> impl Future<Output = Result<Answering<S>, Declined>> $($send)* + use<S>
+            where
+                $($bounds)*
+            {
+                let silo = self.silo;
+                let call = matches!(frame.header.kind, Kind::Call(_));
+                let (sender, words) = ChannelsOf::<S>::channel(WORDS_AND_REPLY);
+                let waiter = Waiter::Answer(sender);
+                let queued = admitted::<$kind, S>(silo, from, frame, waiter);
+                async move {
+                    if !queued.await {
+                        return Err(Declined::Busy);
+                    }
+                    taken_or_answered(silo, words, call).await
                 }
             }
 
@@ -191,8 +326,9 @@ macro_rules! links_side {
             /// what was offered to a full grain with its turn, which goes to
             /// the next one for that grain.
             ///
-            /// A link whose peer's answer brought the outcome of the request
-            /// calls [`settle_answered`](Self::settle_answered) instead.
+            /// A link whose peer's answer brought the reply to the call, or the
+            /// outcome of the request, calls
+            /// [`settle_answered`](Self::settle_answered) instead.
             pub fn $settle(
                 &self,
                 to: PeerOf<S>,
@@ -217,6 +353,14 @@ macro_rules! links_side {
             /// the one and then for the other. An
             /// outcome that the silo cannot take now, as while it is fenced, is
             /// sent to the grain again, or reported lost.
+            ///
+            /// Or settle the call in `request`, whose reply `outcome` is, as the
+            /// answer of a peer that [answers with
+            /// it](Self::receive_answering) brings it. The call then gives its
+            /// place, or its turn, to the next one before the reply is handed to
+            /// the silo, which may have no room for it at first. A reply that
+            /// the silo does not take is [reported
+            /// undelivered](Self::undelivered).
             pub fn $settle_answered(
                 &self,
                 to: PeerOf<S>,
@@ -227,8 +371,19 @@ macro_rules! links_side {
                 $($bounds)*
             {
                 let client = Client::new(self.silo);
-                let turn = turn_of_frame(client.silo, &request);
+                let header = outcome.header;
+                let reply = matches!(header.kind, Kind::Reply(_) | Kind::NoReply(..));
+                let turn = (!reply).then(|| turn_of_frame(client.silo, &request)).flatten();
                 async move {
+                    if reply {
+                        let arrived = teatro::system::Fate::Arrived;
+                        client.$settle(to.clone(), request, arrived, Duration::ZERO).await;
+                        if client.$receive(to.clone(), outcome).await.is_err() {
+                            let what = (delivery::Need::Needed, teatro::system::Loss::Refused);
+                            crate::cluster::lose(client.silo, header, Some(to), what, None);
+                        }
+                        return;
+                    }
                     let place = Delivery::<$kind>::turn(client.silo, to.clone(), turn.is_some()).await;
                     drop(turn);
                     let received = client.$receive(to.clone(), outcome.clone()).await;
@@ -335,6 +490,7 @@ where
 
 links_side!(
     receive_local,
+    receive_answering_local,
     settle_local,
     settle_answered_local,
     Local,
@@ -344,6 +500,7 @@ links_side!(
 
 links_side!(
     receive,
+    receive_answering,
     settle,
     settle_answered,
     Shared,

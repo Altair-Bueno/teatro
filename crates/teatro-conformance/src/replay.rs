@@ -976,7 +976,7 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
             unreachable!("the silos live as long as the process");
         };
         let taken = take(&received.frame).await;
-        let _sender_gone = B::Channels::try_send(&receipt, taken);
+        let _sender_gone = B::Channels::try_send(&receipt, taken.map(|()| None));
         received.frame
     }
 
@@ -1117,12 +1117,12 @@ fn read<B, S>(
     let reading: LocalTask = Box::pin(async move {
         while let Some((Receive { from, frame }, receipt)) = B::Channels::recv(&mut frames).await {
             if misses(&frame) {
-                let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+                let _sender_gone = B::Channels::try_send(&receipt, Ok(None));
                 continue;
             }
             let taking: LocalTask = Box::pin(async move {
                 let taken = Client::new(silo).receive_local(from, frame).await;
-                let _sender_gone = B::Channels::try_send(&receipt, taken);
+                let _sender_gone = B::Channels::try_send(&receipt, taken.map(|()| None));
             });
             let _executor_gone = silo.binding().offer_local(taking).await;
         }

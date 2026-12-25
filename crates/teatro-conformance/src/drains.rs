@@ -908,7 +908,7 @@ async fn next_of<B: Binding>(right: &mut KitInbox<B>, kind: FrameKind) -> Option
         if frame.header.kind == kind {
             return Some(receipt);
         }
-        let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+        let _sender_gone = B::Channels::try_send(&receipt, Ok(None));
     }
     None
 }
@@ -923,7 +923,7 @@ pub async fn drains_wait_until_peers_took_what_links_carry<H: Harness>(binding: 
         let drained = running.drain(DrainConfig::default()).await;
         assert!(drained.cut_short, "{in_flight:?}: {drained:?}");
         if let Some(receipt) = receipt {
-            let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+            let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
         }
         drain_fully(&running).await;
     }
@@ -951,7 +951,7 @@ pub async fn drains_send_again_what_peers_decline_meanwhile<H: Harness>(binding:
         }
     }
     if let Some(receipt) = receipt {
-        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
     }
     let drained = drain.await;
     assert_eq!(drained, Drained::default());
@@ -989,7 +989,7 @@ pub async fn drains_wait_for_what_links_carry_despite_a_stuck_item<H: Harness>(
     };
     assert!(matches!(frame.header.kind, FrameKind::Call(_)));
     assert_eq!(
-        <H::Binding as Binding>::Channels::try_send(&taken, Ok(())),
+        <H::Binding as Binding>::Channels::try_send(&taken, Ok(None)),
         Ok(())
     );
     let Some(receipt) = afloat(client, &mut right).await else {
@@ -1002,7 +1002,7 @@ pub async fn drains_wait_for_what_links_carry_despite_a_stuck_item<H: Harness>(
         let offers = next_send::<H::Binding>(&mut right);
         let message = async {
             binding.sleep(late).await;
-            let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+            let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
         };
         join(offers, message).await;
     };
@@ -1156,7 +1156,7 @@ pub async fn drains_send_again_the_outcomes_peers_decline<H: Harness>(binding: H
         }
     }
     if let Some(receipt) = receipt {
-        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
     }
     assert_eq!(drain.await, Drained::default());
 }
@@ -1191,7 +1191,7 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
     let Some(learnt) = learnt else {
         unreachable!("no frame left");
     };
-    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&learnt, Ok(()));
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&learnt, Ok(None));
     hold_the_spawner(left, &holds, &mut held).await;
     survey(client).await;
     let mut drain = pin!(running.drain(DrainConfig::default()));
@@ -1206,7 +1206,7 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
     let Some(receipt) = receipt else {
         unreachable!("no outcome left");
     };
-    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
     assert_eq!(drain.await, Drained::default());
 }
 
@@ -1355,7 +1355,7 @@ pub async fn drains_wait_for_replies_the_spawner_had_no_room_for<H: Harness>(bin
     let Some(receipt) = receipt else {
         unreachable!("no reply left");
     };
-    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
     assert_eq!(drain.await, Drained::default());
 }
 
@@ -2043,7 +2043,7 @@ async fn outcome_waits_out_a_drain<H: Harness>(
     let Either::Left((Some(taken), _)) = select(arrived, patience).await else {
         unreachable!("the outcome never reached the next host");
     };
-    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taken, Ok(()));
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taken, Ok(None));
 }
 
 /// The outcome a silo owes to a grain of an interface it does not route is
@@ -2112,7 +2112,7 @@ async fn declined_by_the_last_host<H: Harness, T>(
         if same && frame.header.interface == interface {
             break receipt;
         }
-        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
     };
     if !call {
         disarm(binding, left, HELD, "once").await;
@@ -2246,7 +2246,7 @@ async fn acknowledged_while_draining<H: Harness>(
                 lets_go(Client::new(left), interface, key).await;
                 Err(Declined::Fenced(Duration::from_millis(1)))
             } else {
-                Ok(())
+                Ok(None)
             };
             let _sender_gone = <H::Binding as Binding>::Channels::try_send(&taken, answer);
         }

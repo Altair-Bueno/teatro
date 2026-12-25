@@ -34,6 +34,7 @@ use core::time::Duration;
 use hashbrown::HashMap;
 use rstest::rstest;
 use teatro::system::ClaimNumber;
+use teatro::system::IngressApi;
 
 use super::Activator;
 use super::Decide as _;
@@ -134,13 +135,21 @@ pub(crate) fn node() -> &'static Node {
 
 /// A silo whose clock stands at `now`.
 pub(crate) fn node_at(now: Duration) -> &'static Node {
+    node_with_aside(now).0
+}
+
+/// A silo whose clock stands at `now`, and what it hands to its ingress itself,
+/// for which there is room for one at a time.
+pub(crate) fn node_with_aside(
+    now: Duration,
+) -> (&'static Node, Inbox<IngressApi<Vec<u8>, u8>, Node>) {
     let (alarm, _) = Wires::channel(Capacity::ONE);
     let (landing, _, _) = crate::cluster::Landing::open(Capacity::ONE);
     let (serving, _) = Wires::channel(Capacity::ONE);
     let (outlasted, _) = Wires::channel(Capacity::ONE);
-    let (aside, _) = Wires::channel(Capacity::ONE);
+    let (aside, handed) = Wires::channel(Capacity::ONE);
     let (overflow, _) = Wires::channel(Capacity::ONE);
-    Box::leak(Box::new(Node {
+    let node = Box::leak(Box::new(Node {
         binding: Still(now),
         config: SiloConfig::default(),
         network: Some(Network {
@@ -162,7 +171,8 @@ pub(crate) fn node_at(now: Duration) -> &'static Node {
             aside,
             overflow,
         }),
-    }))
+    }));
+    (node, handed)
 }
 
 /// A silo without a network.

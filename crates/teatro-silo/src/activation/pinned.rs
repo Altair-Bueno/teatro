@@ -58,6 +58,7 @@ use crate::host::Boot;
 use crate::host::Envelope;
 use crate::host::Host;
 use crate::host::Lanes;
+use crate::host::ReceiptSender;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::spawner::Spawner;
@@ -128,6 +129,7 @@ duplicate! {
         Key<G>: Send,
         S: Silo + Sync,
         ReplySender<S>: Send,
+        ReceiptSender<S>: Send,
         ReplyReceiver<S>: Send,
         Requests<G, S>: Send,
         <Of<G> as GrainInterface>::Request: Send,

@@ -221,7 +221,7 @@ pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(bindi
             let Some((Receive { frame, .. }, receipt)) = sent else {
                 return;
             };
-            let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
             answers.push(frame.header.kind);
             if answers.len() == 3 {
                 return;

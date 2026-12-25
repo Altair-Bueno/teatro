@@ -112,6 +112,7 @@ use crate::host::Host;
 use crate::host::Inbox;
 use crate::host::Mailbox;
 use crate::host::Owed;
+use crate::host::ReceiptSender;
 use crate::host::Relocate;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
@@ -395,6 +396,7 @@ duplicate! {
         ChannelsOf<S>: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         ReplySender<S>: Send,
+        ReceiptSender<S>: Send,
         ReplyReceiver<S>: Send,
         Finished<S>: Send,
         DeadlineReceiver<S>: Send,
@@ -506,7 +508,7 @@ where
                 let need = need_of::<S>(&frame);
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                 let continuation = frame.continuation.clone();
-                let declining = receipt.awaited();
+                let declining = receipt.waiter();
                 // `Ok` says whether the task that now owns the receipt was
                 // started; `Err` hands it back where nothing serves the frame.
                 let started = match self.ingress.inbound.get(&header.interface) {
@@ -536,8 +538,8 @@ where
                 if loss == Loss::Unserved || declining.is_none() {
                     lose(silo, header, Some(origin.clone()), (need, loss), None);
                 }
-                if let Some(sender) = declining {
-                    decline(Sink::<S>::awaiting(sender), crate::Declined::Busy);
+                if let Some(waiter) = declining {
+                    decline(Sink::<S>::telling(waiter), crate::Declined::Busy);
                     return None;
                 }
                 let error = CallError::from(loss);
@@ -814,7 +816,7 @@ where
             let answering = match request {
                 IngressApiRequest::Receive(Receive { from, frame }) => {
                     let shut = passage.entering.is_some()
-                        && sink.awaited().is_some()
+                        && sink.waiter().is_some()
                         && requests.shuts_out(frame.header.kind);
                     let attempt = if shut {
                         Attempt::Shut { until }

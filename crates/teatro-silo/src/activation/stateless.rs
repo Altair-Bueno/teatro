@@ -47,6 +47,7 @@ use crate::host::Host;
 use crate::host::Inbox;
 use crate::host::Lineage;
 use crate::host::Mail;
+use crate::host::ReceiptSender;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::placement::Placed;
@@ -92,6 +93,7 @@ where
     S: Route<Of<G>, Mail = G::Mailbox> + Sync,
     Key<G>: Send,
     ReplySender<S>: Send,
+    ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,
     Done<S>: Send,
     Inbox<Of<G>, S, Mail<Of<G>, S>>: Send,

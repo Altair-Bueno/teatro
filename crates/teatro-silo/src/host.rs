@@ -69,6 +69,7 @@
 //! a pinned grain, such as a store that all of them use. The other silo hands
 //! back messages to keys the grain does not serve, and does not advertise it.
 
+pub(crate) mod answer;
 pub(crate) mod boot;
 mod channels;
 mod envelope;
@@ -78,6 +79,10 @@ mod targets;
 
 use core::num::NonZeroUsize;
 
+#[doc(hidden)]
+pub use answer::Receipt;
+pub(crate) use answer::Replying;
+pub(crate) use answer::Waiter;
 pub(crate) use boot::Boot;
 use boot::DrainHook;
 pub(crate) use boot::Fence;
@@ -111,6 +116,10 @@ pub(crate) use channels::Lineage;
 pub use channels::Mail;
 #[doc(hidden)]
 pub use channels::Mailbox;
+#[doc(hidden)]
+pub use channels::ReceiptReceiver;
+#[doc(hidden)]
+pub use channels::ReceiptSender;
 #[doc(hidden)]
 pub use channels::ReplyReceiver;
 #[doc(hidden)]

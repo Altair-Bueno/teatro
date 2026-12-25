@@ -369,6 +369,16 @@ macro_rules! conformance_tests {
             drains_wait_for_the_outcome_of_a_call_a_peer_declines,
             leftovers_their_link_never_confirmed_are_lost,
             expired_calls_are_refused_by_every_kind_of_grain,
+            quick_replies_come_in_the_answer_to_their_call,
+            slow_replies_come_in_a_frame_after_the_receipt,
+            calls_that_are_declined_wait_for_no_reply,
+            drains_wait_for_a_reply_in_the_hand_of_a_link,
+            replies_an_answer_did_not_carry_leave_once_in_a_frame,
+            replies_handed_back_to_a_full_spawner_leave_in_a_frame,
+            calls_whose_answer_is_lost_run_once,
+            replies_to_calls_sent_on_go_to_their_caller,
+            calls_a_silo_sends_on_wait_for_no_reply,
+            replies_in_answers_free_what_their_call_held,
         );
         $crate::conformance_tests!(@blocking $harness;
             blocking_work_gives_its_value,

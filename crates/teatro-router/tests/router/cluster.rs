@@ -272,7 +272,7 @@ fn read(silo: &'static Node, mut frames: Inbox, tap: mpsc::UnboundedSender<Tappe
             let _test_gone = tap.send((from, frame.header.kind, frame.peer));
             tokio::spawn(async move {
                 let taken = Client::new(silo).receive(from, frame).await;
-                let _sender_gone = TokioChannels::try_send(&receipt, taken);
+                let _sender_gone = TokioChannels::try_send(&receipt, taken.map(|()| None));
             });
         }
     });

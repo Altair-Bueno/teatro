@@ -492,7 +492,7 @@ pub(crate) async fn next_call<B: Binding>(
     while binding.now() < until {
         for (peer, wire) in [(RIGHT, &mut *right), (THIRD, &mut *third)] {
             if let Some((Receive { frame, .. }, receipt)) = B::Channels::try_recv(wire) {
-                let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+                let _sender_gone = B::Channels::try_send(&receipt, Ok(None));
                 return Some((peer, frame));
             }
         }

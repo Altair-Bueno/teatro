@@ -74,6 +74,7 @@ use crate::host::Envelope;
 use crate::host::Inbox;
 use crate::host::Mail;
 use crate::host::Mailbox;
+use crate::host::ReceiptSender;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::host::Resolution;
@@ -421,6 +422,7 @@ where
     Ask<S>: Send,
     Asker<S>: Send,
     ReplySender<S>: Send,
+    ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,
     Heard<I, S>: Send,
     Mailbox<ActivatorApi<I, S, Q>, S>: Send,

@@ -17,6 +17,7 @@ use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::host::Envelope;
+use crate::host::Receipt;
 use crate::host::Reply;
 
 pub(crate) type ChannelsOf<S> = <<S as Silo>::Binding as Binding>::Channels;
@@ -25,6 +26,13 @@ pub type ReplySender<S> = <ChannelsOf<S> as Channels>::Sender<Result<Reply, Call
 
 /// Receiving end of the channel carrying a reply back to its caller.
 pub type ReplyReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Result<Reply, CallError>>;
+
+/// Sending end of the channel on which a link hears whether the silo took its
+/// frame, and then the reply to the call in it.
+pub type ReceiptSender<S> = <ChannelsOf<S> as Channels>::Sender<Receipt<S>>;
+
+/// Receiving end of a [`ReceiptSender`]'s channel, read by the link.
+pub type ReceiptReceiver<S> = <ChannelsOf<S> as Channels>::Receiver<Receipt<S>>;
 
 /// Sending end of a grain's mailbox, carrying requests `R`.
 pub type Mailbox<I, S, R = <I as GrainInterface>::Request> =

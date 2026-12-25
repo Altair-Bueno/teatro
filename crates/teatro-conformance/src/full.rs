@@ -119,7 +119,7 @@ type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
 
 /// A gate that holds the counters' saves, and what tells of them and lets them
 /// through.
-fn held_saves<B: Binding>() -> (SaveGate<B>, Receiver<B, u32>, Sender<B, ()>) {
+pub(crate) fn held_saves<B: Binding>() -> (SaveGate<B>, Receiver<B, u32>, Sender<B, ()>) {
     let (entered, entering) = B::Channels::channel(Capacity::Unbounded);
     let (release, released) = B::Channels::channel(Capacity::ONE);
     let gate = SaveGate {
@@ -539,7 +539,7 @@ pub async fn messages_pass_while_their_silo_sends_others_on<H: Harness>(binding:
     let _link_gone = <H::Binding as Binding>::Channels::try_send(&held.decide, true);
     let arrived = <H::Binding as Binding>::Channels::recv(&mut stale.third).await;
     let arrived = arrived.map(|(received, receipt)| {
-        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+        let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
         (received.frame.key, received.frame.peer)
     });
     assert_eq!(arrived, Some((gone.to_le_bytes().to_vec(), Some(LEFT))));
@@ -958,7 +958,7 @@ pub async fn calls_that_waited_for_a_link_say_what_is_left_of_their_time_to_live
         for _ in keys {
             let (received, receipt) =
                 <H::Binding as Binding>::Channels::recv(&mut to_right).await?;
-            let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
             let header = received.frame.header;
             assert!(matches!(header.kind, Kind::Call(_)));
             last = header.ttl.zip(header.waits);
@@ -1011,7 +1011,7 @@ pub async fn calls_that_waited_for_a_link_say_what_is_left_of_their_wait<H: Harn
             let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, true);
             let (received, receipt) =
                 <H::Binding as Binding>::Channels::recv(&mut to_right).await?;
-            let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(None));
             waits.push(received.frame.header.waits);
         }
         Some(waits)

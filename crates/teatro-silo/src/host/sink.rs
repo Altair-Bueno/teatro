@@ -20,8 +20,10 @@ use crate::cluster::PeerOf;
 use crate::delivery::Need;
 use crate::delivery::Turn;
 use crate::host::ChannelsOf;
+use crate::host::ReceiptSender;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
+use crate::host::Waiter;
 
 /// A reply on its way back to its caller, before it is downcast to the
 /// reply type of its message.
@@ -35,6 +37,20 @@ pub(crate) trait Proceed<S: Silo>: Send {
     /// Hand on `outcome`. Drains wait on `owed` until it left the silo: only
     /// an outcome [encoded for the wire](Sink::wire) is owed to any.
     fn proceed(self: Box<Self>, silo: &'static S, outcome: Result<Reply, CallError>, owed: Owed<S>);
+
+    /// [`proceed`](Self::proceed), when the link that brought the request may
+    /// carry the outcome back in what it answers, which it waits for on
+    /// `answer`.
+    fn answer(
+        self: Box<Self>,
+        silo: &'static S,
+        outcome: Result<Reply, CallError>,
+        owed: Owed<S>,
+        answer: ReceiptSender<S>,
+    ) {
+        drop(answer);
+        self.proceed(silo, outcome, owed);
+    }
 
     /// Where the outcome goes, encoded for a frame, when the request
     /// crosses to another silo; `None` when it cannot.
@@ -102,7 +118,7 @@ impl<S: Silo> Owed<S> {
     }
 
     /// The reply left the silo: let the drains go.
-    fn settle(mut self) {
+    pub(super) fn settle(mut self) {
         self.0 = None;
     }
 }
@@ -127,18 +143,25 @@ pub(super) struct Calling<S: Silo> {
     expendable: bool,
 }
 
+/// An outcome that crosses a link.
+pub(super) struct Crossing<S: Silo> {
+    /// What holds up the silo's drains until the outcome left.
+    held: Hold<S>,
+    /// Where the link that brought the call waits for the reply, to put it into
+    /// its answer.
+    answer: Option<ReceiptSender<S>>,
+}
+
 pub(super) enum Outcome<S: Silo> {
     Ignore,
     Await(ReplySender<S>, Option<Calling<S>>),
-    /// A peer awaits, unless it heard already, and the request is one of those
-    /// that the ingress may hold.
-    Counted(Option<ReplySender<S>>, Counted<S>),
+    /// A peer awaits, unless it heard already. The request has its place once
+    /// it is one of those that the ingress may hold.
+    Counted(Option<Waiter<S>>, Option<Counted<S>>),
     Owe(Owed<S>),
     Board(ReplySender<S>, &'static S, Berth<PeerOf<S>>),
     Offer(ReplySender<S>, Box<Turn<S>>),
-    /// Beside it what holds up the silo's drains until the outcome left, when
-    /// it crosses a link.
-    Continue(&'static S, Continue<S>, Option<Hold<S>>),
+    Continue(&'static S, Continue<S>, Option<Crossing<S>>),
 }
 
 impl<S: Silo> Outcome<S> {
@@ -150,11 +173,11 @@ impl<S: Silo> Outcome<S> {
             Self::Await(sender, _) => {
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
             }
-            Self::Counted(sender, place) => {
+            Self::Counted(waiter, place) => {
                 // Whoever hears finds the place free.
                 drop(place);
-                if let Some(sender) = sender {
-                    let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
+                if let Some(waiter) = waiter {
+                    waiter.tell(outcome);
                 }
             }
             Self::Owe(reply) => {
@@ -181,7 +204,16 @@ impl<S: Silo> Outcome<S> {
                     turn.lose();
                 }
             }
-            Self::Continue(silo, next, held) => next.proceed(silo, outcome, Owed(held, need)),
+            Self::Continue(silo, next, crossing) => {
+                let (held, answer) = crossing.map_or((None, None), |crossing| {
+                    (Some(crossing.held), crossing.answer)
+                });
+                let owed = Owed(held, need);
+                match answer {
+                    Some(answer) => next.answer(silo, outcome, owed, answer),
+                    None => next.proceed(silo, outcome, owed),
+                }
+            }
         }
     }
 }
@@ -214,6 +246,17 @@ impl<S: Silo> Sink<S> {
     pub(crate) const fn awaiting(sender: ReplySender<S>) -> Self {
         Self {
             outcome: Some(Outcome::Await(sender, None)),
+        }
+    }
+
+    /// `waiter` awaits whether the silo takes the frame it brought.
+    pub(crate) fn telling(waiter: Waiter<S>) -> Self {
+        let outcome = match waiter {
+            Waiter::Receipt(sender) => Outcome::Await(sender, None),
+            answer @ Waiter::Answer(_) => Outcome::Counted(Some(answer), None),
+        };
+        Self {
+            outcome: Some(outcome),
         }
     }
 
@@ -279,8 +322,18 @@ impl<S: Silo> Sink<S> {
     /// encodes it, and `next` sends it. It holds up the silo's drains
     /// through `held` until it left, or until the sink is released.
     pub(crate) fn wire(silo: &'static S, next: Continue<S>, held: Hold<S>) -> Self {
+        let crossing = Crossing { held, answer: None };
         Self {
-            outcome: Some(Outcome::Continue(silo, next, Some(held))),
+            outcome: Some(Outcome::Continue(silo, next, Some(crossing))),
+        }
+    }
+
+    /// Have the reply that crosses a link go into what the link waiting on
+    /// `answer` tells the caller's silo. Without one it goes in a frame of its
+    /// own, and a link that waited stops waiting.
+    pub(crate) fn answer_on(&mut self, answer: Option<ReceiptSender<S>>) {
+        if let Some(Outcome::Continue(_, _, Some(crossing))) = &mut self.outcome {
+            crossing.answer = answer;
         }
     }
 
@@ -289,7 +342,12 @@ impl<S: Silo> Sink<S> {
     /// no peer waits.
     pub(super) fn count(&mut self, place: Counted<S>) {
         self.outcome = match self.outcome.take() {
-            Some(Outcome::Await(sender, _)) => Some(Outcome::Counted(Some(sender), place)),
+            Some(Outcome::Await(sender, _)) => {
+                Some(Outcome::Counted(Some(Waiter::Receipt(sender)), Some(place)))
+            }
+            Some(Outcome::Counted(Some(waiter), None)) => {
+                Some(Outcome::Counted(Some(waiter), Some(place)))
+            }
             other => other,
         };
     }
@@ -298,9 +356,10 @@ impl<S: Silo> Sink<S> {
     /// of the request among those that the ingress holds.
     pub(crate) fn heard(mut self) -> Self {
         let outcome = match self.outcome.take() {
-            Some(Outcome::Counted(_, place)) => Outcome::Counted(None, place),
+            Some(Outcome::Counted(_, Some(place))) => Outcome::Counted(None, Some(place)),
             Some(
                 Outcome::Ignore
+                | Outcome::Counted(_, None)
                 | Outcome::Await(..)
                 | Outcome::Owe(_)
                 | Outcome::Board(..)
@@ -342,13 +401,37 @@ impl<S: Silo> Sink<S> {
         matches!(self.outcome, Some(Outcome::Owe(_)))
     }
 
+    /// Who awaits whether the silo takes a frame, if anybody still does.
+    pub(crate) fn waiter(&self) -> Option<Waiter<S>> {
+        match &self.outcome {
+            Some(Outcome::Await(sender, _)) => Some(Waiter::Receipt(sender.clone())),
+            Some(Outcome::Counted(waiter, _)) => waiter.clone(),
+            Some(
+                Outcome::Ignore
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..)
+                | Outcome::Continue(..),
+            )
+            | None => None,
+        }
+    }
+
+    /// Where the link that brought a call waits for the reply too, if it does.
+    pub(crate) fn answer(&self) -> Option<ReceiptSender<S>> {
+        let Some(Outcome::Counted(Some(Waiter::Answer(sender)), _)) = &self.outcome else {
+            return None;
+        };
+        Some(sender.clone())
+    }
+
     /// The channel a caller awaits the reply on, if one does.
     pub(crate) fn awaited(&self) -> Option<ReplySender<S>> {
         match &self.outcome {
             Some(Outcome::Await(sender, _)) => Some(sender.clone()),
-            Some(Outcome::Counted(sender, _)) => sender.clone(),
             Some(
                 Outcome::Ignore
+                | Outcome::Counted(..)
                 | Outcome::Owe(_)
                 | Outcome::Board(..)
                 | Outcome::Offer(..)
@@ -558,5 +641,20 @@ pub(crate) fn failed(wanted: Wanted) -> Result<Reply, CallError> {
     match wanted {
         Wanted::Reply => Err(CallError::NoReply),
         Wanted::Acknowledgement => Ok(Reply(Box::new(Acknowledgement::Failed))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Calling;
+    use super::Sink;
+    use crate::activator::model::Node;
+    use crate::host::ReplySender;
+
+    /// Every request in a mailbox has a sink.
+    #[test]
+    fn what_a_reply_in_an_answer_needs_makes_no_sink_bigger() {
+        let caller = size_of::<(ReplySender<Node>, Option<Calling<Node>>)>();
+        assert_eq!(size_of::<Sink<Node>>(), caller);
     }
 }

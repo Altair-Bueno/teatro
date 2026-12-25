@@ -366,7 +366,7 @@ use kit::links::FailingLink;
 use kit::links::Held;
 pub use kit::links::HeldSpawner;
 pub use kit::links::KitDecision;
-use kit::links::KitFrame;
+pub use kit::links::KitFrame;
 pub use kit::links::KitFrames;
 pub use kit::links::KitHold;
 pub use kit::links::KitLink;

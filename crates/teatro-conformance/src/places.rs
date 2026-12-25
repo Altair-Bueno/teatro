@@ -879,7 +879,7 @@ pub(crate) async fn meet_call<B: Binding>(
     while binding.now() < until {
         if let Some((Receive { frame, .. }, receipt)) = B::Channels::try_recv(wire) {
             if let Some(taken) = taken {
-                let _sender_gone = B::Channels::try_send(&receipt, taken);
+                let _sender_gone = B::Channels::try_send(&receipt, taken.map(|()| None));
             }
             return Some(frame);
         }
