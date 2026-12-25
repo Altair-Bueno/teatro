@@ -263,12 +263,28 @@ impl<B: Binding> ListClock<B> {
 
 duplicate! {
     [
+        message             takes;
+        [Missed<Local>]     [missed];
+        [Flush<Local>]      [flush];
+        [Ended<Local>]      [ended];
+        [Settle<Local>]     [settle];
+    ]
+    impl<B: Binding> LocalHandle<message, Turn<B>> for ListClock<B> {
+        fn handle(
+            &mut self,
+            msg: message,
+            cx: &mut Turn<B>,
+        ) -> impl Future<Output = Result<(), NoReply>> {
+            self.takes(msg, cx.silo());
+            ready(Ok(()))
+        }
+    }
+}
+
+duplicate! {
+    [
         message             answer                      answers;
         [WakeAt<Local>]     [Result<(), ClockFull>]     [wake_at];
-        [Missed<Local>]     [()]                        [missed];
-        [Flush<Local>]      [()]                        [flush];
-        [Ended<Local>]      [()]                        [ended];
-        [Settle<Local>]     [()]                        [settle];
         [Slots]             [usize]                     [slots];
         [Sleeping]          [bool]                      [sleeping];
     ]
