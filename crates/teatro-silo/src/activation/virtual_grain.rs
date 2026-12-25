@@ -300,11 +300,11 @@ where
                 let attempting = StoredTurns::<F, G, S>::attempt_turn(
                     silo,
                     &mut self.cx,
+                    id,
                     kept,
                     &mut self.unsaved,
                     ending,
-                    attempt,
-                    envelope,
+                    (attempt, envelope),
                 );
                 let (ran, kept) = Box::pin(attempting).await;
                 self.served |= ran;

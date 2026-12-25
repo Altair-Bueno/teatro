@@ -37,6 +37,9 @@ use crate::host::Mail;
 use crate::host::Reply;
 use crate::host::Sink;
 
+/// An attempt, and the envelope it was taken out of.
+type Attempting<F, G, S> = (Box<Attempted<<F as Runs<G, S>>::Mailbox>>, Turn<F, G, S>);
+
 /// The turns of stored grains `G` on silos `S`, whose futures stay on the
 /// current thread when `F` is [`Local`](crate::flavor::Local), or may move
 /// between threads when it is [`Shared`](crate::flavor::Shared).
@@ -78,10 +81,8 @@ where
         envelope: Turn<F, G, S>,
     ) -> Option<(G, Option<ETag>)> {
         let deadline = envelope.deadline();
-        let Envelope {
-            key, request, sink, ..
-        } = envelope;
-        let settled = grain.settled().map(core::mem::take);
+        let Envelope { request, sink, .. } = envelope;
+        let (key, settled) = (id.key().clone(), grain.settled().map(core::mem::take));
         let (handled, reply) =
             Turns::<F, G, S>::handle(silo, cx, &mut grain, key, request, deadline, &sink).await;
         restore(&mut grain, settled);
@@ -281,16 +282,13 @@ where
     pub(super) async fn attempt_turn(
         silo: &Held<S>,
         cx: &mut Option<Cx<S, Of<G>>>,
+        id: &GrainId<Of<G>>,
         kept: (G, Option<ETag>),
         unsaved: &mut Unsaved,
         ending: (&mut Fencing<S>, impl FnMut() -> bool),
-        attempt: Box<Attempted<F::Mailbox>>,
-        envelope: Turn<F, G, S>,
+        (attempt, envelope): Attempting<F, G, S>,
     ) -> (bool, Option<(G, Option<ETag>)>) {
-        let Envelope {
-            key, request, sink, ..
-        } = envelope;
-        let id = &GrainId::new(key);
+        let Envelope { request, sink, .. } = envelope;
         let mut progress = Progress::default();
         let entries = (*attempt, request, &mut progress);
         let ended = Self::run_entries(silo, cx, id, kept, unsaved, ending, entries).await;

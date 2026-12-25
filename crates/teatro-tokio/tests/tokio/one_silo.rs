@@ -9,6 +9,7 @@ mod companions;
 mod crashes;
 mod ends;
 mod epoch;
+mod keys;
 mod reminders;
 mod seed;
 mod shared;
