@@ -73,55 +73,27 @@
 //! [`Silos`](teatro::system::directory::Silos). Spawn
 //! [`Publisher::publish`] next to the silo once it started, or
 //! [`Publisher::publish_local`] when its grains stay on one thread. The silo
-//! routes `TopicApi<Silos<Peer>>`, to a topic it hosts or one of another silo.
+//! routes `TopicApi<Silos<Peer>>`: in [`silo!`](teatro_silo::silo!), with a
+//! `topic` field for a topic it hosts, or a `remote` one for another silo's.
 //!
 //! ```no_run
-//! # use bytes::Bytes;
 //! # use teatro::system::directory::Silos;
-//! # use teatro::system::spawn::SpawnApi;
 //! # use teatro::system::topic::TopicApi;
+//! # use teatro_nats::NatsCluster;
 //! # use teatro_nats::directory::Publisher;
 //! # use teatro_nats::link::Peer;
 //! # use teatro_postcard::Postcard;
-//! # use teatro_silo::binding::SendTask;
-//! # use teatro_silo::host::Host;
-//! # use teatro_silo::silo::{Client, Silo, SiloConfig};
-//! # use teatro_silo::{Cluster, Network};
+//! # use teatro_silo::part::SiloOf;
+//! # use teatro_silo::silo::Client;
 //! # use teatro_tokio::Tokio;
-//! # enum Lan {}
-//! # impl Cluster for Lan {
-//! #     type Codec = Postcard;
-//! #     type Buffer = Bytes;
-//! #     type Peer = Peer;
-//! # }
-//! # struct Node {
-//! #     binding: Tokio,
-//! #     config: SiloConfig,
-//! #     spawner: Host<SpawnApi<SendTask>, Self>,
-//! #     feed: Host<TopicApi<Silos<Peer>>, Self>,
-//! #     network: Network<Self>,
-//! # }
-//! # impl Silo for Node {
-//! #     type Binding = Tokio;
-//! #     type Flavor = teatro_silo::binding::Shared;
-//! #     type Cluster = Lan;
-//! #     fn binding(&self) -> &Tokio {
-//! #         &self.binding
-//! #     }
-//! #     fn config(&self) -> &SiloConfig {
-//! #         &self.config
-//! #     }
-//! #     fn network(&self) -> Option<&Network<Self>> {
-//! #         Some(&self.network)
-//! #     }
-//! # }
-//! # teatro_silo::routes!(Node {
-//! #     SpawnApi<SendTask> => spawner,
-//! #     TopicApi<Silos<Peer>> => feed,
-//! # });
-//! # teatro_silo::tasks!(Node {});
-//! fn announce(publisher: Publisher<Peer, Postcard>, silo: &'static Node) {
-//!     tokio::spawn(publisher.publish(Client::new(silo)));
+//! teatro_silo::silo! {
+//!     struct Node on Tokio in NatsCluster<Postcard> {
+//!         feed: remote TopicApi<Silos<Peer>>,
+//!     }
+//! }
+//!
+//! fn announce(publisher: Publisher<Peer, Postcard>, client: Client<SiloOf<Node>>) {
+//!     tokio::spawn(publisher.publish(client));
 //! }
 //! ```
 //!

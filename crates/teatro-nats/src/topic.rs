@@ -46,7 +46,8 @@
 //! [`shared::sourced`] does, with stores for the
 //! subscribers. It returns the hosts to route and a [`HandOut`].
 //! [`host_local`](OpenTopic::host_local) is for grains that stay on one
-//! thread.
+//! thread. Both take the [`Boot`](teatro_silo::lifecycle::Boot) of a silo
+//! [written by hand](teatro_silo::part#on-a-silo-written-by-hand).
 //!
 //! All silos of a cluster must pick this backend for the topic, and share one
 //! store for its subscribers. A silo whose store ends with it does not start,

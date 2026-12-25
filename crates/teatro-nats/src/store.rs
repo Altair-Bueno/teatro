@@ -12,7 +12,7 @@
 //! # Opening a bucket
 //!
 //! [`NatsStore::open`] creates the bucket that [`StoreConfig::bucket`] names,
-//! if it is missing. Hand the store to `host_stored`, as the
+//! if it is missing. Fill a `stored` field with the store, as the
 //! [silo of the crate page](crate#a-silo) does.
 //!
 //! ```no_run
@@ -41,9 +41,9 @@
 //!
 //! # Finding stored grains
 //!
-//! To find grains without knowing their keys, pin
-//! [`NatsStore::scanner`] next to the store grain, and ask it one
-//! [`Scan`] for each page.
+//! To find grains without knowing their keys, host
+//! [`NatsStore::scanner`] in a `pinned` field, next to the store, and ask it
+//! one [`Scan`] for each page.
 //!
 //! ```no_run
 //! # use core::num::NonZeroUsize;
@@ -51,15 +51,11 @@
 //! # use teatro::grain::{Grain, GrainId, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
-//! # use teatro::system::spawn::SpawnApi;
 //! # use teatro::system::store::{Scan, ScanApi};
 //! # use teatro_nats::store::{NatsStore, ScanGrain};
 //! # use teatro_postcard::Postcard;
-//! # use teatro_silo::binding::SendTask;
-//! # use teatro_silo::host::{Host, HostConfig};
-//! # use teatro_silo::lifecycle::Boot;
-//! # use teatro_silo::silo::{Client, Silo, SiloConfig};
-//! # use teatro_silo::{Standalone, shared};
+//! # use teatro_silo::part::{Pinned, SiloOf};
+//! # use teatro_silo::silo::Client;
 //! # use teatro_tokio::Tokio;
 //! # #[teatro::interface(name = "doc.counter", version = 1, key = u32, placement = Anywhere)]
 //! # trait CounterApi {}
@@ -70,37 +66,20 @@
 //! #     type Error = NoReply;
 //! # }
 //! # impl Virtual for Counter {}
-//! # struct Node {
-//! #     binding: Tokio,
-//! #     config: SiloConfig,
-//! #     spawner: Host<SpawnApi<SendTask>, Self>,
-//! #     found: Host<ScanApi<Counter>, Self>,
-//! # }
-//! # impl Silo for Node {
-//! #     type Binding = Tokio;
-//! #     type Flavor = teatro_silo::binding::Shared;
-//! #     type Cluster = Standalone;
-//! #     fn binding(&self) -> &Tokio {
-//! #         &self.binding
-//! #     }
-//! #     fn config(&self) -> &SiloConfig {
-//! #         &self.config
-//! #     }
-//! # }
-//! # teatro_silo::routes!(Node {
-//! #     SpawnApi<SendTask> => spawner,
-//! #     ScanApi<Counter> => found,
-//! # });
-//! # teatro_silo::tasks!(Node {
-//! #     pinned ScanGrain<Counter, Postcard>,
-//! # });
-//! // Where the silo is built, with `ScanApi<Counter> => found` in its routes.
-//! fn scanner(boot: &mut Boot<Node>, store: &NatsStore<Postcard>) -> Host<ScanApi<Counter>, Node> {
-//!     let grain: ScanGrain<Counter, Postcard> = store.scanner();
-//!     shared::pin_all(boot, HostConfig::default(), grain)
+//! teatro_silo::silo! {
+//!     struct Node on Tokio {
+//!         found: pinned ScanApi<Counter> => ScanGrain<Counter, Postcard>,
+//!     }
 //! }
 //!
-//! async fn busy(client: Client<Node>) -> Result<(), Box<dyn std::error::Error>> {
+//! // Where the silo is built.
+//! fn node(store: &NatsStore<Postcard>) -> Node {
+//!     Node {
+//!         found: Pinned::new(store.scanner()),
+//!     }
+//! }
+//!
+//! async fn busy(client: Client<SiloOf<Node>>) -> Result<(), Box<dyn std::error::Error>> {
 //!     let scanner = GrainId::<ScanApi<Counter>>::new(());
 //!     let mut cursor = None;
 //!     loop {

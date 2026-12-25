@@ -19,11 +19,11 @@
 //! promise of the log: then [`NatsLog::open`] fails with
 //! [`LogError::Unsuitable`], which names the setting.
 //!
-//! A silo pins the log and a [`channel`](teatro_silo::shared::channel), and
-//! routes the interfaces whose one-way messages are to outlive it `through`
-//! the channel. The messages are kept in the codec of its network, as here, or,
-//! on a silo that is alone, in the one it returns from
-//! [`Silo::codec`](teatro_silo::Silo::codec):
+//! In [`silo!`](teatro_silo::silo!), the log is a `pinned` field, the channel a
+//! `channel` one, and `through` the channel ends the fields whose one-way
+//! messages are to outlive the silo. The messages are kept in the codec of its
+//! cluster, as here, or, on a silo that is alone, in the one its field names,
+//! as `channel in Postcard` does:
 //!
 //! ```
 //! use async_nats::jetstream;
@@ -33,17 +33,12 @@
 //! use teatro::persistence::Settled;
 //! use teatro::placement::Anywhere;
 //! use teatro::system::log::LogApi;
-//! use teatro::system::spawn::SpawnApi;
+//! use teatro_nats::NatsCluster;
 //! use teatro_nats::log::{LogConfig, NatsLog};
 //! use teatro_nats::store::{NatsStore, StoreConfig};
-//! use teatro_nats::store::StoreGrain;
 //! use teatro_postcard::Postcard;
-//! use teatro_silo::binding::SendTask;
-//! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
-//! use teatro_silo::lifecycle::Boot;
+//! use teatro_silo::part::{Channel, Pinned, Stored};
 //! use teatro_silo::seed::Seed;
-//! use teatro_silo::silo::{Silo, SiloConfig};
-//! use teatro_silo::{ChannelApi, Cluster, Network, ReplayConfig, shared};
 //! use teatro_tokio::Tokio;
 //!
 //! #[teatro::interface(
@@ -83,74 +78,30 @@
 //!     }
 //! }
 //!
-//! enum Shops {}
-//!
-//! impl Cluster for Shops {
-//!     type Codec = Postcard;
-//!     type Buffer = Vec<u8>;
-//!     type Peer = u64;
-//! }
-//!
-//! struct Shop {
-//!     binding: Tokio,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<SendTask>, Self>,
-//!     orders: Stored<Order, Self>,
-//!     outbox: Host<ChannelApi<Self>, Self>,
-//!     log: Host<LogApi, Self>,
-//!     network: Network<Self>,
-//! }
-//!
-//! impl Silo for Shop {
-//!     type Binding = Tokio;
-//!     type Flavor = teatro_silo::binding::Shared;
-//!     type Cluster = Shops;
-//!
-//!     fn binding(&self) -> &Tokio {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
-//!     }
-//!
-//!     fn network(&self) -> Option<&Network<Self>> {
-//!         Some(&self.network)
+//! teatro_silo::silo! {
+//!     struct Shop on Tokio in NatsCluster<Postcard> {
+//!         outbox: channel,
+//!         log: pinned LogApi => NatsLog,
+//!         orders: stored OrderApi => Order in NatsStore<Postcard> through outbox,
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Shop {
-//!     SpawnApi<SendTask> => spawner,
-//!     through outbox: stored OrderApi = Order => orders,
-//!     LogApi => log,
-//! });
-//! teatro_silo::tasks!(Shop {
-//!     virtual Order,
-//!     pinned StoreGrain<Order, Postcard>,
-//!     pinned NatsLog,
-//! });
 //!
 //! async fn shop(
-//!     binding: Tokio,
+//!     binding: &Tokio,
+//!     cluster: NatsCluster<Postcard>,
 //!     seed: Seed,
 //!     name: &str,
-//!     boot: &mut Boot<Shop>,
-//!     network: Network<Shop>,
 //! ) -> Result<Shop, async_nats::Error> {
-//!     let config = HostConfig::default;
 //!     let nats = jetstream::new(async_nats::connect("nats://localhost").await?);
-//!     let store = NatsStore::open(&nats, &binding, Postcard, &StoreConfig::default()).await?;
+//!     let store = NatsStore::open(&nats, binding, Postcard, &StoreConfig::default()).await?;
 //!     // Such as `shop-log-1`, with the number of the silo.
 //!     let log = LogConfig::builder().stream(format!("shop-log-{name}")).build();
-//!     let log = NatsLog::open(&nats, &binding, &log, seed).await?;
+//!     let log = NatsLog::open(&nats, binding, &log, seed).await?;
 //!     Ok(Shop {
-//!         binding,
-//!         config: SiloConfig::default(),
-//!         spawner: shared::spawner(boot, config()),
-//!         orders: shared::host_stored(boot, StoredConfig::default(), store),
-//!         outbox: shared::channel(boot, ReplayConfig::default()),
-//!         log: shared::pin_all(boot, config(), log),
-//!         network,
+//!         cluster,
+//!         outbox: Channel::default(),
+//!         log: Pinned::new(log),
+//!         orders: Stored::new(store),
 //!     })
 //! }
 //! ```
