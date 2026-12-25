@@ -128,8 +128,8 @@
 //! [`tokio::task::spawn_local`], and start it inside a [`LocalSet`] on a
 //! thread of its own. Only pinned and pooled grains placed
 //! [`SiloOnly`](teatro::placement::SiloOnly) can run on that thread, and
-//! their fields say `on local`, in a silo `on shared` that binding. The test
-//! `two_executors` of this crate shows the other limits.
+//! their fields say `on local`. Such a silo names its binding with
+//! `on shared`. The test `two_executors` of this crate shows the other limits.
 //!
 //! # Time and reminders
 //!
