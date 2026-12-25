@@ -98,9 +98,9 @@ cargo's own lines it prints:
 - Set `FORGET_AFTER` in `src/lib.rs` to 100: `HOOLI` comes back in round 10 with
   quote 9 instead of an old one.
 - Change `SEED` in `src/main.rs`: other prices.
-- Add `client.request(&stock, stocks::Refresh).await?;` to `price` in
-  `src/main.rs`: it does not compile, because the interface does not accept that
-  message.
+- Add `client.grain::<StockApi>(symbol).request(stocks::Refresh).await?;` to the
+  loop over the symbols in `src/main.rs`: it does not compile, because the
+  interface does not accept that message.
 
 ## Limits
 

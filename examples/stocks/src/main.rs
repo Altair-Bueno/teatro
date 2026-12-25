@@ -7,12 +7,9 @@ use std::time::Instant;
 
 use stocks::Exchange;
 use stocks::ExchangeApi;
-use stocks::Price;
 use stocks::Quote;
 use stocks::Stock;
 use stocks::StockApi;
-use stocks::Stop;
-use teatro::grain::GrainId;
 use teatro::system::spawn::SpawnApi;
 use teatro_silo::binding::SendTask;
 use teatro_silo::clock::ClockApi;
@@ -119,7 +116,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 continue;
             }
             let started = Instant::now();
-            let quote = price(client, symbol).await?;
+            let quote = client.grain::<StockApi>(symbol).price().await?;
             let read = started.elapsed();
             report(round, symbol, quote, read);
         }
@@ -128,8 +125,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // A reminder kept in memory is lost with the silo, and the drain would say
     // so. It does wait for the fetches still on their way.
     for symbol in SYMBOLS {
-        let stock = GrainId::<StockApi>::new(symbol.to_owned());
-        client.request(&stock, Stop).await?.reply().await?;
+        client.grain::<StockApi>(symbol).stop().await?;
     }
     let drained = running.drain(DrainConfig::default()).await;
     if !drained.is_clean() {
@@ -137,15 +133,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     info!("silo drained");
     Ok(())
-}
-
-async fn price(
-    client: Client<Node>,
-    symbol: &str,
-) -> Result<Option<Quote>, Box<dyn Error + Send + Sync>> {
-    let stock = GrainId::<StockApi>::new(symbol.to_owned());
-    let pending = client.request(&stock, Price).await?;
-    Ok(pending.reply().await?)
 }
 
 fn report(round: u32, symbol: &str, quote: Option<Quote>, read: Duration) {

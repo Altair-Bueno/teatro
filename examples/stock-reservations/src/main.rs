@@ -204,10 +204,6 @@ fn product_of(order: u32) -> &'static str {
     PRODUCTS[turn % PRODUCTS.len()]
 }
 
-fn stock(product: &str) -> GrainId<StockApi> {
-    GrainId::new(product.to_owned())
-}
-
 /// Send `orders` orders, noting each one that was taken.
 async fn send(client: Client<Node>, orders: u32, notes: &Path) -> Result<(), Failure> {
     let mut notes = File::create(notes)?;
@@ -215,7 +211,8 @@ async fn send(client: Client<Node>, orders: u32, notes: &Path) -> Result<(), Fai
         let units = units_of(order);
         // One way: `Ok` says the channel stored the message, not that it ran.
         client
-            .post(&stock(product_of(order)), Reserve { order, units })
+            .grain::<StockApi>(product_of(order))
+            .post(Reserve { order, units })
             .await
             .map_err(|undelivered| undelivered.error())?;
         notes.write_all(b".")?;
@@ -269,11 +266,11 @@ async fn books(client: Client<Node>) -> Result<Vec<Ledger>, Failure> {
     // two attempts.
     let mut asked = Vec::new();
     for product in PRODUCTS {
-        asked.push(client.request(&stock(product), Books).await?);
+        asked.push(client.grain::<StockApi>(product).request(Books).await?);
     }
     let mut books = Vec::new();
     for pending in asked {
-        books.push(pending.reply().await?);
+        books.push(pending.await?);
     }
     Ok(books)
 }
