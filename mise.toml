@@ -3,7 +3,7 @@ min_version = "2026.12"
 
 [tools]
 "github:etcd-io/etcd" = "3.7"
-"github:CtrlSpice/otel-desktop-viewer" = "0.10.0"
+"github:CtrlSpice/otel-desktop-viewer" = "0.10.1"
 "github:nats-io/nats-server" = "2.14"
 "aqua:oxc-project/oxc/oxfmt" = "0.83"
 # Builds etcd-client, which compiles its proto files.
