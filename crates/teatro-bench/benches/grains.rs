@@ -50,9 +50,9 @@ fn elements(group: &mut BenchmarkGroup<'_, WallTime>, n: usize) {
 macro_rules! kind_benches {
     ($group:expr, $rig:expr, $name:literal, $module:ident, $target:expr) => {{
         let rig: &Rig = $rig;
-        let client = rig.client;
+        let client = &rig.client;
         let group: &mut BenchmarkGroup<'_, WallTime> = $group;
-        rig.inside(async move { $module::ping(client, 0, 0).await });
+        rig.inside(|client| async move { $module::ping(&client, 0, 0).await });
         group.bench_function(concat!($name, "/request_reply/outside"), |bencher| {
             bencher.iter_custom(|iters| {
                 rig.runtime.block_on(async {
@@ -66,10 +66,10 @@ macro_rules! kind_benches {
         });
         group.bench_function(concat!($name, "/request_reply/inside_client"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
+                rig.inside(|client| async move {
                     let started = Instant::now();
                     for n in 0..iters {
-                        $module::ping(client, 0, n).await;
+                        $module::ping(&client, 0, n).await;
                     }
                     started.elapsed()
                 })
@@ -77,7 +77,7 @@ macro_rules! kind_benches {
         });
         group.bench_function(concat!($name, "/request_reply/grain_to_grain"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
+                rig.inside(|client| async move {
                     let drive = Drive {
                         target: $target,
                         ops: iters,
@@ -108,11 +108,11 @@ macro_rules! kind_benches {
         });
         group.bench_function(concat!($name, "/query/inside_client"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
-                    let expected = $module::read(client, 0).await;
+                rig.inside(|client| async move {
+                    let expected = $module::read(&client, 0).await;
                     let started = Instant::now();
                     for _ in 0..iters {
-                        assert_eq!($module::read(client, 0).await, expected);
+                        assert_eq!($module::read(&client, 0).await, expected);
                     }
                     started.elapsed()
                 })
@@ -135,23 +135,23 @@ macro_rules! kind_benches {
         });
         group.bench_function(concat!($name, "/one_way/inside_client"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
-                    let before = $module::read(client, 0).await;
+                rig.inside(|client| async move {
+                    let before = $module::read(&client, 0).await;
                     let started = Instant::now();
                     for _ in 0..iters {
-                        $module::poke(client, 0).await;
+                        $module::poke(&client, 0).await;
                     }
-                    $module::ping(client, 0, 0).await;
+                    $module::ping(&client, 0, 0).await;
                     let elapsed = started.elapsed();
-                    assert_eq!($module::read(client, 0).await, before + iters + 1);
+                    assert_eq!($module::read(&client, 0).await, before + iters + 1);
                     elapsed
                 })
             });
         });
         group.bench_function(concat!($name, "/one_way/grain_to_grain"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
-                    let before = $module::read(client, 0).await;
+                rig.inside(|client| async move {
+                    let before = $module::read(&client, 0).await;
                     let drive = Drive {
                         target: $target,
                         ops: iters,
@@ -165,7 +165,7 @@ macro_rules! kind_benches {
                         .unwrap();
                     assert_eq!(asked.reply().await, Ok(iters));
                     let elapsed = started.elapsed();
-                    assert_eq!($module::read(client, 0).await, before + iters + 1);
+                    assert_eq!($module::read(&client, 0).await, before + iters + 1);
                     elapsed
                 })
             });
@@ -175,7 +175,7 @@ macro_rules! kind_benches {
 
 fn on_silo_delivery(criterion: &mut Criterion, config: &BenchConfig) {
     let rig = Rig::start(config, None);
-    let client = rig.client;
+    let client = &rig.client;
     let mut group = criterion.benchmark_group(format!("local/{BINDING}"));
     group.throughput(Throughput::Elements(1));
     kind_benches!(
@@ -203,7 +203,7 @@ fn on_silo_delivery(criterion: &mut Criterion, config: &BenchConfig) {
     });
     group.bench_function("stateless/request_reply/inside_client", |bencher| {
         bencher.iter_custom(|iters| {
-            rig.inside(async move {
+            rig.inside(|client| async move {
                 let started = Instant::now();
                 for _ in 0..iters {
                     let asked = client
@@ -223,7 +223,6 @@ macro_rules! contention_benches {
     ($group:expr, $rig:expr, $config:expr, $name:literal, $module:ident) => {{
         let rig: &Rig = $rig;
         let config: &BenchConfig = $config;
-        let client = rig.client;
         let group: &mut BenchmarkGroup<'_, WallTime> = $group;
         for &senders in &config.senders {
             group.throughput(Throughput::Elements(1));
@@ -231,14 +230,15 @@ macro_rules! contention_benches {
                 format!("{}/many_senders_one_grain/{senders}_senders", $name),
                 |bencher| {
                     bencher.iter_custom(|iters| {
-                        rig.inside(async move {
+                        rig.inside(|client| async move {
                             let senders = u64::try_from(senders).unwrap();
                             let started = Instant::now();
                             let tasks = (0..senders).map(|sender| {
                                 let share = iters / senders + u64::from(sender < iters % senders);
+                                let client = client.clone();
                                 tokio::spawn(async move {
                                     for n in 0..share {
-                                        $module::ping(client, 0, n).await;
+                                        $module::ping(&client, 0, n).await;
                                     }
                                 })
                             });
@@ -254,21 +254,21 @@ macro_rules! contention_benches {
         for &grains in &config.grains {
             group.throughput(Throughput::Elements(1));
             let window = config.in_flight.get();
-            rig.inside(async move {
-                join_all((0..grains).map(|grain| $module::ping(client, key(grain), 0))).await
+            rig.inside(|client| async move {
+                join_all((0..grains).map(|grain| $module::ping(&client, key(grain), 0))).await
             });
             group.bench_function(
                 format!("{}/one_sender_many_grains/{grains}_grains", $name),
                 |bencher| {
                     bencher.iter_custom(|iters| {
-                        rig.inside(async move {
+                        rig.inside(|client| async move {
                             let started = Instant::now();
                             let mut sent = 0;
                             while sent < iters {
                                 let burst = u64::try_from(window).unwrap().min(iters - sent);
                                 join_all((sent..sent + burst).map(|n| {
                                     $module::ping(
-                                        client,
+                                        &client,
                                         key(usize::try_from(n).unwrap() % grains),
                                         n,
                                     )
@@ -288,10 +288,10 @@ macro_rules! contention_benches {
                 format!("{}/pipeline_one_grain/{depth}_in_flight", $name),
                 |bencher| {
                     bencher.iter_custom(|iters| {
-                        rig.inside(async move {
+                        rig.inside(|client| async move {
                             let started = Instant::now();
                             for round in 0..iters {
-                                $module::ping_all(client, 0, depth, round).await;
+                                $module::ping_all(&client, 0, depth, round).await;
                             }
                             started.elapsed()
                         })
@@ -314,18 +314,17 @@ macro_rules! turn_benches {
     ($group:expr, $rig:expr, $config:expr, $name:literal, $module:ident) => {{
         let rig: &Rig = $rig;
         let config: &BenchConfig = $config;
-        let client = rig.client;
         let group: &mut BenchmarkGroup<'_, WallTime> = $group;
         let turns = config.turns_in_flight.get();
         let wait = config.turn_wait;
         elements(group, turns);
-        rig.inside(async move { $module::ping(client, 0, 0).await });
+        rig.inside(|client| async move { $module::ping(&client, 0, 0).await });
         group.bench_function(concat!($name, "/cheap/read"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
+                rig.inside(|client| async move {
                     let started = Instant::now();
                     for _ in 0..iters {
-                        $module::read_all(client, 0, turns).await;
+                        $module::read_all(&client, 0, turns).await;
                     }
                     started.elapsed()
                 })
@@ -333,10 +332,10 @@ macro_rules! turn_benches {
         });
         group.bench_function(concat!($name, "/cheap/write"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
+                rig.inside(|client| async move {
                     let started = Instant::now();
                     for round in 0..iters {
-                        $module::ping_all(client, 0, turns, round).await;
+                        $module::ping_all(&client, 0, turns, round).await;
                     }
                     started.elapsed()
                 })
@@ -344,10 +343,10 @@ macro_rules! turn_benches {
         });
         group.bench_function(concat!($name, "/wait/read"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
+                rig.inside(|client| async move {
                     let started = Instant::now();
                     for _ in 0..iters {
-                        join_all((0..turns).map(|_| $module::hold(client, 0, wait))).await;
+                        join_all((0..turns).map(|_| $module::hold(&client, 0, wait))).await;
                     }
                     started.elapsed()
                 })
@@ -355,10 +354,10 @@ macro_rules! turn_benches {
         });
         group.bench_function(concat!($name, "/wait/write"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
+                rig.inside(|client| async move {
                     let started = Instant::now();
                     for _ in 0..iters {
-                        join_all((0..turns).map(|_| $module::pause(client, 0, wait))).await;
+                        join_all((0..turns).map(|_| $module::pause(&client, 0, wait))).await;
                     }
                     started.elapsed()
                 })
@@ -421,17 +420,16 @@ fn activation(criterion: &mut Criterion, config: &BenchConfig) {
     elements(&mut group, batch);
 
     let warm = Rig::start(config, None);
-    let client = warm.client;
-    warm.inside(async move { bump_all(client, 0..batch_keys, 1).await });
+    warm.inside(|client| async move { bump_all(&client, 0..batch_keys, 1).await });
     let mut round = 1;
     group.bench_function(format!("warm/{batch}_grains"), |bencher| {
         bencher.iter_custom(|iters| {
             let rounds = round..round + iters;
             round += iters;
-            warm.inside(async move {
+            warm.inside(|client| async move {
                 let started = Instant::now();
                 for round in rounds {
-                    bump_each(client, 0..batch_keys, round + 1, Some(1)).await;
+                    bump_each(&client, 0..batch_keys, round + 1, Some(1)).await;
                 }
                 started.elapsed()
             })
@@ -439,7 +437,6 @@ fn activation(criterion: &mut Criterion, config: &BenchConfig) {
     });
 
     let fresh = Rig::start(config, Some(idle));
-    let client = fresh.client;
     let mut next = 0;
     group.bench_function(format!("cold_new/{batch}_grains"), |bencher| {
         bencher.iter_custom(|iters| {
@@ -447,9 +444,9 @@ fn activation(criterion: &mut Criterion, config: &BenchConfig) {
             for _ in 0..iters {
                 let keys = next..next + batch_keys;
                 next += batch_keys;
-                elapsed += fresh.inside(async move {
+                elapsed += fresh.inside(|client| async move {
                     let started = Instant::now();
-                    bump_each(client, keys, 1, Some(1)).await;
+                    bump_each(&client, keys, 1, Some(1)).await;
                     started.elapsed()
                 });
             }
@@ -458,10 +455,11 @@ fn activation(criterion: &mut Criterion, config: &BenchConfig) {
     });
 
     let reloading = Rig::start(config, Some(idle));
-    let client = reloading.client;
-    reloading.inside(async move { bump_all(client, 0..batch_keys, 1).await });
+    reloading.inside(|client| async move { bump_all(&client, 0..batch_keys, 1).await });
     let sentinel = batch_keys;
-    reloading.inside(async move { bump_each(client, sentinel..sentinel + 1, 1, Some(1)).await });
+    reloading.inside(|client| async move {
+        bump_each(&client, sentinel..sentinel + 1, 1, Some(1)).await;
+    });
     let (mut round, mut probes, mut probed_activations) = (1, 1, 1);
     group.bench_function(format!("cold_reload/{batch}_grains"), |bencher| {
         bencher.iter_custom(|iters| {
@@ -471,7 +469,7 @@ fn activation(criterion: &mut Criterion, config: &BenchConfig) {
                     std::thread::sleep(retire_wait);
                     probes += 1;
                     let expected = probes;
-                    let activations = reloading.inside(async move {
+                    let activations = reloading.inside(|client| async move {
                         let asked = client
                             .request(&GrainId::<TallyApi>::new(sentinel), Bump)
                             .await
@@ -488,9 +486,9 @@ fn activation(criterion: &mut Criterion, config: &BenchConfig) {
                 }
                 round += 1;
                 let expected = round;
-                elapsed += reloading.inside(async move {
+                elapsed += reloading.inside(|client| async move {
                     let started = Instant::now();
-                    bump_each(client, 0..batch_keys, expected, Some(expected)).await;
+                    bump_each(&client, 0..batch_keys, expected, Some(expected)).await;
                     started.elapsed()
                 });
             }
@@ -517,7 +515,6 @@ async fn completed(receiver: &mut Completions, count: usize) {
 
 fn spawner(criterion: &mut Criterion, config: &BenchConfig) {
     let rig = Rig::start(config, None);
-    let client = rig.client;
     let binding = Tokio::new(rig.runtime.handle().clone());
     let batch = config.spawns.get();
     let mut group = criterion.benchmark_group(format!("spawner/{BINDING}"));
@@ -530,7 +527,7 @@ fn spawner(criterion: &mut Criterion, config: &BenchConfig) {
             let mut inbox = receiver.take().unwrap();
             let sink = sink.clone();
             let spawner = spawner.clone();
-            let (elapsed, inbox) = rig.inside(async move {
+            let (elapsed, inbox) = rig.inside(|client| async move {
                 let started = Instant::now();
                 for _ in 0..iters {
                     for _ in 0..batch {
@@ -552,7 +549,7 @@ fn spawner(criterion: &mut Criterion, config: &BenchConfig) {
             let mut inbox = receiver.take().unwrap();
             let sink = sink.clone();
             let binding = binding.clone();
-            let (elapsed, inbox) = rig.inside(async move {
+            let (elapsed, inbox) = rig.inside(|_| async move {
                 let started = Instant::now();
                 for _ in 0..iters {
                     for _ in 0..batch {
@@ -590,18 +587,17 @@ fn scheduling(criterion: &mut Criterion, config: &BenchConfig) {
     }));
     for (binding, parameter, runtime) in runtimes {
         let rig = Rig::start_on(runtime, config, None);
-        let client = rig.client;
-        rig.inside(async move {
-            join_all((0..window).map(|grain| ViaStored::ping(client, key(grain), 0))).await
+        rig.inside(|client| async move {
+            join_all((0..window).map(|grain| ViaStored::ping(&client, key(grain), 0))).await
         });
         let mut group = criterion.benchmark_group(format!("scheduling/{binding}"));
         group.throughput(Throughput::Elements(1));
         group.bench_function(format!("request_reply_one_grain/{parameter}"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
+                rig.inside(|client| async move {
                     let started = Instant::now();
                     for n in 0..iters {
-                        ViaStored::ping(client, 0, n).await;
+                        ViaStored::ping(&client, 0, n).await;
                     }
                     started.elapsed()
                 })
@@ -611,14 +607,14 @@ fn scheduling(criterion: &mut Criterion, config: &BenchConfig) {
             format!("request_reply_many_grains/{parameter}"),
             |bencher| {
                 bencher.iter_custom(|iters| {
-                    rig.inside(async move {
+                    rig.inside(|client| async move {
                         let started = Instant::now();
                         let mut sent = 0;
                         while sent < iters {
                             let burst = u64::try_from(window).unwrap().min(iters - sent);
                             join_all((sent..sent + burst).map(|n| {
                                 ViaStored::ping(
-                                    client,
+                                    &client,
                                     key(usize::try_from(n).unwrap() % window),
                                     n,
                                 )
@@ -633,7 +629,7 @@ fn scheduling(criterion: &mut Criterion, config: &BenchConfig) {
         );
         group.bench_function(format!("grain_to_grain_chain/{parameter}"), |bencher| {
             bencher.iter_custom(|iters| {
-                rig.inside(async move {
+                rig.inside(|client| async move {
                     let drive = Drive {
                         target: Target::Stored,
                         ops: iters,

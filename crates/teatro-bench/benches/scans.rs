@@ -166,7 +166,7 @@ const ME: KitPeer = 1;
 /// Longer than the harness runs.
 const NEVER: Duration = Duration::from_secs(1_000_000);
 
-fn node<P, G, C>(binding: TokioLocal, database: Option<Database>, stores: P) -> &'static Node
+fn node<P, G, C>(binding: TokioLocal, database: Option<Database>, stores: P) -> Client<Node>
 where
     P: Stores<Tables, Grain = G> + Scans<Tables, Scanner = C>,
     G: local::PinAll<Node, Interface = StoreApi<Tables>>,
@@ -188,7 +188,7 @@ where
     };
     let scan = ScanConfig::builder().every(Some(NEVER)).build();
     let reminders = RemindersConfig::builder().scan(scan).build();
-    let node: &'static Node = Box::leak(Box::new(Node {
+    let node = Node {
         binding,
         config: SiloConfig::default(),
         network: Some(local::network(&mut boot, joining)),
@@ -201,9 +201,9 @@ where
         clock: local::clock(&mut boot, ClockConfig::default()),
         reminders: local::host_reminders(&mut boot, reminders, stores),
         claims: local::pin_all(&mut boot, config(), KitClaims::default()),
-    }));
-    assert!(boot.start(node).is_ok(), "the binding refused a grain");
-    node
+    };
+    let running = boot.start(node).unwrap();
+    running.client()
 }
 
 /// Keep the table of a grain with one reminder, not due for long, for each of

@@ -51,6 +51,7 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -200,10 +201,10 @@ fn member(
     binding: Tokio,
     me: KitPeer,
     hosts: bool,
-    shared_with: Option<&'static Pool>,
+    shared_with: Option<&Pool>,
     peers: Vec<(KitPeer, Frames)>,
     response_timeout: Duration,
-) -> (&'static Pool, Boot<Pool>) {
+) -> (Pool, Boot<Pool>) {
     let mut boot = Boot::new();
     let config = || HostConfig::builder().location_ttl(None).build();
     let store = shared_with
@@ -228,7 +229,7 @@ fn member(
         directory,
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Pool = Box::leak(Box::new(Pool {
+    let silo = Pool {
         binding,
         config: SiloConfig::builder()
             .response_timeout(response_timeout)
@@ -238,17 +239,19 @@ fn member(
         store,
         claims,
         network: Some(network),
-    }));
+    };
     (silo, boot)
 }
 
-fn read_frames(runtime: &tokio::runtime::Runtime, silo: &'static Pool, mut frames: Inbox) {
+fn read_frames(runtime: &tokio::runtime::Runtime, silo: &Held<Pool>, mut frames: Inbox) {
+    let silo = silo.clone();
     runtime.spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
+            let client = Client::new(&silo);
             tokio::spawn(async move {
-                let taken = Client::new(silo).receive(from, frame).await;
+                let taken = client.receive(from, frame).await;
                 let _sender_gone = TokioChannels::try_send(&receipt, taken.map(|()| None));
             });
         }
@@ -328,8 +331,8 @@ pub fn payload(len: usize) -> Vec<u8> {
 
 pub struct Links {
     pub runtime: tokio::runtime::Runtime,
-    pub remote: &'static Client<Pool>,
-    pub on_silo: &'static Client<Pool>,
+    pub remote: Client<Pool>,
+    pub on_silo: Client<Pool>,
     _left: teatro_silo::Running<Pool>,
     _right: teatro_silo::Running<Pool>,
 }
@@ -353,24 +356,24 @@ impl Links {
             binding,
             RIGHT,
             true,
-            Some(left),
+            Some(&left),
             peers(),
             config.response_timeout,
         );
         let left_running = left_boot.start(left).unwrap();
         let right_running = right_boot.start(right).unwrap();
-        read_frames(&runtime, left, left_frames);
-        read_frames(&runtime, right, right_frames);
-        let remote: &Client<Pool> = Box::leak(Box::new(Client::new(left)));
-        let on_silo: &Client<Pool> = Box::leak(Box::new(Client::new(right)));
+        read_frames(&runtime, &left_running.handle(), left_frames);
+        read_frames(&runtime, &right_running.handle(), right_frames);
+        let remote = left_running.client();
+        let on_silo = right_running.client();
         assert!(
-            runtime.block_on(advertised(remote, config)),
+            runtime.block_on(advertised(&remote, config)),
             "no silo advertised tallies"
         );
         runtime.block_on(async {
-            assert_eq!(bump(remote, 0, 1).await, 1);
-            assert_eq!(bump(on_silo, 0, 1).await, 2);
-            assert_eq!(read(remote, 0).await, read(on_silo, 0).await);
+            assert_eq!(bump(&remote, 0, 1).await, 1);
+            assert_eq!(bump(&on_silo, 0, 1).await, 2);
+            assert_eq!(read(&remote, 0).await, read(&on_silo, 0).await);
         });
         Self {
             runtime,
@@ -383,11 +386,12 @@ impl Links {
 }
 
 impl Links {
-    pub fn inside<F>(&self, future: F) -> F::Output
+    pub fn inside<F>(&self, task: impl FnOnce(Client<Pool>) -> F) -> F::Output
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.runtime.block_on(self.runtime.spawn(future)).unwrap()
+        let task = self.runtime.spawn(task(self.remote.clone()));
+        self.runtime.block_on(task).unwrap()
     }
 }

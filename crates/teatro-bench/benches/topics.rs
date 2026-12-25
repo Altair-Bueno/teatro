@@ -74,7 +74,9 @@ fn throughput(criterion: &mut Criterion, config: &BenchConfig) {
         let (sink, inbox) = TokioChannels::channel::<()>(Capacity::Unbounded);
         let client = start(Tokio::new(runtime.handle().clone()), sink);
         let members = u32::try_from(subscribers).unwrap();
+        let priming = client.clone();
         let primed = runtime.spawn(async move {
+            let client = &priming;
             let mut inbox = inbox;
             for key in 0..members {
                 listen(client, key, 1).await;
@@ -92,13 +94,14 @@ fn throughput(criterion: &mut Criterion, config: &BenchConfig) {
             |bencher| {
                 bencher.iter_custom(|iters| {
                     let mut taken = inbox.take().unwrap();
+                    let client = client.clone();
                     let (elapsed, taken) =
                         runtime
                             .block_on(runtime.spawn(async move {
                                 let started = Instant::now();
                                 for _ in 0..iters {
                                     join_all((0..burst).map(|item| {
-                                        publish(client, 1, u32::try_from(item).unwrap())
+                                        publish(&client, 1, u32::try_from(item).unwrap())
                                     }))
                                     .await;
                                     heard(&mut taken, subscribers * burst).await;
@@ -159,7 +162,7 @@ teatro_silo::tasks!(Streamed {
 
 /// Start a silo that hands out the items of the stream on `nats`. Its listeners
 /// are kept in memory, as those of the built-in topic are.
-async fn streamed(nats: async_nats::Client, sink: Sink) -> &'static Client<Streamed> {
+async fn streamed(nats: async_nats::Client, sink: Sink) -> Client<Streamed> {
     let context = jetstream::new(nats);
     let binding = Tokio::current().unwrap();
     let store = NatsStore::open(
@@ -183,7 +186,7 @@ async fn streamed(nats: async_nats::Client, sink: Sink) -> &'static Client<Strea
     let mut boot = Boot::new();
     let listeners = shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores);
     let ((chatter, listening), hand_out) = subscribers.host(&mut boot, store);
-    let node: &'static Streamed = Box::leak(Box::new(Streamed {
+    let node = Streamed {
         binding,
         config: SiloConfig::default(),
         sink,
@@ -191,12 +194,13 @@ async fn streamed(nats: async_nats::Client, sink: Sink) -> &'static Client<Strea
         listeners,
         chatter,
         listening,
-    }));
-    assert!(boot.start(node).is_ok(), "the binding refused a grain");
+    };
+    let running = boot.start(node).unwrap();
+    let silo = running.handle();
     tokio::spawn(async move {
-        hand_out.serve(node, pending()).await;
+        hand_out.serve(silo, pending()).await;
     });
-    Box::leak(Box::new(Client::new(node)))
+    running.client()
 }
 
 /// Publish an item to stream 1, and wait until the stream has it.
@@ -230,7 +234,7 @@ fn streamed_throughput(criterion: &mut Criterion, config: &BenchConfig) {
                 let asked = client.request(&id, Listen { stream: 1 }).await.unwrap();
                 assert_eq!(asked.reply().await, Ok(true));
             }
-            send(client, 0).await;
+            send(&client, 0).await;
             heard(&mut inbox, subscribers).await;
             client
         });
@@ -243,13 +247,14 @@ fn streamed_throughput(criterion: &mut Criterion, config: &BenchConfig) {
             |bencher| {
                 bencher.iter_custom(|iters| {
                     let mut taken = inbox.take().unwrap();
+                    let client = client.clone();
                     let (elapsed, taken) = runtime
                         .block_on(runtime.spawn(async move {
                             let started = Instant::now();
                             for _ in 0..iters {
                                 join_all(
                                     (0..burst)
-                                        .map(|item| send(client, u32::try_from(item).unwrap())),
+                                        .map(|item| send(&client, u32::try_from(item).unwrap())),
                                 )
                                 .await;
                                 heard(&mut taken, subscribers * burst).await;

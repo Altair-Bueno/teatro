@@ -459,7 +459,7 @@ pub fn key(n: usize) -> u32 {
 
 pub struct Rig {
     pub runtime: Runtime,
-    pub client: &'static Client<Node>,
+    pub client: Client<Node>,
 }
 
 impl Rig {
@@ -474,7 +474,7 @@ impl Rig {
         let tallies = StoredConfig::builder()
             .grains(HostConfig::builder().idle(tally_idle).build())
             .build();
-        let node: &'static Node = Box::leak(Box::new(Node {
+        let node = Node {
             binding,
             config: SiloConfig::default(),
             spawner: shared::spawner(&mut boot, HostConfig::default()),
@@ -489,20 +489,21 @@ impl Rig {
             drivers: shared::host_stateless::<Driver, _>(&mut boot, HostConfig::default()),
             reminders: shared::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores),
             clock: shared::clock(&mut boot, ClockConfig::default()),
-        }));
-        assert!(boot.start(node).is_ok(), "the binding refused a grain");
+        };
+        let running = boot.start(node).unwrap();
         Self {
             runtime,
-            client: Box::leak(Box::new(Client::new(node))),
+            client: running.client(),
         }
     }
 
-    pub fn inside<F>(&self, future: F) -> F::Output
+    pub fn inside<F>(&self, task: impl FnOnce(Client<Node>) -> F) -> F::Output
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.runtime.block_on(self.runtime.spawn(future)).unwrap()
+        let task = self.runtime.spawn(task(self.client.clone()));
+        self.runtime.block_on(task).unwrap()
     }
 }
 

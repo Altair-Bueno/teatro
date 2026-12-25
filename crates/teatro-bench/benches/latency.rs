@@ -38,14 +38,15 @@ macro_rules! kind_scenarios {
     ($scenarios:expr, $rig:expr, $config:expr, $name:literal, $module:ident) => {{
         let rig: &Rig = $rig;
         let config: &BenchConfig = $config;
-        let client = rig.client;
+        let client = &rig.client;
         for &senders in &config.senders {
             let name = format!("{}/many_senders_one_grain/{senders}_senders", $name);
             let mut best = None;
             for requests in [config.latency_warmup, config.latency_requests] {
                 let empty = histogram(config);
                 let senders = u64::try_from(senders).unwrap();
-                let (samples, elapsed) = rig.inside(async move {
+                let (samples, elapsed) = rig.inside(|client| async move {
+                    let client = &client;
                     let started = Instant::now();
                     let tasks: Vec<_> = (0..senders)
                         .map(|sender| {
@@ -81,13 +82,14 @@ macro_rules! kind_scenarios {
             let name = format!("{}/one_sender_many_grains/{grains}_grains", $name);
             let window = u64::try_from(config.in_flight.get()).unwrap();
             let grains_modulo = u64::try_from(grains).unwrap();
-            rig.inside(async move {
-                join_all((0..grains).map(|grain| $module::ping(client, key(grain), 0))).await
+            rig.inside(|client| async move {
+                join_all((0..grains).map(|grain| $module::ping(&client, key(grain), 0))).await
             });
             let mut best = None;
             for requests in [config.latency_warmup, config.latency_requests] {
                 let empty = histogram(config);
-                let (samples, elapsed) = rig.inside(async move {
+                let (samples, elapsed) = rig.inside(|client| async move {
+                    let client = &client;
                     let mut samples = empty;
                     let started = Instant::now();
                     let mut sent = 0;

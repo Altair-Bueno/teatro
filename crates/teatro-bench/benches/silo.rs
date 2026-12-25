@@ -216,13 +216,13 @@ macro_rules! flavour {
             });
             $($($made)*)?
 
-            fn start_node(binding: $binding, sink: Sink) -> &'static Node {
+            fn start_node(binding: $binding, sink: Sink) -> Client<Node> {
                 let mut boot = Boot::new();
                 let (chatter, listening) =
                     $flavor::topic(&mut boot, TopicConfig::default(), MemoryStores)
                         .subscriber::<ListenerApi, Heard>(StoredConfig::default())
                         .finish();
-                let node: &'static Node = Box::leak(Box::new(Node {
+                let node = Node {
                     binding,
                     config: SiloConfig::default(),
                     sink,
@@ -231,9 +231,9 @@ macro_rules! flavour {
                     listeners: $flavor::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
                     chatter,
                     listening,
-                }));
-                assert!(boot.start(node).is_ok(), "the binding refused a grain");
-                node
+                };
+                let running = boot.start(node).unwrap();
+                running.client()
             }
 
             async fn ping(client: &Client<Node>, key: u32, n: u64) {
@@ -269,8 +269,8 @@ macro_rules! flavour {
 
             fn delivery(criterion: &mut Criterion, config: &BenchConfig, binding: &$binding, env: &$env) {
                 let (sink, receiver) = TokioChannels::channel::<()>(Capacity::Unbounded);
-                let node = start_node(binding.clone(), sink);
-                let client = &Client::new(node);
+                let client = &start_node(binding.clone(), sink);
+
 
                 let mut delivery = criterion.benchmark_group(concat!("delivery/", $name));
                 delivery.measurement_time(config.measurement_time);
@@ -323,8 +323,8 @@ macro_rules! flavour {
                 fanout.measurement_time(config.measurement_time);
                 for &subscribers in &config.subscribers {
                     let (sink, mut receiver) = TokioChannels::channel::<()>(Capacity::Unbounded);
-                    let node = start_node(binding.clone(), sink);
-                    let client = &Client::new(node);
+                    let client = &start_node(binding.clone(), sink);
+
                     $drive(env, binding, async {
                         for key in 0..u32::try_from(subscribers).unwrap() {
                             listen(client, key, 1).await;

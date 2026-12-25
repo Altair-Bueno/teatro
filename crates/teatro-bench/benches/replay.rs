@@ -201,7 +201,7 @@ teatro_silo::tasks!(Node {
     pinned Alone<Vec<u8>, KitPeer>,
 });
 
-fn start(binding: Tokio, sink: Sink, log: MessageLog) -> (&'static Client<Node>, Running<Node>) {
+fn start(binding: Tokio, sink: Sink, log: MessageLog) -> (Client<Node>, Running<Node>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let links = KitLink::<Tokio>::new(LEFT, Vec::new());
@@ -219,7 +219,7 @@ fn start(binding: Tokio, sink: Sink, log: MessageLog) -> (&'static Client<Node>,
         .line(Capacity::Unbounded)
         .room(Capacity::Unbounded)
         .build();
-    let node: &'static Node = Box::leak(Box::new(Node {
+    let node = Node {
         binding,
         config: SiloConfig::default(),
         sink,
@@ -229,9 +229,9 @@ fn start(binding: Tokio, sink: Sink, log: MessageLog) -> (&'static Client<Node>,
         outbox: shared::channel(&mut boot, replay),
         log: shared::pin_all(&mut boot, config(), log),
         network: shared::network(&mut boot, joining),
-    }));
+    };
     let running = boot.start(node).unwrap();
-    (Box::leak(Box::new(Client::new(node))), running)
+    (running.client(), running)
 }
 
 /// How a message gets to its grain.
@@ -297,7 +297,7 @@ impl Target {
     }
 }
 
-async fn total(way: Way, client: &'static Client<Node>, senders: usize) -> u64 {
+async fn total(way: Way, client: &Client<Node>, senders: usize) -> u64 {
     join_all((0..senders).map(|key| way.counted(client, key)))
         .await
         .into_iter()
@@ -309,7 +309,7 @@ async fn total(way: Way, client: &'static Client<Node>, senders: usize) -> u64 {
 async fn send(
     way: Way,
     target: Target,
-    client: &'static Client<Node>,
+    client: &Client<Node>,
     inbox: &mut Inbox,
     senders: usize,
     messages: u64,
@@ -324,9 +324,10 @@ async fn send(
     let sending: Vec<_> = shares
         .filter(|&(_, share)| share > 0)
         .map(|(key, share)| {
+            let client = client.clone();
             tokio::spawn(async move {
                 for left in (0..share).rev() {
-                    way.post(client, key, Count { last: left == 0 }).await;
+                    way.post(&client, key, Count { last: left == 0 }).await;
                 }
             })
         })
@@ -370,8 +371,9 @@ fn one_way(criterion: &mut Criterion, config: &BenchConfig) {
             group.bench_function(name, |bencher| {
                 bencher.iter_custom(|iters| {
                     let mut ran = inbox.take().unwrap();
+                    let client = client.clone();
                     let sent = runtime.spawn(async move {
-                        let took = send(way, target, client, &mut ran, senders, iters).await;
+                        let took = send(way, target, &client, &mut ran, senders, iters).await;
                         (took, ran)
                     });
                     let (elapsed, ran) = runtime.block_on(sent).unwrap();

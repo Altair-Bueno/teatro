@@ -93,10 +93,11 @@ where
 
 macro_rules! kind_rows {
     ($rows:expr, $rig:expr, $config:expr, $name:literal, $module:ident) => {{
-        let client = $rig.client;
+        let client = &$rig.client;
         let (warmup, messages) = ($config.allocation_warmup, $config.allocation_messages);
-        $rig.inside(async move { $module::ping(client, 0, 0).await });
-        let window = $rig.inside(async move {
+        $rig.inside(|client| async move { $module::ping(&client, 0, 0).await });
+        let window = $rig.inside(|client| async move {
+            let client = &client;
             counted(warmup, messages, |count| async move {
                 for n in 0..count {
                     $module::ping(client, 0, n).await;
@@ -105,8 +106,9 @@ macro_rules! kind_rows {
             .await
         });
         $rows.push(window.row(concat!($name, "/request_reply")));
-        let before = $rig.inside(async move { $module::read(client, 0).await });
-        let window = $rig.inside(async move {
+        let before = $rig.inside(|client| async move { $module::read(&client, 0).await });
+        let window = $rig.inside(|client| async move {
+            let client = &client;
             counted(warmup, messages, |count| async move {
                 for _ in 0..count {
                     $module::poke(client, 0).await;
@@ -115,7 +117,7 @@ macro_rules! kind_rows {
             })
             .await
         });
-        let after = $rig.inside(async move { $module::read(client, 0).await });
+        let after = $rig.inside(|client| async move { $module::read(&client, 0).await });
         assert_eq!(
             after,
             before + warmup + 1 + messages + 1,
@@ -131,9 +133,10 @@ fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
     let rig = Rig::start(config, None);
     kind_rows!(rows, rig, config, "local/virtual_stored", ViaStored);
     kind_rows!(rows, rig, config, "local/pinned", ViaPinned);
-    let client = rig.client;
+    let client = &rig.client;
     let (warmup, messages) = (config.allocation_warmup, config.allocation_messages);
-    let window = rig.inside(async move {
+    let window = rig.inside(|client| async move {
+        let client = &client;
         counted(warmup, messages, |count| async move {
             for _ in 0..count {
                 let asked = client
@@ -146,10 +149,11 @@ fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
         .await
     });
     rows.push(window.row("local/stateless/request_reply"));
-    let window = rig.inside(async move {
+    let window = rig.inside(|client| async move {
+        let client = &client;
         counted(warmup, messages, |count| async move {
             let pinged = GrainId::new(0);
-            let mut client = client;
+            let mut client = client.clone();
             for n in 0..count {
                 let pong = Caller::<PinnedApi, _>::call(&mut client, &pinged, Ping(n)).await;
                 assert_eq!(pong.unwrap().await, Ok(n));
@@ -158,11 +162,12 @@ fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
         .await
     });
     rows.push(window.row("local/pinned/call"));
-    let window = rig.inside(async move {
+    let window = rig.inside(|client| async move {
+        let client = &client;
         counted(warmup, messages, |count| async move {
             let (pinged, told) = (GrainId::new(0), GrainId::new(1));
-            let mut client = client;
-            let before = ViaPinned::read(client, 1).await;
+            let mut client = client.clone();
+            let before = ViaPinned::read(&client, 1).await;
             for n in 0..count {
                 let called = CallInto::<PinnedApi, _, PinnedApi, Ponged>::call_into(
                     &mut client,
@@ -173,7 +178,7 @@ fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
                 );
                 called.await.unwrap();
             }
-            while ViaPinned::read(client, 1).await < before + count {
+            while ViaPinned::read(&client, 1).await < before + count {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -226,8 +231,9 @@ fn reminders(config: &BenchConfig, rows: &mut Vec<Row>) {
         },
         None,
     );
-    let client = rig.client;
-    let window = rig.inside(async move {
+    let client = &rig.client;
+    let window = rig.inside(|client| async move {
+        let client = &client;
         let mut next = 1;
         counted(warmup, messages, move |count| {
             let first = next;
@@ -241,7 +247,8 @@ fn reminders(config: &BenchConfig, rows: &mut Vec<Row>) {
         .await
     });
     rows.push(window.row("timers/start_on_a_new_target"));
-    let window = rig.inside(async move {
+    let window = rig.inside(|client| async move {
+        let client = &client;
         let mut next = 1;
         counted(warmup, messages, move |count| {
             let first = next;
@@ -255,7 +262,8 @@ fn reminders(config: &BenchConfig, rows: &mut Vec<Row>) {
         .await
     });
     rows.push(window.row("timers/stop_the_only_one_of_a_target"));
-    let window = rig.inside(async move {
+    let window = rig.inside(|client| async move {
+        let client = &client;
         let reminder =
             GrainId::<SetReminderApi<PinnedApi>>::new((GrainId::new(0), ReminderName::new("beat")));
         let period = Duration::from_millis(1);
@@ -287,7 +295,8 @@ fn reminders(config: &BenchConfig, rows: &mut Vec<Row>) {
     });
     rows.push(window.row("timers/fire_a_periodic_timer"));
     let names = names(warmup + messages);
-    let window = rig.inside(async move {
+    let window = rig.inside(|client| async move {
+        let client = &client;
         start_reminder(client, 0, "first").await;
         let mut next = 0;
         counted(warmup, messages, move |count| {
@@ -312,8 +321,9 @@ fn remote(config: &BenchConfig, rows: &mut Vec<Row>) {
     let links = Links::start(config);
     let client = links.remote;
     let (warmup, messages) = (config.allocation_warmup, config.allocation_messages);
-    let before = links.inside(async move { read_remote(client, 0).await.0 });
-    let window = links.inside(async move {
+    let before = links.inside(|client| async move { read_remote(&client, 0).await.0 });
+    let window = links.inside(|client| async move {
+        let client = &client;
         counted(warmup, messages, |count| async move {
             for _ in 0..count {
                 bump(client, 0, 1).await;
@@ -321,14 +331,15 @@ fn remote(config: &BenchConfig, rows: &mut Vec<Row>) {
         })
         .await
     });
-    let after = links.inside(async move { read_remote(client, 0).await.0 });
+    let after = links.inside(|client| async move { read_remote(&client, 0).await.0 });
     assert_eq!(
         u64::from(after),
         u64::from(before) + warmup + messages,
         "requests were lost"
     );
     rows.push(window.row("cluster_channels/remote/request_reply"));
-    let window = links.inside(async move {
+    let window = links.inside(|client| async move {
+        let client = &client;
         counted(warmup, messages, |count| async move {
             let first = read_remote(client, 1).await.0;
             for _ in 0..count {

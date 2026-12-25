@@ -169,12 +169,12 @@ teatro_silo::tasks!(Node {
     virtual Listener,
 });
 
-pub fn start(binding: Tokio, sink: Sink) -> &'static Client<Node> {
+pub fn start(binding: Tokio, sink: Sink) -> Client<Node> {
     let mut boot = Boot::new();
     let (chatter, listening) = shared::topic(&mut boot, TopicConfig::default(), MemoryStores)
         .subscriber::<ListenerApi, Heard>(StoredConfig::default())
         .finish();
-    let node: &'static Node = Box::leak(Box::new(Node {
+    let node = Node {
         binding,
         config: SiloConfig::default(),
         sink,
@@ -182,9 +182,9 @@ pub fn start(binding: Tokio, sink: Sink) -> &'static Client<Node> {
         listeners: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
         chatter,
         listening,
-    }));
-    assert!(boot.start(node).is_ok(), "the binding refused a grain");
-    Box::leak(Box::new(Client::new(node)))
+    };
+    let running = boot.start(node).unwrap();
+    running.client()
 }
 
 pub async fn heard(inbox: &mut Inbox, count: usize) {

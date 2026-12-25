@@ -174,16 +174,16 @@ fn reminders(criterion: &mut Criterion, config: &BenchConfig) {
         .unwrap();
     let (sink, inbox) = TokioChannels::channel::<()>(Capacity::Unbounded);
     let mut boot = Boot::new();
-    let node: &'static Node = Box::leak(Box::new(Node {
+    let node = Node {
         binding: Tokio::new(runtime.handle().clone()),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         ticks: shared::pin_all(&mut boot, HostConfig::default(), Ticks { sink }),
         reminders: shared::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores),
         clock: shared::clock(&mut boot, ClockConfig::default()),
-    }));
-    assert!(boot.start(node).is_ok(), "the binding refused a grain");
-    let client: &Client<Node> = Box::leak(Box::new(Client::new(node)));
+    };
+    let running = boot.start(node).unwrap();
+    let client = running.client();
     let mut inbox = Some(inbox);
     let due = config.reminder_due;
     let far = config.reminder_far;
@@ -197,15 +197,15 @@ fn reminders(criterion: &mut Criterion, config: &BenchConfig) {
         ] {
             group.bench_function(format!("{case}/{count}_timers"), |bencher| {
                 bencher.iter_custom(|iters| {
-                    let reminders = reminders.clone();
+                    let (client, reminders) = (client.clone(), reminders.clone());
                     runtime
                         .block_on(runtime.spawn(async move {
                             let mut elapsed = Duration::ZERO;
                             for _ in 0..iters {
                                 let started = Instant::now();
-                                start_all(client, &reminders, far).await;
+                                start_all(&client, &reminders, far).await;
                                 elapsed += started.elapsed();
-                                stop_all(client, &reminders).await;
+                                stop_all(&client, &reminders).await;
                             }
                             elapsed
                         }))
@@ -215,13 +215,13 @@ fn reminders(criterion: &mut Criterion, config: &BenchConfig) {
         }
         group.bench_function(format!("set_and_fire/{count}_timers"), |bencher| {
             bencher.iter_custom(|iters| {
-                let reminders = one_target.clone();
+                let (client, reminders) = (client.clone(), one_target.clone());
                 let mut taken = inbox.take().unwrap();
                 let (elapsed, taken) = runtime
                     .block_on(runtime.spawn(async move {
                         let started = Instant::now();
                         for _ in 0..iters {
-                            start_all(client, &reminders, due).await;
+                            start_all(&client, &reminders, due).await;
                             ticked(&mut taken, count).await;
                         }
                         (started.elapsed(), taken)

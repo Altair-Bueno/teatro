@@ -76,7 +76,7 @@ use tokio::runtime::Runtime;
 fn links(criterion: &mut Criterion, config: &BenchConfig) {
     let links = Links::start(config);
     let runtime = &links.runtime;
-    let (asks_remote, asks_on_silo) = (links.remote, links.on_silo);
+    let (asks_remote, asks_on_silo) = (&links.remote, &links.on_silo);
 
     let (poll_every, poll_timeout) = (config.poll_every, config.poll_timeout);
     let mut group = criterion.benchmark_group("cluster_channels/tokio_multi_thread");
@@ -84,16 +84,17 @@ fn links(criterion: &mut Criterion, config: &BenchConfig) {
     for (name, client) in [("local", asks_on_silo), ("remote", asks_remote)] {
         group.bench_function(format!("{name}/request_reply/small"), |bencher| {
             bencher.iter_custom(|iters| {
+                let client = client.clone();
                 runtime
                     .block_on(runtime.spawn(async move {
-                        let before = read(client, 0).await.0;
+                        let before = read(&client, 0).await.0;
                         let started = Instant::now();
                         for _ in 0..iters {
-                            bump(client, 0, 1).await;
+                            bump(&client, 0, 1).await;
                         }
                         let elapsed = started.elapsed();
                         assert_eq!(
-                            read(client, 0).await.0,
+                            read(&client, 0).await.0,
                             before + u32::try_from(iters).unwrap()
                         );
                         elapsed
@@ -103,18 +104,19 @@ fn links(criterion: &mut Criterion, config: &BenchConfig) {
         });
         group.bench_function(format!("{name}/one_way/small"), |bencher| {
             bencher.iter_custom(|iters| {
+                let client = client.clone();
                 runtime
                     .block_on(runtime.spawn(async move {
                         let id = GrainId::<TallyApi>::new(0);
-                        let before = read(client, 0).await.0;
+                        let before = read(&client, 0).await.0;
                         let started = Instant::now();
                         for _ in 0..iters {
                             client.post(&id, Bump(1)).await.unwrap();
                         }
-                        bump(client, 0, 1).await;
+                        bump(&client, 0, 1).await;
                         let elapsed = started.elapsed();
                         counted(
-                            client,
+                            &client,
                             0,
                             before + u32::try_from(iters).unwrap() + 1,
                             poll_every,
@@ -133,12 +135,12 @@ fn links(criterion: &mut Criterion, config: &BenchConfig) {
                 format!("{name}/request_reply/echo_{len}_bytes"),
                 |bencher| {
                     bencher.iter_custom(|iters| {
-                        let bytes = bytes.clone();
+                        let (client, bytes) = (client.clone(), bytes.clone());
                         runtime
                             .block_on(runtime.spawn(async move {
                                 let started = Instant::now();
                                 for _ in 0..iters {
-                                    echo(client, 0, &bytes).await;
+                                    echo(&client, 0, &bytes).await;
                                 }
                                 started.elapsed()
                             }))
@@ -311,7 +313,7 @@ fn start(
     binding: &TokioLocal,
     elsewhere: Option<Peer>,
     response_timeout: Duration,
-) -> (Peer, &'static Client<Node>) {
+) -> (Peer, Client<Node>) {
     let settings = TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .build();
@@ -332,7 +334,7 @@ fn start(
         links: local::pin_all(&mut boot, config(), TonicLink::new(me.clone(), &settings)),
         directory: local::pin_all(&mut boot, config(), Always(elsewhere)),
     };
-    let silo: &'static Node = Box::leak(Box::new(Node {
+    let silo = Node {
         binding: binding.clone(),
         config: SiloConfig::builder()
             .response_timeout(response_timeout)
@@ -340,12 +342,13 @@ fn start(
         network: local::network(&mut boot, joining),
         spawner: local::spawner(&mut boot, config()),
         doublers,
-    }));
-    let _running = boot.start(silo).unwrap();
+    };
+    let running = boot.start(silo).unwrap();
+    let silo = running.handle();
     binding.spawn_local(async move {
         let _served = listener.serve_local(silo, core::future::pending()).await;
     });
-    (me, Box::leak(Box::new(Client::new(silo))))
+    (me, running.client())
 }
 
 async fn double(client: &Client<Node>, value: u32) {
@@ -376,8 +379,8 @@ fn grpc(criterion: &mut Criterion, config: &BenchConfig) {
         criterion.benchmark_group("cluster_grpc/tokio_current_thread");
     group.throughput(Throughput::Elements(1));
     runtime.block_on(binding.run_until(async {
-        double(asks_remote, 21).await;
-        double(serves_itself, 21).await;
+        double(&asks_remote, 21).await;
+        double(&serves_itself, 21).await;
     }));
     for (name, client) in [("local", serves_itself), ("remote", asks_remote)] {
         group.bench_function(format!("{name}/request_reply/small"), |bencher| {
@@ -385,7 +388,7 @@ fn grpc(criterion: &mut Criterion, config: &BenchConfig) {
                 runtime.block_on(binding.run_until(async {
                     let started = Instant::now();
                     for n in 0..iters {
-                        double(client, u32::try_from(n % 1000).unwrap()).await;
+                        double(&client, u32::try_from(n % 1000).unwrap()).await;
                     }
                     started.elapsed()
                 }))
@@ -393,11 +396,12 @@ fn grpc(criterion: &mut Criterion, config: &BenchConfig) {
         });
         group.bench_function(format!("{name}/request_reply_in_task/small"), |bencher| {
             bencher.iter_custom(|iters| {
+                let client = client.clone();
                 runtime.block_on(binding.run_until(async {
                     let calls = binding.spawn_local(async move {
                         let started = Instant::now();
                         for n in 0..iters {
-                            double(client, u32::try_from(n % 1000).unwrap()).await;
+                            double(&client, u32::try_from(n % 1000).unwrap()).await;
                         }
                         started.elapsed()
                     });
@@ -415,7 +419,7 @@ fn grpc(criterion: &mut Criterion, config: &BenchConfig) {
                         runtime.block_on(binding.run_until(async {
                             let started = Instant::now();
                             for _ in 0..iters {
-                                blob(client, &bytes).await;
+                                blob(&client, &bytes).await;
                             }
                             started.elapsed()
                         }))
@@ -469,7 +473,7 @@ fn start_shared(
     runtime: &Runtime,
     elsewhere: Option<Peer>,
     response_timeout: Duration,
-) -> (Peer, &'static Client<SharedNode>) {
+) -> (Peer, Client<SharedNode>) {
     let settings = TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .build();
@@ -490,7 +494,7 @@ fn start_shared(
         links: shared::pin_all(&mut boot, config(), TonicLink::new(me.clone(), &settings)),
         directory: shared::pin_all(&mut boot, config(), Always(elsewhere)),
     };
-    let silo: &'static SharedNode = Box::leak(Box::new(SharedNode {
+    let silo = SharedNode {
         binding: Tokio::new(runtime.handle().clone()),
         config: SiloConfig::builder()
             .response_timeout(response_timeout)
@@ -498,12 +502,13 @@ fn start_shared(
         network: shared::network(&mut boot, joining),
         spawner: shared::spawner(&mut boot, config()),
         doublers,
-    }));
-    let _running = boot.start(silo).unwrap();
+    };
+    let running = boot.start(silo).unwrap();
+    let silo = running.handle();
     runtime.spawn(async move {
         let _served = listener.serve(silo, core::future::pending()).await;
     });
-    (me, Box::leak(Box::new(Client::new(silo))))
+    (me, running.client())
 }
 
 async fn double_shared(client: &Client<SharedNode>, value: u32) {
@@ -529,8 +534,8 @@ fn grpc_multi_thread(criterion: &mut Criterion, config: &BenchConfig) {
     let mut group = criterion.benchmark_group("cluster_grpc/tokio_multi_thread");
     group.throughput(Throughput::Elements(1));
     runtime.block_on(async {
-        double_shared(asks_remote, 21).await;
-        double_shared(serves_itself, 21).await;
+        double_shared(&asks_remote, 21).await;
+        double_shared(&serves_itself, 21).await;
     });
     for (name, client) in [("local", serves_itself), ("remote", asks_remote)] {
         group.bench_function(format!("{name}/request_reply/small"), |bencher| {
@@ -538,7 +543,7 @@ fn grpc_multi_thread(criterion: &mut Criterion, config: &BenchConfig) {
                 runtime.block_on(async {
                     let started = Instant::now();
                     for n in 0..iters {
-                        double_shared(client, u32::try_from(n % 1000).unwrap()).await;
+                        double_shared(&client, u32::try_from(n % 1000).unwrap()).await;
                     }
                     started.elapsed()
                 })
@@ -546,10 +551,11 @@ fn grpc_multi_thread(criterion: &mut Criterion, config: &BenchConfig) {
         });
         group.bench_function(format!("{name}/request_reply_in_task/small"), |bencher| {
             bencher.iter_custom(|iters| {
+                let client = client.clone();
                 let calls = runtime.spawn(async move {
                     let started = Instant::now();
                     for n in 0..iters {
-                        double_shared(client, u32::try_from(n % 1000).unwrap()).await;
+                        double_shared(&client, u32::try_from(n % 1000).unwrap()).await;
                     }
                     started.elapsed()
                 });
@@ -566,7 +572,7 @@ fn grpc_multi_thread(criterion: &mut Criterion, config: &BenchConfig) {
                         runtime.block_on(async {
                             let started = Instant::now();
                             for _ in 0..iters {
-                                blob_shared(client, &bytes).await;
+                                blob_shared(&client, &bytes).await;
                             }
                             started.elapsed()
                         })

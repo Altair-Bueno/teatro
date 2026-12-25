@@ -45,6 +45,7 @@ impl<B, C> Rechanneled<B, C> {
 
 impl<B: Binding, C: Channels> Binding for Rechanneled<B, C> {
     type Channels = C;
+    type Handles = B::Handles;
     type Sleep = B::Sleep;
 
     fn now(&self) -> Duration {
