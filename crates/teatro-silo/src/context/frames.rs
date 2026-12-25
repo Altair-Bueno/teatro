@@ -149,10 +149,11 @@ macro_rules! links_side {
             /// took a frame that is no call.
             /// [`Declined::Fenced`] when the silo is fenced and
             /// claims the grain no more: the peer then sends the frame
-            /// again once the silo's claims lapsed. With a duration of zero,
-            /// no silo is known to host the grain because of a drain: the
-            /// peer then sends the frame again until a silo does, or the
-            /// frame's deadline passed.
+            /// again once the silo's claims lapsed. With a duration of zero, a
+            /// drain keeps the frame back: no silo is known to host the grain
+            /// because of one, or this silo drains and may not send the frame
+            /// on to where the grain lives. The peer then sends the frame again
+            /// until a silo takes it, or the frame's deadline passed.
             pub fn $receive(
                 &self,
                 from: PeerOf<S>,
