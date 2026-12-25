@@ -945,6 +945,7 @@ pub async fn stops_answer_everyone_who_calls_meanwhile<H: Harness>(binding: H::B
         let never_ran = posted.filter(|act| !began(**act)).count();
         assert_eq!(lost(&told), never_ran, "{kind:?}: {drained:?}");
         if matches!(kind, Kind::Pinned | Kind::Pooled) {
+            assert!(never_ran > 0, "{kind:?}: the stop lost no message");
             assert_eq!(drained.unfinished, never_ran, "{kind:?}: {drained:?}");
         }
     }
