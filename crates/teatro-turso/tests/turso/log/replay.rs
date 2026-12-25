@@ -22,13 +22,13 @@ use duplicate::duplicate;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Settled;
 use teatro::Undelivered;
 use teatro::Virtual;
@@ -103,7 +103,7 @@ trait LedgerApi {
     fn list() -> Vec<u32>;
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 struct Ledger {
     numbers: Vec<u32>,
     settled: Settled,
@@ -120,23 +120,19 @@ impl Virtual for Ledger {
     }
 }
 
-impl<C> Handle<Enter, C> for Ledger {
+impl<C> LocalHandle<Enter, C> for Ledger {
     fn handle(
         &mut self,
         Enter { n }: Enter,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         self.numbers.push(n);
         ready(Ok(()))
     }
 }
 
-impl<C> Query<List, C> for Ledger {
-    fn query(
-        &self,
-        List: List,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Vec<u32>, NoReply>> + Send {
+impl<C> LocalQuery<List, C> for Ledger {
+    fn query(&self, List: List, _: &mut C) -> impl Future<Output = Result<Vec<u32>, NoReply>> {
         ready(Ok(self.numbers.clone()))
     }
 }
@@ -176,7 +172,7 @@ impl Default for Terms {
 type Ledgers = StoreGrain<Ledger, Postcard>;
 
 /// The store of the ledgers, which takes only so many saves.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 struct Shelf {
     store: Ledgers,
     saves: usize,
@@ -191,9 +187,9 @@ impl Grain for Shelf {
 
 impl Pinned for Shelf {}
 
-impl<C: Send> Handle<Load<Ledger>, C> for Shelf
+impl<C> LocalHandle<Load<Ledger>, C> for Shelf
 where
-    Ledgers: Handle<Load<Ledger>, C>,
+    Ledgers: LocalHandle<Load<Ledger>, C>,
 {
     async fn handle(
         &mut self,
@@ -207,9 +203,9 @@ where
     }
 }
 
-impl<C: Send> Handle<Save<Ledger>, C> for Shelf
+impl<C> LocalHandle<Save<Ledger>, C> for Shelf
 where
-    Ledgers: Handle<Save<Ledger>, C>,
+    Ledgers: LocalHandle<Save<Ledger>, C>,
 {
     async fn handle(
         &mut self,
@@ -236,21 +232,21 @@ where
     }
 }
 
-impl<C: Send> Handle<Clear<Ledger>, C> for Shelf
+impl<C> LocalHandle<Clear<Ledger>, C> for Shelf
 where
-    Ledgers: Handle<Clear<Ledger>, C>,
+    Ledgers: LocalHandle<Clear<Ledger>, C>,
 {
     fn handle(
         &mut self,
         clear: Clear<Ledger>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Conflict>, Self::Error>> + Send {
+    ) -> impl Future<Output = Result<Result<(), Conflict>, Self::Error>> {
         self.store.handle(clear, cx)
     }
 }
 
 /// The log, which tells the test what it forgot.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 struct Journal {
     log: MessageLog,
     dies_forgetting: bool,
@@ -272,24 +268,24 @@ duplicate! {
         [Lines]    [LinePage];
         [Read]     [Vec<Logged>];
     ]
-    impl<C: Send> Handle<message, C> for Journal {
+    impl<C> LocalHandle<message, C> for Journal {
         fn handle(
             &mut self,
             msg: message,
             cx: &mut C,
-        ) -> impl Future<Output = Result<reply, Self::Error>> + Send {
-            Handle::handle(&mut self.log, msg, cx)
+        ) -> impl Future<Output = Result<reply, Self::Error>> {
+            LocalHandle::handle(&mut self.log, msg, cx)
         }
     }
 }
 
-impl<C: Send> Handle<ForgetEntries, C> for Journal {
+impl<C> LocalHandle<ForgetEntries, C> for Journal {
     async fn handle(&mut self, forget: ForgetEntries, cx: &mut C) -> Result<(), Self::Error> {
         if self.dies_forgetting {
             tell(format_args!("forgetting"));
             std::process::abort();
         }
-        Handle::handle(&mut self.log, forget, cx).await?;
+        LocalHandle::handle(&mut self.log, forget, cx).await?;
         let _test_gone = self.events.try_send(Event::Forgot);
         Ok(())
     }

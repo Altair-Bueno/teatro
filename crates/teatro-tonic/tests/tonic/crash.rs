@@ -18,13 +18,13 @@ use serde::de::DeserializeOwned;
 use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
@@ -87,7 +87,7 @@ trait TallyApi {
     fn read() -> u32;
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Serialize, Deserialize, LocalDispatch)]
 struct Tally {
     count: u32,
 }
@@ -99,19 +99,19 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C: Send> Handle<Bump, C> for Tally {
+impl<C> LocalHandle<Bump, C> for Tally {
     fn handle(
         &mut self,
         Bump { by }: Bump,
         _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+    ) -> impl Future<Output = Result<u32, NoReply>> {
         self.count += by;
         ready(Ok(self.count))
     }
 }
 
-impl<C: Send> Query<Read, C> for Tally {
-    fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+impl<C> LocalQuery<Read, C> for Tally {
+    fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.count))
     }
 }

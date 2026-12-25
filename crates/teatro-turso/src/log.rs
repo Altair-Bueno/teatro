@@ -12,7 +12,6 @@ use core::time::Duration;
 use duplicate::duplicate;
 use teatro::ChannelId;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::Pinned;
@@ -161,7 +160,7 @@ impl Statements {
 /// Give it a database file of its own, not the one of the silo's
 /// [`Database`](crate::Database). The
 /// [crate page](crate#keeping-channel-messages) shows how.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 pub struct MessageLog {
     connection: Connection,
     statements: Statements,
@@ -572,24 +571,19 @@ impl Pinned for MessageLog {}
 
 duplicate! {
     [
-        handle_trait maybe_send message method;
-        [LocalHandle] [] [Identify] [identify];
-        [LocalHandle] [] [Append] [append];
-        [LocalHandle] [] [Lines] [lines];
-        [LocalHandle] [] [Read] [read];
-        [LocalHandle] [] [ForgetEntries] [forget];
-        [Handle] [+ Send] [Identify] [identify];
-        [Handle] [+ Send] [Append] [append];
-        [Handle] [+ Send] [Lines] [lines];
-        [Handle] [+ Send] [Read] [read];
-        [Handle] [+ Send] [ForgetEntries] [forget];
+        message method;
+        [Identify] [identify];
+        [Append] [append];
+        [Lines] [lines];
+        [Read] [read];
+        [ForgetEntries] [forget];
     ]
-    impl<C> handle_trait<message, C> for MessageLog {
+    impl<C> LocalHandle<message, C> for MessageLog {
         fn handle(
             &mut self,
             msg: message,
             _: &mut C,
-        ) -> impl Future<Output = Result<<message as Message>::Reply, DatabaseError>> maybe_send {
+        ) -> impl Future<Output = Result<<message as Message>::Reply, DatabaseError>> {
             self.method(msg)
         }
     }

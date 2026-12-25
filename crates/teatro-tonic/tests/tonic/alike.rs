@@ -113,8 +113,7 @@ fn tight(hosting: Hosting) -> Plan {
 
 /// A silo that pins or pools key 1 of an interface reaches key 2, which only
 /// another silo hosts, over a real link and across threads, as a silo hosting
-/// neither does. The conformance suite has the rest of it, with
-/// `LocalDispatch` alone.
+/// neither does. The conformance suite has the rest of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_pinning_a_grain_reach_those_pinned_elsewhere() {
     let pins = |keys: &'static [u32]| Plan {

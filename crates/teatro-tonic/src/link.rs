@@ -14,7 +14,6 @@ use futures_util::future::select;
 use http_body_util::BodyExt as _;
 use teatro::Activation as _;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::system::Fate;
@@ -27,6 +26,8 @@ use teatro_silo::Binding;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
+use teatro_silo::Local;
+use teatro_silo::Shared;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
 use teatro_silo::Spawn;
@@ -101,7 +102,7 @@ struct Reach {
 /// [`local`](teatro_silo::local). [Delivery](crate#delivery) says when a
 /// frame is sent again or lost, and [borders](crate#borders) how replies
 /// come back from another cluster.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 pub struct TonicLink {
     me: Peer,
     reach: Reach,
@@ -231,7 +232,12 @@ struct Settled {
 }
 
 /// A frame about to leave for `to`.
-struct Departure {
+#[derive(Debug)]
+#[expect(
+    unnameable_types,
+    reason = "only `Departs`, which nobody outside this crate can name, takes it"
+)]
+pub struct Departure {
     client: LinkClient<Guarded>,
     me: Peer,
     to: Peer,
@@ -372,41 +378,64 @@ fn never_connected(status: &Status) -> bool {
     false
 }
 
-duplicate! {
-[
-    handle_trait spawn_trait spawn_method settle_method answered_method maybe_send shared_bounds;
-    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [settle_answered_local] [] [];
-    [Handle] [Spawn] [spawn] [settle] [settle_answered] [+ Send] [
-        S: SharedSilo,
-        S::Binding: Sync,
-    ];
-]
-impl<S> handle_trait<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for TonicLink
+impl<S> LocalHandle<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for TonicLink
 where
-    S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
-    shared_bounds
+    S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    <S as Silo>::Flavor: Departs<S>,
 {
     fn handle(
         &mut self,
         Transmit(frame): Transmit<Bytes, Peer>,
         cx: &mut Cx<S, LinkApi<Bytes, Peer>>,
-    ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> maybe_send {
+    ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> {
         let silo = cx.silo();
         let to = cx.id().key().clone();
         let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
-            let task = Box::pin(async move {
-                let to = departure.to.clone();
-                let settled = departure.deliver(silo.binding(), silo.config().response_timeout).await;
-                let Settled { fate, frame, elapsed, reply } = settled;
-                let silo = Client::new(silo);
-                match reply {
-                    Some(answer) => silo.answered_method(to, frame, answer).await,
-                    None => silo.settle_method(to, frame, fate, elapsed).await,
-                }
-            });
-            silo.binding().spawn_method(task).is_ok()
+            <<S as Silo>::Flavor as Departs<S>>::depart(silo, departure)
         });
         ready(Ok(sent))
+    }
+}
+
+/// How the links of a silo of one flavour start the task that delivers a
+/// frame: the task and what it settles differ with the flavour, the handler
+/// does not.
+#[expect(
+    unnameable_types,
+    reason = "nobody outside this crate can name it, which seals it"
+)]
+pub trait Departs<S: Silo> {
+    /// Run the delivery of `departure` on `silo`, and tell whether the
+    /// executor took it.
+    fn depart(silo: &'static S, departure: Departure) -> bool;
+}
+
+duplicate! {
+[
+    flavor spawn_trait spawn_method settle_method answered_method shared_bounds;
+    [Local] [SpawnLocal] [spawn_local] [settle_local] [settle_answered_local] [];
+    [Shared] [Spawn] [spawn] [settle] [settle_answered] [
+        S: SharedSilo,
+        S::Binding: Sync,
+    ];
+]
+impl<S> Departs<S> for flavor
+where
+    S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    shared_bounds
+{
+    fn depart(silo: &'static S, departure: Departure) -> bool {
+        let task = Box::pin(async move {
+            let to = departure.to.clone();
+            let settled = departure.deliver(silo.binding(), silo.config().response_timeout).await;
+            let Settled { fate, frame, elapsed, reply } = settled;
+            let silo = Client::new(silo);
+            match reply {
+                Some(answer) => silo.answered_method(to, frame, answer).await,
+                None => silo.settle_method(to, frame, fate, elapsed).await,
+            }
+        });
+        silo.binding().spawn_method(task).is_ok()
     }
 }}
 

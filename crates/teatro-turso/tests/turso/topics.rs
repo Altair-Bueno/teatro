@@ -13,22 +13,22 @@ use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::runtime::Decodes;
 use teatro::system::Delivery;
+use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
-use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro_postcard::Postcard;
@@ -96,7 +96,7 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 struct Listener {
     heard: Vec<(u32, u32)>,
 }
@@ -108,7 +108,7 @@ impl Grain for Listener {
 
 impl teatro::Virtual for Listener {}
 
-impl Handle<Listen, Cx<Lone, ListenerApi>> for Listener {
+impl LocalHandle<Listen, Cx<Lone, ListenerApi>> for Listener {
     async fn handle(
         &mut self,
         Listen { stream }: Listen,
@@ -117,13 +117,13 @@ impl Handle<Listen, Cx<Lone, ListenerApi>> for Listener {
         let me = cx.id().clone();
         let context = me.key() * 10;
         let subscribed =
-            Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
+            LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
                 .await;
         Ok(subscribed.is_ok())
     }
 }
 
-impl Handle<Unlisten, Cx<Lone, ListenerApi>> for Listener {
+impl LocalHandle<Unlisten, Cx<Lone, ListenerApi>> for Listener {
     async fn handle(
         &mut self,
         Unlisten { stream }: Unlisten,
@@ -131,28 +131,28 @@ impl Handle<Unlisten, Cx<Lone, ListenerApi>> for Listener {
     ) -> Result<bool, NoReply> {
         let me = cx.id().clone();
         let unsubscribed =
-            Subscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me).await;
+            LocalSubscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me).await;
         Ok(unsubscribed.is_ok())
     }
 }
 
-impl<C> Handle<Heard, C> for Listener {
+impl<C> LocalHandle<Heard, C> for Listener {
     fn handle(
         &mut self,
         Heard { context, item }: Heard,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         self.heard.push((context, item));
         ready(Ok(()))
     }
 }
 
-impl<C> Query<Logged, C> for Listener {
+impl<C> LocalQuery<Logged, C> for Listener {
     fn query(
         &self,
         Logged {}: Logged,
         _: &mut C,
-    ) -> impl Future<Output = Result<Vec<(u32, u32)>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Vec<(u32, u32)>, NoReply>> {
         ready(Ok(self.heard.clone()))
     }
 }

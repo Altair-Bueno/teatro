@@ -13,7 +13,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Interfaces;
@@ -83,7 +82,7 @@ trait GongApi {
     fn struck(n: u8) -> Option<Duration>;
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Dispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
 #[interfaces]
 struct Gong {
     struck: [Option<Duration>; 2],

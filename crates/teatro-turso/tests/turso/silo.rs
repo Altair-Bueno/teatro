@@ -8,17 +8,14 @@ use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use duplicate::duplicate;
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
@@ -84,7 +81,7 @@ trait TallyApi<F: Fruit> {
     fn erase() -> u64;
 }
 
-#[derive(Serialize, Deserialize, LocalDispatch, Dispatch)]
+#[derive(Serialize, Deserialize, LocalDispatch)]
 #[serde(bound = "")]
 struct Tally<F> {
     total: u64,
@@ -111,45 +108,34 @@ impl<F: Fruit> Grain for Tally<F> {
 
 impl<F: Fruit> Virtual for Tally<F> {}
 
-duplicate! {
-    [
-        handle_trait;
-        [LocalHandle];
-        [Handle];
-    ]
-    impl<F: Fruit, C> handle_trait<Add, C> for Tally<F> {
-        fn handle(
-            &mut self,
-            Add { n }: Add,
-            _: &mut C,
-        ) -> impl Future<Output = Result<u64, Infallible>> {
-            self.turns += 1;
-            self.total += n;
-            ready(Ok(self.total))
-        }
+impl<F: Fruit, C> LocalHandle<Add, C> for Tally<F> {
+    fn handle(
+        &mut self,
+        Add { n }: Add,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u64, Infallible>> {
+        self.turns += 1;
+        self.total += n;
+        ready(Ok(self.total))
     }
+}
 
-    impl<F: Fruit, C> handle_trait<Turns, C> for Tally<F> {
-        fn handle(
-            &mut self,
-            Turns: Turns,
-            _: &mut C,
-        ) -> impl Future<Output = Result<u64, Infallible>> {
-            self.turns += 1;
-            ready(Ok(self.turns))
-        }
+impl<F: Fruit, C> LocalHandle<Turns, C> for Tally<F> {
+    fn handle(&mut self, Turns: Turns, _: &mut C) -> impl Future<Output = Result<u64, Infallible>> {
+        self.turns += 1;
+        ready(Ok(self.turns))
     }
+}
 
-    impl<F: Fruit, C: Persist> handle_trait<Erase, C> for Tally<F> {
-        fn handle(
-            &mut self,
-            Erase: Erase,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<u64, Infallible>> {
-            self.turns += 1;
-            cx.persist(Persistence::Clear);
-            ready(Ok(self.total))
-        }
+impl<F: Fruit, C: Persist> LocalHandle<Erase, C> for Tally<F> {
+    fn handle(
+        &mut self,
+        Erase: Erase,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<u64, Infallible>> {
+        self.turns += 1;
+        cx.persist(Persistence::Clear);
+        ready(Ok(self.total))
     }
 }
 

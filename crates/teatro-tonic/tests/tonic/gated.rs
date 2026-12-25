@@ -22,12 +22,12 @@ use teatro::Anywhere;
 use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Stateless;
 use teatro::Virtual;
 use teatro::Worker;
@@ -178,19 +178,19 @@ pub(super) async fn gate(
 }
 
 /// A grain each silo pins, or not.
-#[derive(Debug, teatro::Dispatch, teatro::LocalDispatch)]
+#[derive(Debug, teatro::LocalDispatch)]
 pub(super) struct Kept;
 
 /// A member of a pool.
-#[derive(Debug, Default, teatro::Dispatch)]
+#[derive(Debug, Default, teatro::LocalDispatch)]
 struct Pooled;
 
 /// A stateless grain.
-#[derive(Debug, Default, teatro::Dispatch)]
+#[derive(Debug, Default, teatro::LocalDispatch)]
 struct Hired;
 
 /// Is told how a [`Pass`] went.
-#[derive(Debug, Clone, Default, teatro::Dispatch)]
+#[derive(Debug, Clone, Default, teatro::LocalDispatch)]
 struct Told;
 
 impl Virtual for Told {}
@@ -219,7 +219,7 @@ impl Stateless for Hired {}
     [Kept]   [KeptApi]   [Fleeting];
     [Pooled] [PooledApi] [Pass];
 )]
-impl Handle<message, Cx<Node, interface>> for grain {
+impl LocalHandle<message, Cx<Node, interface>> for grain {
     async fn handle(
         &mut self,
         message(id): message,
@@ -229,12 +229,12 @@ impl Handle<message, Cx<Node, interface>> for grain {
     }
 }
 
-impl Handle<Swell, Cx<Node, KeptApi>> for Kept {
+impl LocalHandle<Swell, Cx<Node, KeptApi>> for Kept {
     fn handle(
         &mut self,
         Swell(length): Swell,
         _: &mut Cx<Node, KeptApi>,
-    ) -> impl Future<Output = Result<Vec<u8>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Vec<u8>, NoReply>> {
         ready(Ok(vec![0; usize::try_from(length).unwrap()]))
     }
 }
@@ -244,17 +244,17 @@ impl Handle<Swell, Cx<Node, KeptApi>> for Kept {
     [Pooled] [PooledApi];
     [Told]   [ToldApi];
 )]
-impl Handle<Passed, Cx<Node, interface>> for grain {
+impl LocalHandle<Passed, Cx<Node, interface>> for grain {
     fn handle(
         &mut self,
         _: Passed,
         _: &mut Cx<Node, interface>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl Query<Pass, Cx<Node, HiredApi>> for Hired {
+impl LocalQuery<Pass, Cx<Node, HiredApi>> for Hired {
     async fn query(&self, Pass(id): Pass, cx: &mut Cx<Node, HiredApi>) -> Result<u32, NoReply> {
         cx.silo().turn(id).await
     }

@@ -15,9 +15,9 @@
 //! ```no_run
 //! use serde::Deserialize;
 //! use serde::Serialize;
-//! use teatro::Dispatch;
+//! use teatro::LocalDispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::Handle;
+//! use teatro::grain::LocalHandle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
@@ -47,7 +47,7 @@
 //!     fn add(n: u32) -> u32;
 //! }
 //!
-//! #[derive(Default, Clone, Serialize, Deserialize, Dispatch)]
+//! #[derive(Default, Clone, Serialize, Deserialize, LocalDispatch)]
 //! struct Counter {
 //!     total: u32,
 //! }
@@ -59,7 +59,7 @@
 //!
 //! impl Virtual for Counter {}
 //!
-//! impl<C: Send> Handle<Add, C> for Counter {
+//! impl<C> LocalHandle<Add, C> for Counter {
 //!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
 //!         self.total += add.n;
 //!         Ok(self.total)
@@ -195,9 +195,9 @@
 //! ```
 //! use serde::Deserialize;
 //! use serde::Serialize;
-//! use teatro::Dispatch;
+//! use teatro::LocalDispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::Handle;
+//! use teatro::grain::LocalHandle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::persistence::Settled;
@@ -239,7 +239,7 @@
 //!     fn add(item: u32);
 //! }
 //!
-//! #[derive(Default, Clone, Serialize, Deserialize, Dispatch)]
+//! #[derive(Default, Clone, Serialize, Deserialize, LocalDispatch)]
 //! struct Order {
 //!     items: Vec<u32>,
 //!     // Saved with the items, so that a message handed over again adds nothing.
@@ -257,7 +257,7 @@
 //!     }
 //! }
 //!
-//! impl<C: Send> Handle<Add, C> for Order {
+//! impl<C> LocalHandle<Add, C> for Order {
 //!     async fn handle(&mut self, Add { item }: Add, _: &mut C) -> Result<(), NoReply> {
 //!         self.items.push(item);
 //!         Ok(())
@@ -384,12 +384,10 @@ use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::LocalOnSilo;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::OnSilo;
 use teatro::Pinned;
 use teatro::SiloOnly;
 use teatro::Virtual;
@@ -710,7 +708,7 @@ impl From<turso::Error> for DatabaseError {
 /// The [`DatabaseApi`] grain: a [`Pinned`] grain owning the one connection
 /// through which a silo reads and writes stored rows. A silo hosts it once,
 /// serving the key `()`. Every request runs as a write turn.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 pub struct Database {
     connection: Connection,
     statements: Statements,
@@ -958,22 +956,18 @@ impl Pinned for Database {}
 
 duplicate! {
     [
-        handle_trait maybe_send message method;
-        [LocalHandle] [] [LoadRow] [load];
-        [LocalHandle] [] [SaveRow] [save];
-        [LocalHandle] [] [ClearRow] [clear];
-        [LocalHandle] [] [ScanRows] [scan];
-        [Handle] [+ Send] [LoadRow] [load];
-        [Handle] [+ Send] [SaveRow] [save];
-        [Handle] [+ Send] [ClearRow] [clear];
-        [Handle] [+ Send] [ScanRows] [scan];
+        message method;
+        [LoadRow] [load];
+        [SaveRow] [save];
+        [ClearRow] [clear];
+        [ScanRows] [scan];
     ]
-    impl<C> handle_trait<message, C> for Database {
+    impl<C> LocalHandle<message, C> for Database {
         fn handle(
             &mut self,
             msg: message,
             _: &mut C,
-        ) -> impl Future<Output = Result<<message as Message>::Reply, DatabaseError>> maybe_send {
+        ) -> impl Future<Output = Result<<message as Message>::Reply, DatabaseError>> {
             self.method(msg)
         }
     }
@@ -1114,11 +1108,11 @@ impl<G: Virtual, D> teatro_silo::Stores<G> for TursoStore<D> {
 /// type `G` that the store grain of [`TursoStore::grain`] saved, one page of
 /// rows for each turn of the [`Database`] grain.
 ///
-/// Its context must implement [`LocalOnSilo`] or [`OnSilo`] for
+/// Its context must implement [`LocalOnSilo`] for
 /// [`DatabaseApi`] and [`ScanRows`]. A row whose value or key the codec cannot
 /// read is left out and traced as an error. The cursor is the encoded key of
 /// the last row read.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 pub struct ScanGrain<G, D> {
     shared: Arc<Shared<D>>,
     grain: PhantomData<fn() -> G>,
@@ -1183,35 +1177,28 @@ where
     }
 }
 
-duplicate! {
-    [
-        handle_trait on_silo_trait codec_trait maybe_send shared_bounds;
-        [LocalHandle] [LocalOnSilo] [Codec] [] [];
-        [Handle] [OnSilo] [Codec<Error: Send>] [+ Send] [+ Send + Sync];
-    ]
-    impl<G, D, C> handle_trait<Scan<G>, C> for ScanGrain<G, D>
-    where
-        G: Virtual maybe_send,
-        D: codec_trait + Decode<G> + Decode<KeyOf<G>> shared_bounds + 'static,
-        C: on_silo_trait<DatabaseApi, ScanRows> maybe_send,
-    {
-        fn handle(
-            &mut self,
-            scan: Scan<G>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<ScanPage<G::Interface>, Self::Error>> maybe_send {
-            let store = &*self;
-            async move {
-                let rows = ScanRows {
-                    interface: Fingerprint::interface::<G::Interface>(),
-                    after: scan.cursor().map(|cursor| cursor.as_bytes().to_vec()),
-                    limit: scan.limit(),
-                };
-                let scanned = on_silo_trait::<DatabaseApi, ScanRows>::call_on_silo(cx, &(), rows)
-                    .await
-                    .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
-                Ok(store.page(&scan, scanned))
-            }
+impl<G, D, C> LocalHandle<Scan<G>, C> for ScanGrain<G, D>
+where
+    G: Virtual,
+    D: Codec + Decode<G> + Decode<KeyOf<G>> + 'static,
+    C: LocalOnSilo<DatabaseApi, ScanRows>,
+{
+    fn handle(
+        &mut self,
+        scan: Scan<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<ScanPage<G::Interface>, Self::Error>> {
+        let store = &*self;
+        async move {
+            let rows = ScanRows {
+                interface: Fingerprint::interface::<G::Interface>(),
+                after: scan.cursor().map(|cursor| cursor.as_bytes().to_vec()),
+                limit: scan.limit(),
+            };
+            let scanned = LocalOnSilo::<DatabaseApi, ScanRows>::call_on_silo(cx, &(), rows)
+                .await
+                .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
+            Ok(store.page(&scan, scanned))
         }
     }
 }
@@ -1220,10 +1207,10 @@ duplicate! {
 /// silo serves every grain of type `G`.
 ///
 /// Its context must implement [`Activation`] for [`StoreApi<G>`], whose key
-/// is the id of the grain to load, save or clear, and [`LocalOnSilo`] or
-/// [`OnSilo`] for [`DatabaseApi`] and its messages, through which it reaches
+/// is the id of the grain to load, save or clear, and [`LocalOnSilo`]
+/// for [`DatabaseApi`] and its messages, through which it reaches
 /// the silo's [`Database`] grain. Every request runs as a write turn.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 pub struct StoreGrain<G, D> {
     shared: Arc<Shared<D>>,
     grain: PhantomData<fn() -> G>,
@@ -1275,81 +1262,74 @@ where
     }
 }
 
-duplicate! {
-    [
-        handle_trait on_silo_trait codec_trait maybe_send shared_bounds;
-        [LocalHandle] [LocalOnSilo] [Codec] [] [];
-        [Handle] [OnSilo] [Codec<Error: Send>] [+ Send] [+ Send + Sync];
-    ]
-    impl<G, D, C> handle_trait<Load<G>, C> for StoreGrain<G, D>
-    where
-        G: Virtual maybe_send,
-        D: codec_trait + Decode<G> + Encode<KeyOf<G>> shared_bounds + 'static,
-        C: Activation<Interface = StoreApi<G>> + on_silo_trait<DatabaseApi, LoadRow> maybe_send,
-    {
-        fn handle(
-            &mut self,
-            _: Load<G>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Option<(G, ETag)>, Self::Error>> maybe_send {
-            let store = &*self;
-            async move {
-                let row = store.row(cx)?;
-                let stored = on_silo_trait::<DatabaseApi, LoadRow>::call_on_silo(cx, &(), LoadRow(row))
-                    .await
-                    .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
-                store.decode(stored)
-            }
+impl<G, D, C> LocalHandle<Load<G>, C> for StoreGrain<G, D>
+where
+    G: Virtual,
+    D: Codec + Decode<G> + Encode<KeyOf<G>> + 'static,
+    C: Activation<Interface = StoreApi<G>> + LocalOnSilo<DatabaseApi, LoadRow>,
+{
+    fn handle(
+        &mut self,
+        _: Load<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Option<(G, ETag)>, Self::Error>> {
+        let store = &*self;
+        async move {
+            let row = store.row(cx)?;
+            let stored = LocalOnSilo::<DatabaseApi, LoadRow>::call_on_silo(cx, &(), LoadRow(row))
+                .await
+                .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
+            store.decode(stored)
         }
     }
+}
 
-    impl<G, D, C> handle_trait<Save<G>, C> for StoreGrain<G, D>
-    where
-        G: Virtual maybe_send,
-        D: codec_trait + Encode<G> + Decode<G> + Encode<KeyOf<G>> shared_bounds + 'static,
-        C: Activation<Interface = StoreApi<G>> + on_silo_trait<DatabaseApi, SaveRow> maybe_send,
-    {
-        fn handle(
-            &mut self,
-            Save { grain, expected }: Save<G>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Saved<G>, Self::Error>> maybe_send {
-            let store = &*self;
-            async move {
-                let row = store.row(cx)?;
-                let value = store.shared.encode(&grain)?;
-                let save = SaveRow {
-                    row,
-                    value,
-                    expected,
-                };
-                let outcome = on_silo_trait::<DatabaseApi, SaveRow>::call_on_silo(cx, &(), save)
-                    .await
-                    .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
-                Ok(Saved { grain, outcome })
-            }
+impl<G, D, C> LocalHandle<Save<G>, C> for StoreGrain<G, D>
+where
+    G: Virtual,
+    D: Codec + Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
+    C: Activation<Interface = StoreApi<G>> + LocalOnSilo<DatabaseApi, SaveRow>,
+{
+    fn handle(
+        &mut self,
+        Save { grain, expected }: Save<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Saved<G>, Self::Error>> {
+        let store = &*self;
+        async move {
+            let row = store.row(cx)?;
+            let value = store.shared.encode(&grain)?;
+            let save = SaveRow {
+                row,
+                value,
+                expected,
+            };
+            let outcome = LocalOnSilo::<DatabaseApi, SaveRow>::call_on_silo(cx, &(), save)
+                .await
+                .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
+            Ok(Saved { grain, outcome })
         }
     }
+}
 
-    impl<G, D, C> handle_trait<Clear<G>, C> for StoreGrain<G, D>
-    where
-        G: Virtual maybe_send,
-        D: codec_trait + Decode<G> + Encode<KeyOf<G>> shared_bounds + 'static,
-        C: Activation<Interface = StoreApi<G>> + on_silo_trait<DatabaseApi, ClearRow> maybe_send,
-    {
-        fn handle(
-            &mut self,
-            Clear { expected, .. }: Clear<G>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Result<(), Conflict>, Self::Error>> maybe_send {
-            let store = &*self;
-            async move {
-                let row = store.row(cx)?;
-                let clear = ClearRow { row, expected };
-                on_silo_trait::<DatabaseApi, ClearRow>::call_on_silo(cx, &(), clear)
-                    .await
-                    .map_err(|unanswered| StoreError::Database(unanswered.into()))
-            }
+impl<G, D, C> LocalHandle<Clear<G>, C> for StoreGrain<G, D>
+where
+    G: Virtual,
+    D: Codec + Decode<G> + Encode<KeyOf<G>> + 'static,
+    C: Activation<Interface = StoreApi<G>> + LocalOnSilo<DatabaseApi, ClearRow>,
+{
+    fn handle(
+        &mut self,
+        Clear { expected, .. }: Clear<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, Self::Error>> {
+        let store = &*self;
+        async move {
+            let row = store.row(cx)?;
+            let clear = ClearRow { row, expected };
+            LocalOnSilo::<DatabaseApi, ClearRow>::call_on_silo(cx, &(), clear)
+                .await
+                .map_err(|unanswered| StoreError::Database(unanswered.into()))
         }
     }
 }
