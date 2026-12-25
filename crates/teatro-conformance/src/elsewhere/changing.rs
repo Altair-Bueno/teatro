@@ -37,50 +37,6 @@ impl Grain for Stall {
 
 impl Virtual for Stall {}
 
-impl<B: Binding> LocalHandle<Stow, Cx<Depot<B>, StallApi>> for Stall {
-    fn handle(
-        &mut self,
-        Stow(item): Stow,
-        cx: &mut Cx<Depot<B>, StallApi>,
-    ) -> impl Future<Output = Result<u32, NoReply>> {
-        cx.silo().ran(*cx.id().key(), Ran::Stow(item));
-        ready(Ok(item))
-    }
-}
-
-impl<B: Binding> LocalHandle<Stowed, Cx<Depot<B>, StallApi>> for Stall {
-    fn handle(
-        &mut self,
-        Stowed(stowed): Stowed,
-        cx: &mut Cx<Depot<B>, StallApi>,
-    ) -> impl Future<Output = Result<(), NoReply>> {
-        cx.silo().ran(*cx.id().key(), Ran::Stowed(stowed));
-        ready(Ok(()))
-    }
-}
-
-impl<B: Binding> LocalHandle<Hurry, Cx<Depot<B>, StallApi>> for Stall {
-    fn handle(
-        &mut self,
-        Hurry(item): Hurry,
-        cx: &mut Cx<Depot<B>, StallApi>,
-    ) -> impl Future<Output = Result<(), NoReply>> {
-        cx.silo().ran(*cx.id().key(), Ran::Stow(item));
-        ready(Ok(()))
-    }
-}
-
-impl<B: Binding> LocalHandle<Occupy, Cx<Depot<B>, StallApi>> for Stall {
-    async fn handle(
-        &mut self,
-        Occupy: Occupy,
-        cx: &mut Cx<Depot<B>, StallApi>,
-    ) -> Result<(), NoReply> {
-        cx.silo().occupied().await;
-        Ok(())
-    }
-}
-
 /// Wait until the directory answers as `expected` for a grain that no silo
 /// holds.
 async fn answers<B: Binding + SpawnLocal + Clone>(

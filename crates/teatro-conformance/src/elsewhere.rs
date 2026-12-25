@@ -335,6 +335,25 @@ duplicate! {
 
     impl Pinned for Keeper {}
 
+    impl<B: Binding> LocalHandle<Arrived, Cx<Depot<B>, Api>> for Keeper {
+        fn handle(
+            &mut self,
+            Arrived(context, item): Arrived,
+            cx: &mut Cx<Depot<B>, Api>,
+        ) -> impl Future<Output = Result<(), NoReply>> {
+            cx.silo().ran(*cx.id().key(), Ran::Arrived(context, item));
+            ready(Ok(()))
+        }
+    }
+}
+
+duplicate! {
+    [
+        Keeper  Api;
+        [Shelf] [ShelfApi];
+        [Bin]   [BinApi];
+        [Stall] [StallApi];
+    ]
     impl<B: Binding> LocalHandle<Stow, Cx<Depot<B>, Api>> for Keeper {
         fn handle(
             &mut self,
@@ -353,17 +372,6 @@ duplicate! {
             cx: &mut Cx<Depot<B>, Api>,
         ) -> impl Future<Output = Result<(), NoReply>> {
             cx.silo().ran(*cx.id().key(), Ran::Stowed(stowed));
-            ready(Ok(()))
-        }
-    }
-
-    impl<B: Binding> LocalHandle<Arrived, Cx<Depot<B>, Api>> for Keeper {
-        fn handle(
-            &mut self,
-            Arrived(context, item): Arrived,
-            cx: &mut Cx<Depot<B>, Api>,
-        ) -> impl Future<Output = Result<(), NoReply>> {
-            cx.silo().ran(*cx.id().key(), Ran::Arrived(context, item));
             ready(Ok(()))
         }
     }
