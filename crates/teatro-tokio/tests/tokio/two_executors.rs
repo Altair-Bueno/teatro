@@ -88,9 +88,7 @@ use teatro_silo::Standalone;
 use teatro_silo::binding::Shared;
 use teatro_silo::local;
 use teatro_silo::part;
-use teatro_silo::part::MakesTask;
 use teatro_silo::part::Part;
-use teatro_silo::part::VirtualJob;
 use teatro_silo::shared;
 use teatro_silo::store::MemoryStores;
 use teatro_tokio::MemoryStore;
@@ -371,13 +369,8 @@ teatro_silo::routes!(Node {
     CruncherApi => crunchers,
 });
 
-/// The gauges have local handlers, so the silo sees that their tasks are
-/// `Send`.
-impl MakesTask<VirtualJob<Gauge, Self>, Shared> for Node {
-    fn task(job: VirtualJob<Gauge, Self>) -> SendTask {
-        Box::pin(job.run())
-    }
-}
+// The gauges have local handlers, so the silo sees that their tasks are `Send`.
+teatro_silo::tasks!(Node { virtual Gauge });
 
 /// What every sensor multiplies by.
 const SCALE: u32 = 3;

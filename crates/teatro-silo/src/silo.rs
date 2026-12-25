@@ -765,6 +765,124 @@ macro_rules! routes {
     };
 }
 
+/// Says how a silo of several threads makes the tasks of its grains, one word
+/// and one grain for each.
+///
+/// Write it beside [`routes!`](crate::routes) for a silo written by hand that
+/// hosts grains with the [parts](crate::part) for
+/// [`Shared`](crate::binding::Shared): it implements
+/// [`MakesTask`](crate::part::MakesTask) for each grain in the list.
+/// [`silo!`](crate::silo!) writes these implementations itself, and grains
+/// hosted with the functions of [`shared`](crate::shared) or
+/// [`local`](crate::local) need none, the engine's own among them. For a silo
+/// with generics, for the store of a [`part::Stored`](crate::part::Stored) and
+/// for parts on a silo of one thread, write the implementation by hand.
+///
+/// The word is `virtual`, `stateless`, `pinned` or `pool`, by how the grain is
+/// hosted. `cluster` stands before the [`Backend`](crate::cluster::Backend)
+/// that [`shared::join`](crate::shared::join) takes instead, as in
+/// `cluster NatsCluster<Postcard>`, for the grains that are its links and its
+/// directory.
+///
+/// ```
+/// # use teatro::grain::{Grain, LocalHandle};
+/// # use teatro::messaging::NoReply;
+/// # use teatro::placement::{Anywhere, Worker};
+/// # use teatro::system::SpawnApi;
+/// # use teatro_silo::Standalone;
+/// # use teatro_silo::binding::SendTask;
+/// # use teatro_silo::host::Host;
+/// # use teatro_silo::silo::{Silo, SiloConfig};
+/// # use teatro_tokio::Tokio;
+/// #
+/// # #[teatro::interface(name = "doc.hello", version = 1, key = u8, placement = Worker)]
+/// # pub trait HelloApi {
+/// #     fn greet();
+/// # }
+/// # #[derive(Default, teatro::LocalDispatch)]
+/// # pub struct Hello;
+/// # impl Grain for Hello { type Interface = HelloApi; type Error = NoReply; }
+/// # impl teatro::grain::Stateless for Hello {}
+/// # impl<C> LocalHandle<Greet, C> for Hello {
+/// #     async fn handle(&mut self, _: Greet, _: &mut C) -> Result<(), NoReply> { Ok(()) }
+/// # }
+/// # #[teatro::interface(name = "doc.sum", version = 1, key = u8, placement = Anywhere)]
+/// # pub trait SumApi {
+/// #     fn add(number: u32);
+/// # }
+/// # #[derive(teatro::LocalDispatch)]
+/// # pub struct Sum(u32);
+/// # impl Grain for Sum { type Interface = SumApi; type Error = NoReply; }
+/// # impl teatro::grain::Pinned for Sum {}
+/// # impl<C> LocalHandle<Add, C> for Sum {
+/// #     async fn handle(&mut self, Add { number }: Add, _: &mut C) -> Result<(), NoReply> {
+/// #         self.0 += number;
+/// #         Ok(())
+/// #     }
+/// # }
+/// struct Node {
+///     spawner: Host<SpawnApi<SendTask>, Self>,
+///     hello: Host<HelloApi, Self>,
+///     sum: Host<SumApi, Self>,
+/// #     binding: Tokio,
+/// #     config: SiloConfig,
+/// }
+/// #
+/// # impl Silo for Node {
+/// #     type Binding = Tokio;
+/// #     type Cluster = Standalone;
+/// #     fn binding(&self) -> &Tokio { &self.binding }
+/// #     fn config(&self) -> &SiloConfig { &self.config }
+/// # }
+///
+/// teatro_silo::routes!(Node {
+///     SpawnApi<SendTask> => spawner,
+///     HelloApi => hello,
+///     SumApi => sum,
+/// });
+///
+/// teatro_silo::tasks!(Node { stateless Hello, pinned Sum });
+/// ```
+#[macro_export]
+macro_rules! tasks {
+    (@entry virtual $silo:ty, $grain:ty) => {
+        $crate::tasks!(@make $silo, $crate::part::VirtualJob<$grain, $silo>);
+    };
+    (@entry stateless $silo:ty, $grain:ty) => {
+        $crate::tasks!(@make $silo, $crate::part::StatelessJob<$grain, $silo>);
+    };
+    (@entry pinned $silo:ty, $grain:ty) => {
+        $crate::tasks!(@make $silo, $crate::part::PinnedJob<$grain, $silo>);
+    };
+    (@entry pool $silo:ty, $grain:ty) => {
+        $crate::tasks!(@make $silo, $crate::part::PoolJob<$grain, $silo>);
+    };
+    (@entry cluster $silo:ty, $backend:ty) => {
+        $crate::tasks!(@make $silo, $crate::part::LinksJob<$backend, $silo>);
+        $crate::tasks!(@make $silo, $crate::part::DirectoryJob<$backend, $silo>);
+    };
+    (@entry $word:ident $silo:ty, $hosted:ty) => {
+        ::core::compile_error!(::core::concat!(
+            "`",
+            ::core::stringify!($word),
+            "` before `",
+            ::core::stringify!($hosted),
+            "` says nothing: write `virtual`, `stateless`, `pinned` or `pool` before a grain, ",
+            "or `cluster` before a backend",
+        ));
+    };
+    (@make $silo:ty, $job:ty) => {
+        impl $crate::part::MakesTask<$job, $crate::binding::Shared> for $silo {
+            fn task(job: $job) -> $crate::binding::SendTask {
+                $crate::reexport::Box::pin(job.run())
+            }
+        }
+    };
+    ($silo:ty { $($word:ident $hosted:ty),* $(,)? }) => {
+        $($crate::tasks!(@entry $word $silo, $hosted);)*
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use core::convert::Infallible;

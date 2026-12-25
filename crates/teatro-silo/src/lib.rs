@@ -118,6 +118,7 @@
 //! | To                                                         | Open                          |
 //! | ---------------------------------------------------------- | ----------------------------- |
 //! | declare a silo, call grains from outside, know what a send tells | [`silo`](mod@silo)      |
+//! | make the tasks of grains on a silo of several threads written by hand | [`tasks!`] |
 //! | host grains and set limits                                 | [`host`], [`local`], [`shared`] |
 //! | start and stop, and know what survives a drain or a crash  | [`lifecycle`]                 |
 //! | choose where grains are stored                             | [`store`]                     |

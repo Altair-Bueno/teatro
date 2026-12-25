@@ -122,7 +122,7 @@
 //! use teatro_silo::binding::{SendTask, Shared};
 //! use teatro_silo::host::{Host, HostConfig};
 //! use teatro_silo::lifecycle::Boot;
-//! use teatro_silo::part::{MakesTask, Part, Pinned, PinnedJob};
+//! use teatro_silo::part::{Part, Pinned};
 //! use teatro_silo::silo::{Silo, SiloConfig};
 //! use teatro_silo::{Standalone, shared};
 //! use teatro_tokio::Tokio;
@@ -151,9 +151,7 @@
 //!     sum: Host<SumApi, Self>,
 //! }
 //!
-//! impl MakesTask<PinnedJob<Sum, Self>, Shared> for Node {
-//!     fn task(job: PinnedJob<Sum, Self>) -> SendTask { Box::pin(job.run()) }
-//! }
+//! teatro_silo::tasks!(Node { pinned Sum });
 //!
 //! fn node(binding: Tokio, boot: &mut Boot<Node>) -> Node {
 //!     Node {
@@ -307,8 +305,9 @@ pub fn open<S: Silo, F: Flavor, G, P: Part<S, F, Grain = G>>(
 /// [`Local`](crate::binding::Local), whose task is a
 /// [`LocalTask`](crate::binding::LocalTask), anything will do.
 ///
-/// [`silo!`](crate::silo!) writes them. By hand, choose the job by how the
-/// grain is hosted:
+/// [`silo!`](crate::silo!) writes them, and [`tasks!`](crate::tasks) does for a
+/// silo of several threads written by hand. Without either, choose the job by
+/// how the grain is hosted:
 ///
 /// | Part                    | Job                                                            |
 /// | ----------------------- | -------------------------------------------------------------- |
