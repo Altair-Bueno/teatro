@@ -4168,16 +4168,13 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "stock-reservations"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "clap",
  "serde",
  "teatro",
  "teatro-postcard",
- "teatro-router",
  "teatro-silo",
  "teatro-test",
  "teatro-tokio",
- "teatro-tonic",
  "teatro-turso",
  "tokio",
  "tracing",

@@ -63,8 +63,8 @@ starts with `MISMATCH`.
    the runtime to fill in, and which is saved with the books, in the same write.
 2. [`src/main.rs`](src/main.rs), the program. The channel is three lines of the
    wiring: `through outbox:` in `routes!`, `shared::channel` and the grain that
-   holds its log. The rest of the setup is there because a channel encodes its
-   messages as for another silo, so even a silo that is alone needs a network.
+   holds its log. A channel keeps its messages encoded, so the silo also says
+   with which codec, in `Silo::codec` and as `Standalone<Postcard>`.
 3. [`tests/stock.rs`](tests/stock.rs), the grain's logic tested without a silo.
 
 ## Without the channel

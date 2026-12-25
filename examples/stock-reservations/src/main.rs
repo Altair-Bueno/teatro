@@ -6,7 +6,6 @@ extern crate alloc;
 
 use alloc::collections::BTreeSet;
 use core::error::Error;
-use core::net::Ipv4Addr;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::fs;
@@ -14,7 +13,6 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::Path;
 
-use bytes::Bytes;
 use clap::Parser;
 use stock_reservations::Books;
 use stock_reservations::INITIAL_UNITS;
@@ -28,29 +26,22 @@ use teatro::system::log::Lines;
 use teatro::system::log::LogApi;
 use teatro::system::spawn::SpawnApi;
 use teatro_postcard::Postcard;
-use teatro_router::beyond::Alone;
 use teatro_silo::binding::SendTask;
 use teatro_silo::channel::ChannelApi;
 use teatro_silo::channel::ReplayConfig;
-use teatro_silo::cluster::Cluster;
-use teatro_silo::cluster::ClusterConfig;
-use teatro_silo::cluster::Joining;
-use teatro_silo::cluster::Network;
+use teatro_silo::cluster::PeerOf;
+use teatro_silo::cluster::Standalone;
 use teatro_silo::host::Host;
 use teatro_silo::host::HostConfig;
 use teatro_silo::host::Stored;
 use teatro_silo::host::StoredConfig;
 use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
-use teatro_silo::seed::Domain;
 use teatro_silo::shared;
 use teatro_silo::silo::Client;
 use teatro_silo::silo::Silo;
 use teatro_silo::silo::SiloConfig;
 use teatro_tokio::Tokio;
-use teatro_tonic::Peer;
-use teatro_tonic::TonicConfig;
-use teatro_tonic::TonicLink;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
@@ -87,16 +78,6 @@ struct Args {
     crash_after: Option<usize>,
 }
 
-// A persistent channel encodes its messages as for another silo, so even a
-// silo that is alone needs to say how it would talk to others.
-enum Shop {}
-
-impl Cluster for Shop {
-    type Codec = Postcard;
-    type Buffer = Bytes;
-    type Peer = Peer;
-}
-
 struct Node {
     binding: Tokio,
     config: SiloConfig,
@@ -108,12 +89,11 @@ struct Node {
     // The persistent channel, and the log it keeps messages in.
     outbox: Host<ChannelApi<Self>, Self>,
     log: Host<LogApi, Self>,
-    network: Network<Self>,
 }
 
 impl Silo for Node {
     type Binding = Tokio;
-    type Cluster = Shop;
+    type Cluster = Standalone<Postcard>;
 
     fn binding(&self) -> &Tokio {
         &self.binding
@@ -123,12 +103,13 @@ impl Silo for Node {
         &self.config
     }
 
-    fn network(&self) -> Option<&Network<Self>> {
-        Some(&self.network)
+    // A persistent channel keeps its messages encoded.
+    fn codec(&self) -> Option<&Postcard> {
+        Some(&Postcard)
     }
 
     // Told of a message that the channel cannot deliver.
-    fn undelivered(&'static self, lost: &Undeliverable<Peer>) {
+    fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
         error!(?lost, "undelivered");
     }
 }
@@ -164,26 +145,9 @@ async fn main() -> Result<(), Failure> {
     let database = Database::open(&format!("{DATA}/stock.db"), &DatabaseConfig::default()).await?;
     let log = MessageLog::open(&format!("{DATA}/log.db"), &LogConfig::default()).await?;
     let store = TursoStore::new(Postcard, &TursoConfig::default());
-    let seed = teatro_tokio::seed()?;
-    // Nobody connects to this silo: the address is never used.
-    let me = Peer {
-        endpoint: "http://localhost".to_owned(),
-        incarnation: seed.mix(Domain::Incarnation, &[]),
-    };
-    // The address of the server is a required setting, though none is started.
-    let settings = TonicConfig::builder().bind((Ipv4Addr::LOCALHOST, 0).into());
-    let links = TonicLink::new(me.clone(), &settings.build());
 
     let mut boot = Boot::new();
     let config = HostConfig::default;
-    let joining = Joining {
-        me,
-        codec: Postcard,
-        seed,
-        config: ClusterConfig::default(),
-        links: shared::pin_all(&mut boot, config(), links),
-        directory: shared::pin_all(&mut boot, config(), Alone::new()),
-    };
     let replay = ReplayConfig::builder().entries(ORDERS_PER_ATTEMPT);
     // A silo lives as long as the program, so it is leaked on purpose.
     let node: &'static Node = Box::leak(Box::new(Node {
@@ -194,7 +158,6 @@ async fn main() -> Result<(), Failure> {
         database: shared::pin_all(&mut boot, config(), database),
         outbox: shared::channel(&mut boot, replay.build()),
         log: shared::pin_all(&mut boot, config(), log),
-        network: shared::network(&mut boot, joining),
     }));
     let running = boot.start(node)?;
     let client = Client::new(node);
