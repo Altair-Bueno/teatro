@@ -224,25 +224,15 @@ impl<B: Binding + SpawnLocal + Clone> Parting<B> {
             (end, binding.now().saturating_sub(began))
         };
         let mut asked = Vec::new();
-        let answering = async {
-            while let Some((by, answer)) = B::Channels::recv(&mut seeking).await {
-                asked.push(by);
-                // On a paused clock, silos that ask without a rest would
-                // never let the scenario end.
-                assert!(asked.len() < 10_000, "the silos ask without a rest");
-                let _asker_gone = B::Channels::try_send(&answer, locate(by));
-            }
+        let noting = |by| {
+            asked.push(by);
+            // On a paused clock, silos that ask without a rest would never
+            // let the scenario end.
+            assert!(asked.len() < 10_000, "the silos ask without a rest");
+            locate(by)
         };
         let work = join(join_all(drains), join(sending, ending));
-        let ended = match select(
-            pin!(ended_within(&binding, PATIENCE, work)),
-            pin!(answering),
-        )
-        .await
-        {
-            Either::Left((ended, _)) => ended,
-            Either::Right(_) => None,
-        };
+        let ended = answering(&binding, PATIENCE, &mut seeking, noting, work).await;
         assert!(ended.is_some(), "{sent:?}: the scenario waited in vain");
         let Some((drained, (told, (end, after)))) = ended else {
             unreachable!("asserted above");
@@ -421,20 +411,10 @@ pub async fn drains_wait_for_calls_sent_on_until_a_silo_took_them<H: Harness>(bi
         assert!(<H::Binding as Binding>::Channels::try_send(&real, again).is_ok());
         assert_eq!(drain.await, Drained::default());
     };
-    let mut answers = in_turn(&[TWO], Located::At(LATER));
-    let answering = async {
-        while let Some((by, answer)) = <H::Binding as Binding>::Channels::recv(&mut seeking).await {
-            let _asker_gone = <H::Binding as Binding>::Channels::try_send(&answer, answers(by));
-        }
-    };
-    let both = async {
-        matches!(
-            select(pin!(join(calling, draining)), pin!(answering)).await,
-            Either::Left(_)
-        )
-    };
-    let ended = ended_within(&binding, PATIENCE, both).await;
-    assert_eq!(ended, Some(true), "the scenario waited in vain");
+    let answers = in_turn(&[TWO], Located::At(LATER));
+    let work = join(calling, draining);
+    let ended = answering(&binding, PATIENCE, &mut seeking, answers, work).await;
+    assert!(ended.is_some(), "the scenario waited in vain");
     assert_eq!(yard.turn().await, (LATER, ASTRAY, Ran::Stow(ITEM)));
     assert!(yard.stays_quiet().await, "it ran twice");
 }

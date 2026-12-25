@@ -9,12 +9,15 @@ use core::future::Future;
 use core::future::pending;
 use core::future::ready;
 use core::mem;
+use core::pin::pin;
 use core::time::Duration;
 
 use duplicate::duplicate;
 use futures_util::FutureExt as _;
+use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
+use futures_util::future::select;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
@@ -1145,6 +1148,26 @@ async fn heard<B: Binding, T: 'static>(binding: &B, receiver: &mut Receiver<B, T
         unreachable!("asserted above");
     };
     next
+}
+
+/// What `work` gives within `most`, while `locate` answers each silo that asks
+/// where a grain lives.
+async fn answering<B: Binding, F: Future>(
+    binding: &B,
+    most: Duration,
+    seeking: &mut Receiver<B, Seeking<B>>,
+    mut locate: impl FnMut(KitPeer) -> Located<KitPeer>,
+    work: F,
+) -> Option<F::Output> {
+    let answers = async {
+        while let Some((by, answer)) = B::Channels::recv(seeking).await {
+            let _asker_gone = B::Channels::try_send(&answer, locate(by));
+        }
+    };
+    match select(pin!(ended_within(binding, most, work)), pin!(answers)).await {
+        Either::Left((ended, _)) => ended,
+        Either::Right(_) => None,
+    }
 }
 
 /// Hand every frame arriving on `frames` to `silo`, each in a task of its

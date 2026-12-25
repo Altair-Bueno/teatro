@@ -7,36 +7,7 @@ use core::pin::pin;
 use futures_util::future::Either;
 use futures_util::future::select;
 
-use super::ASTRAY;
-use super::Binding;
-use super::CallError;
-use super::Capacity;
-use super::Channels as _;
-use super::Client;
-use super::Depot;
-use super::DrainConfig;
-use super::Drained;
-use super::Future;
-use super::GrainId;
-use super::HERE;
-use super::Harness;
-use super::KioskApi;
-use super::Kiosks;
-use super::Located;
-use super::NONE;
-use super::ONE;
-use super::Occupy;
-use super::PATIENCE;
-use super::Ran;
-use super::Relief;
-use super::SpawnLocal;
-use super::StallApi;
-use super::Stow;
-use super::TWO;
-use super::Yard;
-use super::ended_within;
-use super::heard;
-use super::join;
+use super::*;
 
 /// What is sent to the grain.
 const ITEM: u32 = 7;
@@ -116,22 +87,9 @@ async fn runs_where_it_arrives<B: Binding + SpawnLocal + Clone>(mut yard: Yard<B
             Either::Right((loss, _)) => Err(loss),
         }
     };
-    let answering = async {
-        while let Some((by, answer)) = B::Channels::recv(&mut seeking).await {
-            let named = if by == ONE { TWO } else { ONE };
-            let _asker_gone = B::Channels::try_send(&answer, Located::At(named));
-        }
-    };
+    let other = |by: KitPeer| Located::At(if by == ONE { TWO } else { ONE });
     let work = join(sending, ending);
-    let ended = match select(
-        pin!(ended_within(&binding, PATIENCE * 2, work)),
-        pin!(answering),
-    )
-    .await
-    {
-        Either::Left((ended, _)) => ended,
-        Either::Right(_) => None,
-    };
+    let ended = answering(&binding, PATIENCE * 2, &mut seeking, other, work).await;
     let ran = Ok(Some((TWO, ASTRAY, Ran::Stow(ITEM))));
     let told = matches!(sent, Sent::Call | Sent::PeerCall).then_some(Ok(ITEM));
     let expected = ((Drained::default(), told), ran);
