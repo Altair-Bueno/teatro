@@ -260,7 +260,7 @@ async fn the_context_follows_a_refresh_and_a_renewed_authentication() {
     assert_eq!(told(&mut contexts), (STS, Vouched::Nobody, 1));
 
     let everyone = Reauthenticate::Everyone;
-    let done = reauthenticate::<Plant, _>(border.silo, &border.silo.router, everyone).await;
+    let done = reauthenticate::<Plant, _>(&border.silo, &border.silo.router, everyone).await;
     assert_eq!(done, Ok(()));
     assert_eq!(
         get(&border, "s", Some(by_bus())).await,
@@ -368,7 +368,7 @@ async fn a_policy_reads_the_names_of_a_call_a_send_and_a_published_topic() {
         .send::<CounterApi, Add, _>(Postcard)
         .publish::<Notes, _>(Postcard);
     let mut boot = Boot::new();
-    let silo: &'static Noting = Box::leak(Box::new(Noting {
+    let silo = Noting {
         binding: Timed::running(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, config()),
@@ -377,8 +377,9 @@ async fn a_policy_reads_the_names_of_a_call_a_send_and_a_published_topic() {
         authenticate: shared::pin_all(&mut boot, config(), Fronted),
         authorize: shared::pin_all(&mut boot, config(), ByNames(asked)),
         sessions: pin_sessions::<Plant, _>(&mut boot, config(), router, &Arc::new(exports)),
-    }));
-    let _running = boot.start(silo).unwrap();
+    };
+    let running = boot.start(silo).unwrap();
+    let silo = &running.handle();
     let session = SessionKey(b"s".to_vec());
     let shard = shard_of(&session, router.session_shards);
     let publish = Publish::<Notes>(5);

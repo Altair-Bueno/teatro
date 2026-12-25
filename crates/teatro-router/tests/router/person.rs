@@ -149,7 +149,7 @@ impl Bus {
     }
 
     async fn reauthenticate(&self) {
-        let silo = self.border.silo;
+        let silo = &self.border.silo;
         let everyone = Reauthenticate::Everyone;
         let told = reauthenticate::<Plant, _>(silo, &silo.router, everyone).await;
         assert_eq!(told, Ok(()));

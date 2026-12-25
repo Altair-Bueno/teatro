@@ -41,6 +41,7 @@ use teatro_router::beyond::Routes;
 use teatro_router::beyond::RoutesApi;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Seed;
@@ -207,7 +208,7 @@ macro_rules! scenarios {
                 RoutesApi<Peer> => table,
             });
 
-            fn start(host: impl FnOnce(&mut Boot<Node>) -> Host<Dir, Node>) -> &'static Node {
+            fn start(host: impl FnOnce(&mut Boot<Node>) -> Host<Dir, Node>) -> Held<Node> {
                 start_with(host, |boot| {
                     let table = RouteTable::new(first_routes());
                     $flavour::pin_all(boot, HostConfig::default(), table)
@@ -217,21 +218,21 @@ macro_rules! scenarios {
             fn start_with(
                 directory: impl FnOnce(&mut Boot<Node>) -> Host<Dir, Node>,
                 table: impl FnOnce(&mut Boot<Node>) -> Host<RoutesApi<Peer>, Node>,
-            ) -> &'static Node {
+            ) -> Held<Node> {
                 let mut boot = Boot::new();
                 let directory = directory(&mut boot);
                 let table = table(&mut boot);
-                let silo: &'static Node = Box::leak(Box::new(Node {
+                let silo = Node {
                     binding: <$binding>::current().unwrap(),
                     config: SiloConfig::default(),
                     directory,
                     table,
-                }));
-                let _running = boot.start(silo).unwrap();
-                silo
+                };
+                let running = boot.start(silo).unwrap();
+                running.handle()
             }
 
-            async fn ask<M>(silo: &'static Node, msg: M) -> Result<M::Reply, NoReply>
+            async fn ask<M>(silo: &Held<Node>, msg: M) -> Result<M::Reply, NoReply>
             where
                 M: Message<Reply: Send> + Send,
                 Dir: teatro::Receives<M>,
@@ -244,7 +245,7 @@ macro_rules! scenarios {
                 asked.reply().await.map_err(NoReply::from)
             }
 
-            async fn replace(silo: &'static Node, routes: Routes<Peer>) {
+            async fn replace(silo: &Held<Node>, routes: Routes<Peer>) {
                 let table = GrainId::<RoutesApi<Peer>>::new(());
                 let client = Client::new(silo);
                 let sent = client.$request(&table, ReplaceRoutes(routes));
@@ -259,17 +260,17 @@ macro_rules! scenarios {
                     $flavour::pin_all(boot, HostConfig::default(), routed(Domain(told)))
                 });
                 let scenario = async {
-                    let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
+                    let claimed = ask(&silo, claim::<DeviceApi>(7)).await.unwrap();
                     assert_eq!(claimed, Err(Claimed(KEYED)));
                     let routes = Routes::new().key::<DeviceApi>([7], SECOND, []);
-                    replace(silo, routes).await;
-                    let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
+                    replace(&silo, routes).await;
+                    let claimed = ask(&silo, claim::<DeviceApi>(7)).await.unwrap();
                     assert_eq!(claimed, Err(Claimed(SECOND)));
-                    assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Located::At(SECOND)));
+                    assert_eq!(ask(&silo, locate::<DeviceApi>(7)).await, Ok(Located::At(SECOND)));
                     // No route is left of the first table.
-                    assert_eq!(ask(silo, locate::<OtherApi>(7)).await, Ok(Located::At(HOLDER)));
-                    replace(silo, Routes::new()).await;
-                    let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
+                    assert_eq!(ask(&silo, locate::<OtherApi>(7)).await, Ok(Located::At(HOLDER)));
+                    replace(&silo, Routes::new()).await;
+                    let claimed = ask(&silo, claim::<DeviceApi>(7)).await.unwrap();
                     assert_eq!(claimed, Err(Claimed(HOLDER)));
                 };
                 silo.binding.drive(scenario).await;
@@ -285,8 +286,8 @@ macro_rules! scenarios {
                 let scenario = async {
                     // Whether the table has a route for it is not known.
                     for key in [7, 8] {
-                        assert_eq!(ask(silo, claim::<OtherApi>(key)).await, Err(NoReply));
-                        assert_eq!(ask(silo, locate::<OtherApi>(key)).await, Err(NoReply));
+                        assert_eq!(ask(&silo, claim::<OtherApi>(key)).await, Err(NoReply));
+                        assert_eq!(ask(&silo, locate::<OtherApi>(key)).await, Err(NoReply));
                     }
                     assert!(asked.try_recv().is_err(), "the domain was asked");
                 };
@@ -301,20 +302,20 @@ macro_rules! scenarios {
                 });
                 let scenario = async {
                     for _ in 0..3 {
-                        assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Located::At(KEYED)));
-                        let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
+                        assert_eq!(ask(&silo, locate::<DeviceApi>(7)).await, Ok(Located::At(KEYED)));
+                        let claimed = ask(&silo, claim::<DeviceApi>(7)).await.unwrap();
                         assert_eq!(claimed, Err(Claimed(KEYED)));
                         tokio::time::advance(Duration::from_secs(1)).await;
                     }
-                    assert_eq!(ask(silo, locate::<OtherApi>(7)).await, Ok(Located::At(KEYED)));
+                    assert_eq!(ask(&silo, locate::<OtherApi>(7)).await, Ok(Located::At(KEYED)));
                     assert!(asked.try_recv().is_err(), "the domain heard of a route");
 
-                    assert_eq!(ask(silo, locate::<OtherApi>(8)).await, Ok(Located::At(HOLDER)));
-                    let claimed = ask(silo, claim::<OtherApi>(8)).await.unwrap();
+                    assert_eq!(ask(&silo, locate::<OtherApi>(8)).await, Ok(Located::At(HOLDER)));
+                    let claimed = ask(&silo, claim::<OtherApi>(8)).await.unwrap();
                     assert_eq!(claimed, Err(Claimed(HOLDER)));
                     let (interface, lease) =
                         (Fingerprint::interface::<DeviceApi>(), Duration::from_secs(1));
-                    assert_eq!(ask(silo, Renew { lease }).await, Ok(Err(Superseded)));
+                    assert_eq!(ask(&silo, Renew { lease }).await, Ok(Err(Superseded)));
                     let advertise = Advertise {
                         interface,
                         version: 1,
@@ -322,14 +323,14 @@ macro_rules! scenarios {
                         hosting: Hosting::Open,
                         sharing: Sharing::One,
                     };
-                    assert_eq!(ask(silo, advertise).await, Ok(()));
+                    assert_eq!(ask(&silo, advertise).await, Ok(()));
                     let release = Release {
                         interface,
                         key: vec![7],
                         number: ClaimNumber(1),
                     };
-                    assert_eq!(ask(silo, release).await, Ok(()));
-                    assert_eq!(ask(silo, Leave).await, Ok(()));
+                    assert_eq!(ask(&silo, release).await, Ok(()));
+                    assert_eq!(ask(&silo, Leave).await, Ok(()));
                     let mut heard = Vec::new();
                     while let Ok(name) = asked.try_recv() {
                         heard.push(name);
@@ -360,11 +361,11 @@ macro_rules! scenarios {
                 let scenario = async {
                     let (mut located, mut claimed) = (HashSet::new(), HashSet::new());
                     for _ in 0..64 {
-                        let Ok(Located::At(border)) = ask(silo, locate::<DeviceApi>(8)).await else {
+                        let Ok(Located::At(border)) = ask(&silo, locate::<DeviceApi>(8)).await else {
                             panic!("the border stands in for the directory");
                         };
                         located.insert(border);
-                        let held = ask(silo, claim::<DeviceApi>(8)).await.unwrap();
+                        let held = ask(&silo, claim::<DeviceApi>(8)).await.unwrap();
                         claimed.insert(held.unwrap_err().0);
                         tokio::time::advance(Duration::from_secs(6)).await;
                     }
@@ -379,12 +380,12 @@ macro_rules! scenarios {
                 let silo = start(|boot| $flavour::pin_all(boot, HostConfig::default(), Alone::new()));
                 let scenario = async {
                     let lease = Duration::from_secs(1);
-                    assert_eq!(ask(silo, Renew { lease }).await, Ok(Ok(Term::OPENING)));
-                    assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Located::Nowhere));
-                    assert_eq!(ask(silo, claim::<DeviceApi>(7)).await.unwrap(), Ok(()));
-                    assert_eq!(ask(silo, Leave).await, Ok(()));
-                    assert_eq!(ask(silo, Renew { lease }).await, Err(NoReply));
-                    assert!(ask(silo, claim::<DeviceApi>(7)).await.is_err());
+                    assert_eq!(ask(&silo, Renew { lease }).await, Ok(Ok(Term::OPENING)));
+                    assert_eq!(ask(&silo, locate::<DeviceApi>(7)).await, Ok(Located::Nowhere));
+                    assert_eq!(ask(&silo, claim::<DeviceApi>(7)).await.unwrap(), Ok(()));
+                    assert_eq!(ask(&silo, Leave).await, Ok(()));
+                    assert_eq!(ask(&silo, Renew { lease }).await, Err(NoReply));
+                    assert!(ask(&silo, claim::<DeviceApi>(7)).await.is_err());
                 };
                 silo.binding.drive(scenario).await;
             }

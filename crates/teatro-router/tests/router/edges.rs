@@ -115,6 +115,7 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -424,8 +425,8 @@ impl Silo for Edge {
         Some(&self.network)
     }
 
-    fn undelivered(&'static self, lost_frame: &Undeliverable<Peer>) {
-        let _test_gone = self.lost.send(lost_frame.clone());
+    fn undelivered(silo: &Held<Self>, lost_frame: &Undeliverable<Peer>) {
+        let _test_gone = silo.lost.send(lost_frame.clone());
     }
 }
 
@@ -562,7 +563,7 @@ fn reporting(timeout: Duration) -> SiloConfig {
 
 /// A started edge.
 struct StartedEdge {
-    silo: &'static Edge,
+    silo: Held<Edge>,
     running: Running<Edge>,
     served: Served,
     told: mpsc::UnboundedReceiver<Told>,
@@ -651,7 +652,7 @@ impl StartedEdge {
             telling,
             gate: gated,
         };
-        let silo: &'static Edge = Box::leak(Box::new(Edge {
+        let silo = Edge {
             binding: binding.clone(),
             config: reporting(DEADLINE),
             spawner: local::spawner(&mut boot, config()),
@@ -676,12 +677,13 @@ impl StartedEdge {
             table: local::pin_all(&mut boot, config(), RouteTable::new(routes)),
             lost,
             network: local::network(&mut boot, joining),
-        }));
+        };
         let running = boot.start(silo).unwrap();
+        let silo = running.handle();
         let (stop, stopped) = oneshot::channel();
         let ended = binding.spawn_local(serve_local(
             listener,
-            silo,
+            silo.clone(),
             OutsideConfig::default(),
             async {
                 let _stopped = stopped.await;
@@ -700,13 +702,13 @@ impl StartedEdge {
     /// Hand `frame` to the border, as a peer with `credentials`, and hear
     /// what became of it.
     async fn submit(&self, credentials: Credentials, frame: OutsideFrame) -> Option<Answer> {
-        recv(arrive(self.silo, credentials, frame).await).await
+        recv(arrive(&self.silo, credentials, frame).await).await
     }
 
     /// Have the border's authenticator know its peers by `table`.
     async fn knowing(&self, table: AttributeTable<Plant>) {
         let to = GrainId::<AttributesApi<Plant>>::new(());
-        let client = Client::new(self.silo);
+        let client = Client::new(&self.silo);
         let replaced = client.request_local(&to, ReplaceAttributes { table });
         assert_eq!(replaced.await.ok().unwrap().reply().await, Ok(()));
     }
@@ -719,7 +721,7 @@ impl StartedEdge {
         M: teatro::runtime::Crosses<J>,
         Edge: teatro_silo::Route<J>,
     {
-        let client = Client::new(self.silo);
+        let client = Client::new(&self.silo);
         let called = client.request_local(&GrainId::<J>::new(key), msg);
         match called.await {
             Ok(awaiting) => awaiting.reply().await,
@@ -731,7 +733,7 @@ impl StartedEdge {
 /// Hand `frame` to the border of `silo`, and hand back where its answer
 /// comes.
 async fn arrive(
-    silo: &'static Edge,
+    silo: &Held<Edge>,
     credentials: Credentials,
     frame: OutsideFrame,
 ) -> <TokioChannels as teatro_silo::Channels>::Receiver<Answer> {
@@ -926,8 +928,8 @@ impl Silo for Cloud {
         Some(&self.network)
     }
 
-    fn undelivered(&'static self, lost_frame: &Undeliverable<Peer>) {
-        let _test_gone = self.lost.send(lost_frame.clone());
+    fn undelivered(silo: &Held<Self>, lost_frame: &Undeliverable<Peer>) {
+        let _test_gone = silo.lost.send(lost_frame.clone());
     }
 }
 
@@ -974,7 +976,7 @@ enum Twins {
 
 /// A started cloud.
 struct StartedCloud {
-    silo: &'static Cloud,
+    silo: Held<Cloud>,
     served: Served,
     told: mpsc::UnboundedReceiver<Told>,
     losses: mpsc::UnboundedReceiver<Undeliverable<Peer>>,
@@ -1041,7 +1043,7 @@ impl StartedCloud {
             .call::<DeviceApi, Set, _>(Postcard)
             .send::<DeviceApi, Set, _>(Postcard);
         let sharding = RouterConfig::default();
-        let silo: &'static Cloud = Box::leak(Box::new(Cloud {
+        let silo = Cloud {
             binding: Tokio::current().unwrap(),
             config: reporting(timeout),
             spawner: shared::spawner(&mut boot, config()),
@@ -1062,13 +1064,19 @@ impl StartedCloud {
             telling,
             lost,
             network: shared::network(&mut boot, joining),
-        }));
-        let _running = boot.start(silo).unwrap();
+        };
+        let running = boot.start(silo).unwrap();
+        let silo = running.handle();
         let (stop, stopped) = oneshot::channel();
-        let serving =
-            serve::<Plant, _>(listener, silo, sharding, OutsideConfig::default(), async {
+        let serving = serve::<Plant, _>(
+            listener,
+            silo.clone(),
+            sharding,
+            OutsideConfig::default(),
+            async {
                 let _stopped = stopped.await;
-            });
+            },
+        );
         Self {
             silo,
             served: Served {
@@ -1083,7 +1091,7 @@ impl StartedCloud {
     /// Replace the routes of the cloud, as its operator's code would.
     async fn replace(&self, routes: Routes<Peer>) {
         let table = GrainId::<RoutesApi<Peer>>::new(());
-        let client = Client::new(self.silo);
+        let client = Client::new(&self.silo);
         let sent = client.request(&table, ReplaceRoutes(routes));
         let replaced = sent.await.ok().unwrap();
         assert_eq!(replaced.reply().await, Ok(()));
@@ -1101,7 +1109,7 @@ impl StartedCloud {
         M: teatro::runtime::Crosses<J>,
         Cloud: teatro_silo::Route<J>,
     {
-        let client = Client::new(self.silo);
+        let client = Client::new(&self.silo);
         async move {
             let called = client.request_local(&GrainId::<J>::new(key), msg);
             match called.await {
@@ -1147,7 +1155,7 @@ async fn a_cloud_calls_sends_and_hears_a_device_of_an_edge() {
         assert_eq!(next(&mut edge.told).await, Told::Set(7, 1));
 
         let device = GrainId::<DeviceApi>::new(7);
-        let client = Client::new(cloud.silo);
+        let client = Client::new(&cloud.silo);
         let sent = client.post_local(&device, Set { target: 2 });
         assert!(sent.await.is_ok());
         assert_eq!(next(&mut edge.told).await, Told::Set(7, 2));
@@ -1175,7 +1183,7 @@ async fn an_edge_refuses_what_it_does_not_export_and_a_grain_hears_it() {
         );
         let device = GrainId::<DeviceApi>::new(7);
         assert!(
-            Client::new(cloud.silo)
+            Client::new(&cloud.silo)
                 .post_local(&device, Hold)
                 .await
                 .is_ok()
@@ -1360,7 +1368,7 @@ async fn a_message_does_not_go_round_between_two_domains_that_route_it_to_each_o
             );
 
             let to = GrainId::<DeviceApi>::new(7);
-            let client = Client::new(cloud.silo);
+            let client = Client::new(&cloud.silo);
             let sent = client.post_local(&to, Set { target: 2 });
             assert!(sent.await.is_ok());
             assert_eq!(next(&mut cloud.losses).await.loss, Loss::Refused);
@@ -1525,7 +1533,7 @@ async fn a_one_way_message_an_edge_took_expires_behind_a_turn() {
             let mut edge = StartedEdge::start(&binding, edge, 70, ROOM, &address);
             let known = certificate(CLOUD);
             let asked = asking(Kind::Call(1), &Hold);
-            let held = arrive(edge.silo, verified(known.clone()), asked).await;
+            let held = arrive(&edge.silo, verified(known.clone()), asked).await;
             assert_eq!(next(&mut edge.told).await, Told::Holding(7));
             let nudge = asking(Kind::Send, &Nudge { target: 1 });
             let set = asking(Kind::Send, &Set { target: 2 });
@@ -1728,14 +1736,14 @@ async fn an_edge_refuses_when_a_plug_fails() {
         )
     };
     guarded(ROOM, plugs, async |mut edge: StartedEdge| {
-        let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+        let answered = arrive(&edge.silo, cloud_peer(), setting()).await;
         drop(next(&mut asked_who).await);
         assert_eq!(
             recv(answered).await,
             Some(refused(Refusal::Unauthenticated))
         );
 
-        let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+        let answered = arrive(&edge.silo, cloud_peer(), setting()).await;
         let who = next(&mut asked_who).await;
         who.send(Ok(cloud_subject(None))).unwrap();
         drop(next(&mut asked_what).await);
@@ -1846,7 +1854,7 @@ async fn an_edge_asks_about_each_frame_with_its_key_and_wire_names() {
             ),
         ];
         for (decision, refusal) in decisions {
-            let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+            let answered = arrive(&edge.silo, cloud_peer(), setting()).await;
             let (question, answer) = next(&mut asked).await;
             assert_eq!(question.resource.key, Some(encoded(&7_u32)));
             assert_eq!(question.resource.interface_name, DeviceApi::NAME);
@@ -1882,7 +1890,7 @@ async fn an_edge_keeps_no_permit() {
             (Decision::Deny, refused(Refusal::Denied)),
         ];
         for (decision, expected) in decisions {
-            let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+            let answered = arrive(&edge.silo, cloud_peer(), setting()).await;
             let (_, answer) = next(&mut asked).await;
             answer.send(decision).unwrap();
             assert_eq!(recv(answered).await, Some(expected));
@@ -1908,7 +1916,7 @@ async fn an_edge_tells_the_authoriser_how_the_peer_proved_who_it_is() {
             vouched: Vouched::Nobody,
             ..cloud_peer()
         };
-        let answered = arrive(edge.silo, bearer, setting()).await;
+        let answered = arrive(&edge.silo, bearer, setting()).await;
         let (question, answer) = next(&mut asked).await;
         assert_eq!(
             question.context,
@@ -1933,7 +1941,7 @@ async fn an_edge_refuses_a_subject_with_no_time_left() {
         (who, permitting_the_cloud(boot))
     };
     guarded(ROOM, plugs, async |mut edge: StartedEdge| {
-        let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+        let answered = arrive(&edge.silo, cloud_peer(), setting()).await;
         let answer = next(&mut asked).await;
         answer
             .send(Ok(cloud_subject(Some(Duration::ZERO))))
@@ -2004,7 +2012,7 @@ async fn a_frame_that_waits_for_a_plug_holds_its_place() {
         (who, permitting_the_cloud(boot))
     };
     guarded(Capacity::ONE, plugs, async |edge: StartedEdge| {
-        let first = arrive(edge.silo, cloud_peer(), setting()).await;
+        let first = arrive(&edge.silo, cloud_peer(), setting()).await;
         let answer = next(&mut asked).await;
         let second = edge.submit(cloud_peer(), setting()).await;
         assert_eq!(second, Some(refused(Refusal::Busy)));
@@ -2025,7 +2033,7 @@ async fn a_drain_waits_for_a_frame_whose_plug_is_asked() {
         (by_certificate(boot), what)
     };
     guarded_over(Wired::Virtual, ROOM, plugs, async |edge: StartedEdge| {
-        let silo = edge.silo;
+        let silo = &edge.silo;
         let first = arrive(silo, cloud_peer(), setting()).await;
         let (_, answer) = next(&mut asked).await;
         let mut drain = pin!(edge.running.drain(DrainConfig::default()));

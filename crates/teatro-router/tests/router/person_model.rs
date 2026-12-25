@@ -648,7 +648,7 @@ impl Replay {
             return false;
         }
         self.happened.push(event);
-        let silo = self.bus.border.silo;
+        let silo = &self.bus.border.silo;
         match event {
             Event::Post { interactive } => {
                 let frame = call(key_of(self.answered.len()), &Hold);

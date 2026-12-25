@@ -211,9 +211,9 @@ type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, K
 /// on the member, which hosts them.
 fn node(
     me: KitPeer,
-    shared_with: Option<&'static Node>,
+    shared_with: Option<&Node>,
     peers: Vec<(KitPeer, Frames)>,
-) -> (&'static Node, Boot<Node>) {
+) -> (Node, Boot<Node>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let border = me == BORDER;
@@ -250,7 +250,7 @@ fn node(
         directory,
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Node = Box::leak(Box::new(Node {
+    let silo = Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
@@ -263,7 +263,7 @@ fn node(
         authorize,
         sessions,
         network: Some(network),
-    }));
+    };
     (silo, boot)
 }
 
@@ -273,14 +273,15 @@ type Tapped = (KitPeer, Kind, Option<KitPeer>);
 
 /// Deliver every frame arriving on `frames` to `silo`, telling `tap` of
 /// each.
-fn read(silo: &'static Node, mut frames: Inbox, tap: mpsc::UnboundedSender<Tapped>) {
+fn read(silo: Client<Node>, mut frames: Inbox, tap: mpsc::UnboundedSender<Tapped>) {
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
             let _test_gone = tap.send((from, frame.header.kind, frame.peer));
+            let silo = silo.clone();
             tokio::spawn(async move {
-                let taken = Client::new(silo).receive(from, frame).await;
+                let taken = silo.receive(from, frame).await;
                 let _sender_gone = TokioChannels::try_send(&receipt, taken.map(|()| None));
             });
         }
@@ -310,7 +311,7 @@ async fn advertised(client: &Client<Node>) -> bool {
 }
 
 /// What a peer outside gets for its call to bump tally 7 through `border`.
-async fn bumped_from_outside(border: &'static Node) -> Option<Answer> {
+async fn bumped_from_outside(border: &Client<Node>) -> Option<Answer> {
     let frame = Frame {
         header: Header {
             interface: Fingerprint::interface::<TallyApi>(),
@@ -339,7 +340,7 @@ async fn bumped_from_outside(border: &'static Node) -> Option<Answer> {
         interactive: false,
         answer,
     };
-    let posted = Client::new(border)
+    let posted = border
         .post(
             &GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard),
             inbound,
@@ -370,11 +371,11 @@ async fn calls_other_members_refuse_are_told_apart_from_no_reply() {
             TokioChannels::channel(Capacity::Unbounded);
         let peers = || vec![(BORDER, to_border.clone()), (MEMBER, to_member.clone())];
         let (border, border_boot) = node(BORDER, None, peers());
-        let (member, member_boot) = node(MEMBER, Some(border), peers());
-        let _border_running = border_boot.start(border).unwrap();
+        let (member, member_boot) = node(MEMBER, Some(&border), peers());
+        let border_running = border_boot.start(border).unwrap();
         let _member_running = member_boot.start(member).unwrap();
         let (tap, _ignored) = mpsc::unbounded_channel();
-        read(border, border_frames, tap);
+        read(border_running.client(), border_frames, tap);
         tokio::spawn(async move {
             while let Some((_, receipt)) = TokioChannels::recv(&mut member_frames).await {
                 if matches!(meets, Meets::Refuses) {
@@ -383,11 +384,11 @@ async fn calls_other_members_refuse_are_told_apart_from_no_reply() {
             }
         });
         assert!(
-            advertised(&Client::new(border)).await,
+            advertised(&border_running.client()).await,
             "the member never advertised tallies"
         );
         assert_eq!(
-            bumped_from_outside(border).await,
+            bumped_from_outside(&border_running.client()).await,
             Some(expected),
             "{meets:?}"
         );
@@ -400,20 +401,20 @@ async fn calls_from_outside_reach_other_members_as_calls_of_the_border() {
     let (to_member, member_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || vec![(BORDER, to_border.clone()), (MEMBER, to_member.clone())];
     let (border, border_boot) = node(BORDER, None, peers());
-    let (member, member_boot) = node(MEMBER, Some(border), peers());
-    let _border_running = border_boot.start(border).unwrap();
-    let _member_running = member_boot.start(member).unwrap();
+    let (member, member_boot) = node(MEMBER, Some(&border), peers());
+    let border_running = border_boot.start(border).unwrap();
+    let member_running = member_boot.start(member).unwrap();
     let (tap, _ignored) = mpsc::unbounded_channel();
-    read(border, border_frames, tap);
+    read(border_running.client(), border_frames, tap);
     let (tap, mut tapped) = mpsc::unbounded_channel();
-    read(member, member_frames, tap);
+    read(member_running.client(), member_frames, tap);
     assert!(
-        advertised(&Client::new(border)).await,
+        advertised(&border_running.client()).await,
         "the member never advertised tallies"
     );
 
     assert_eq!(
-        bumped_from_outside(border).await,
+        bumped_from_outside(&border_running.client()).await,
         Some(Answer::Replied(postcard::to_allocvec(&2_u32).unwrap()))
     );
     let mut calls = Vec::new();

@@ -139,7 +139,7 @@ impl Peers {
 
     /// Tell the shards about `who`, as the operator's code does.
     async fn tell(&self, who: Reauthenticate) {
-        let silo = self.border.silo;
+        let silo = &self.border.silo;
         assert_eq!(
             reauthenticate::<Plant, _>(silo, &silo.router, who).await,
             Ok(())
@@ -718,7 +718,7 @@ async fn a_frame_posted_right_after_the_word_is_held() {
     let served = border.submit("s", Some("alice"), get()).await;
     assert_eq!(served, Some(replied(&0_u32)));
     let told =
-        reauthenticate::<Plant, _>(border.silo, &border.silo.router, Reauthenticate::Everyone)
+        reauthenticate::<Plant, _>(&border.silo, &border.silo.router, Reauthenticate::Everyone)
             .await;
     assert_eq!(told, Ok(()));
     let next = border.submit("s", Some("mallory"), get()).await;

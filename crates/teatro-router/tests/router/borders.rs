@@ -58,6 +58,7 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 use teatro_silo::DrainConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
@@ -219,7 +220,7 @@ fn exports() -> Exports<Two> {
 }
 
 struct Started {
-    silo: &'static Two,
+    silo: Held<Two>,
     running: Running<Two>,
     _seen: mpsc::UnboundedReceiver<(u32, &'static str)>,
     _gate: mpsc::UnboundedSender<u32>,
@@ -244,7 +245,7 @@ where
     let mut boot = Boot::new();
     let (authenticate_a, authorize_a) = (a.plugs)(&mut boot);
     let (authenticate_b, authorize_b) = (b.plugs)(&mut boot);
-    let silo = Box::leak(Box::new(Two {
+    let silo = Two {
         binding: Timed::running(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, config()),
@@ -258,10 +259,11 @@ where
         sessions_a: pin_sessions::<A, _>(&mut boot, config(), router, &Arc::new(a.exports)),
         sessions_b: pin_sessions::<B, _>(&mut boot, config(), router, &Arc::new(b.exports)),
         router,
-    }));
+    };
+    let running = boot.start(silo).unwrap();
     Started {
-        silo,
-        running: boot.start(silo).unwrap(),
+        silo: running.handle(),
+        running,
         _seen: seen_rx,
         _gate: gate,
     }
@@ -329,7 +331,7 @@ where
         answer,
     };
     let to = GrainId::<SessionsApi<TokioChannels, K>>::new(shard);
-    let told = border.silo.tell(to, inbound).await;
+    let told = Two::tell(&border.silo, to, inbound).await;
     assert!(told.is_ok(), "the shard took no frame");
     recv(answered).await
 }
@@ -451,7 +453,7 @@ where
     Two: Reach<AttributesApi<K>, ReplaceAttributes<K>>,
 {
     let to = GrainId::<AttributesApi<K>>::new(());
-    let replaced = border.silo.ask(to, ReplaceAttributes { table }).await;
+    let replaced = Two::ask(&border.silo, to, ReplaceAttributes { table }).await;
     assert_eq!(replaced, Ok(()));
 }
 
@@ -472,7 +474,7 @@ async fn reauthenticating_one_border_leaves_the_sessions_of_the_other() {
     replace(&border, lists::<A>(7).revoke(SEVEN)).await;
     replace(&border, lists::<B>(8)).await;
     let who = Reauthenticate::Peer(seven_identity());
-    let told = reauthenticate::<A, _>(border.silo, &border.silo.router, who.clone()).await;
+    let told = reauthenticate::<A, _>(&border.silo, &border.silo.router, who.clone()).await;
     assert_eq!(told, Ok(()));
     assert_eq!(
         submit(&border, At::A, &seven, get(7)).await,
@@ -483,7 +485,7 @@ async fn reauthenticating_one_border_leaves_the_sessions_of_the_other() {
         Some(replied(&0_u32))
     );
     // Once told, B goes by its own table, which revokes nobody.
-    let told = reauthenticate::<B, _>(border.silo, &border.silo.router, who).await;
+    let told = reauthenticate::<B, _>(&border.silo, &border.silo.router, who).await;
     assert_eq!(told, Ok(()));
     assert_eq!(submit(&border, At::B, &seven, get(7)).await, Some(DENIED));
     assert_eq!(
