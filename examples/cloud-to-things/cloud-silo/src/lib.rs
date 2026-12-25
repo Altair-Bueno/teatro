@@ -41,6 +41,7 @@ use cloud_to_things_api::SensorApi;
 use cloud_to_things_api::SupportApi;
 use cloud_to_things_api::Telemetry;
 use cloud_to_things_api::TemperatureRead;
+use cloud_to_things_api::Timestamp;
 use cloud_to_things_cloud::climate::Climate;
 use cloud_to_things_cloud::installation::Gateway;
 use cloud_to_things_cloud::installation::Installation;
@@ -53,13 +54,12 @@ use cloud_to_things_runtime::edges::Edges;
 use cloud_to_things_runtime::edges::Intended;
 use cloud_to_things_runtime::fleet::FleetApi;
 use cloud_to_things_runtime::fleet::SiloSeen;
-use cloud_to_things_runtime::silo;
+use cloud_to_things_runtime::wall_clock;
 use teatro::GrainId;
 use teatro::system::DEFAULT_FRAME_LIMIT;
 use teatro::system::Silos;
-use teatro::system::SpawnApi;
-use teatro::system::SubscribersApi;
 use teatro_etcd::EtcdDirectory;
+use teatro_etcd::LeaseWatch;
 use teatro_postcard::Postcard;
 use teatro_router::authenticate::Attributes;
 use teatro_router::authenticate::AuthenticateApi;
@@ -82,27 +82,29 @@ use teatro_router::border::Reauthenticate;
 use teatro_router::border::RouterConfig;
 use teatro_router::border::SessionsApi;
 use teatro_router::border::encoded_key;
-use teatro_router::border::pin_sessions;
 use teatro_router::border::reauthenticate;
+use teatro_router::part::Sessions;
 use teatro_router_certificate::CertificateAuthenticator;
 use teatro_router_tonic::serve;
-use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::FrameSize;
-use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::Joining;
-use teatro_silo::Network;
 use teatro_silo::Running;
-use teatro_silo::SendTask;
 use teatro_silo::StoredConfig;
-use teatro_silo::Stream;
-use teatro_silo::Subscribers;
 use teatro_silo::TopicConfig;
 use teatro_silo::Undeliverable;
-use teatro_silo::shared;
+use teatro_silo::cluster::Membership;
+use teatro_silo::part::Pinned;
+use teatro_silo::part::Remote;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::StartConfig;
+use teatro_silo::part::Stateless;
+use teatro_silo::part::Stored;
+use teatro_silo::part::Topic;
+use teatro_silo::part::Undelivered;
+use teatro_silo::seed::Seed;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioChannels;
 use teatro_tonic::Listener;
@@ -111,12 +113,10 @@ use teatro_tonic::Peer;
 use teatro_tonic::TonicConfig;
 use teatro_tonic::TonicLink;
 use teatro_turso::DatabaseApi;
-use teatro_turso::StoreGrain;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -126,61 +126,69 @@ use tokio::time::sleep;
 use crate::fleet::Fleet;
 use crate::store::EtcdRows;
 
-type ClimateSubscribers = SubscribersApi<Telemetry, ClimateApi, TemperatureRead>;
-type SupportSubscribers = SubscribersApi<DeadLetters, SupportApi, CommandLost>;
-type FleetSubscribers = SubscribersApi<Silos<Peer>, FleetApi, SiloSeen>;
+/// What joins a cloud silo to its cluster: links over gRPC, and a directory in
+/// etcd behind the routes to the edges.
+type CloudCluster = Membership<
+    Peer,
+    Postcard,
+    TonicLink,
+    Beyond<EtcdDirectory<Bytes, Peer, Postcard>>,
+    Listener,
+    LeaseWatch,
+>;
 
-silo! {
+teatro_silo::silo! {
     /// A silo of the cloud. It hosts every cloud grain and the streams of
     /// every topic, reaches [`DeviceApi`] and [`SensorApi`] grains at their
     /// edges, and is the border edges publish through.
-    Cloud on Tokio {
-        spawner: SpawnApi<SendTask>,
-        database: DatabaseApi,
-        gateways: GatewayApi,
-        installations: stored InstallationApi = Installation,
-        climates: stored ClimateApi = Climate,
-        support: stored SupportApi = Support,
-        fleet: stored FleetApi = Fleet,
-        devices: DeviceApi,
-        sensors: SensorApi,
-        telemetry: topic Telemetry,
-        climate_subscribers: stored ClimateSubscribers = Subscribers<Telemetry, ClimateApi, TemperatureRead>,
-        letters: topic DeadLetters,
-        support_subscribers: stored SupportSubscribers = Subscribers<DeadLetters, SupportApi, CommandLost>,
-        silos: topic Silos<Peer>,
-        fleet_subscribers: stored FleetSubscribers = Subscribers<Silos<Peer>, FleetApi, SiloSeen>,
-        authenticate: AuthenticateApi<Publishers>,
-        authorize: AuthorizeApi<Publishers>,
-        sessions: SessionsApi<TokioChannels, Publishers>,
-        attributes: AttributesApi<Publishers>,
-        table: RoutesApi<Peer>,
+    #[derive(Debug)]
+    pub struct Cloud on Tokio in CloudCluster {
+        /// The rows of the state in etcd.
+        database: pinned DatabaseApi => EtcdRows,
+        /// The gateways that devices report to.
+        gateways: stateless GatewayApi => Gateway,
+        /// The installations.
+        installations: stored InstallationApi => Installation in TursoStore<Postcard>,
+        /// The climates.
+        climates: stored ClimateApi => Climate in TursoStore<Postcard>,
+        /// The support cases.
+        support: stored SupportApi => Support in TursoStore<Postcard>,
+        /// The fleet.
+        fleet: stored FleetApi => Fleet in TursoStore<Postcard>,
+        /// The devices, hosted at their edges.
+        devices: remote DeviceApi,
+        /// The sensors, hosted at their edges.
+        sensors: remote SensorApi,
+        /// The streams of telemetry.
+        telemetry: topic Telemetry to [ClimateApi with TemperatureRead] in TursoStore<Postcard>,
+        /// The streams of dead letters.
+        letters: topic DeadLetters to [SupportApi with CommandLost] in TursoStore<Postcard>,
+        /// The streams of what silos come and go.
+        silos: topic Silos<Peer> to [FleetApi with SiloSeen] in TursoStore<Postcard>,
+        /// Tells who publishes, by certificate.
+        authenticate: pinned AuthenticateApi<Publishers> => CertificateAuthenticator<Publishers>,
+        /// Tells what a publisher may do.
+        authorize: pinned AuthorizeApi<Publishers> => RulePolicy<Publishers>,
+        /// What is known of the publishers.
+        attributes: pinned AttributesApi<Publishers> => AttributeTable<Publishers>,
+        /// The border that edges publish through.
+        sessions: hosted SessionsApi<TokioChannels, Publishers>
+            by Sessions<SiloOf<Cloud>, Publishers>,
+        /// Where the grains of other domains are.
+        table: pinned RoutesApi<Peer> => RouteTable<Peer>,
+        /// The frames that reached no grain.
+        undelivered: undelivered,
     }
 }
-teatro_silo::tasks!(Cloud {
-    pinned EtcdRows,
-    stateless Gateway,
-    virtual Installation,
-    virtual Climate,
-    virtual Support,
-    virtual Fleet,
-    pinned StoreGrain<Installation, Postcard>,
-    pinned StoreGrain<Climate, Postcard>,
-    pinned StoreGrain<Support, Postcard>,
-    pinned StoreGrain<Fleet, Postcard>,
-    pinned StoreGrain<Stream<Telemetry>, Postcard>,
-    pinned StoreGrain<Stream<DeadLetters>, Postcard>,
-    pinned StoreGrain<Stream<Silos<Peer>>, Postcard>,
-    pinned StoreGrain<Subscribers<Telemetry, ClimateApi, TemperatureRead>, Postcard>,
-    pinned StoreGrain<Subscribers<DeadLetters, SupportApi, CommandLost>, Postcard>,
-    pinned StoreGrain<Subscribers<Silos<Peer>, FleetApi, SiloSeen>, Postcard>,
-    pinned CertificateAuthenticator<Publishers>,
-    pinned RulePolicy<Publishers>,
-    pinned AttributeTable<Publishers>,
-    pinned RouteTable<Peer>,
-    pinned TonicLink,
-    pinned Beyond<EtcdDirectory<Bytes, Peer, Postcard>>,
-});
+
+/// The dates of the edges' certificates are read off the wall clock.
+impl teatro::Clock for SiloOf<Cloud> {
+    type Instant = Timestamp;
+
+    fn now(&self) -> Timestamp {
+        wall_clock()
+    }
+}
 
 /// Names the one border of a cloud silo, the one its edges publish through, in
 /// the plugs and sessions of [`Cloud`].
@@ -213,16 +221,15 @@ pub struct Border {
 /// A cloud silo that started.
 #[derive(Debug)]
 pub struct CloudSilo {
-    /// The silo.
-    pub silo: &'static Cloud,
     /// Its address among its peers.
     pub me: Peer,
     /// The address edges reach it at.
     pub border: Peer,
     /// The frames that reached no grain through this silo, until taken.
     pub undelivered: Option<UnboundedReceiver<Undeliverable<Peer>>>,
-    running: Running<Cloud>,
-    tasks: JoinSet<()>,
+    running: Running<SiloOf<Cloud>>,
+    /// Publishes the presence of the cluster's silos, while this one leads.
+    presence: JoinSet<()>,
     /// What the silo does on behalf of its edges, which ends as it drains.
     chores: JoinSet<()>,
     stop_border: oneshot::Sender<()>,
@@ -258,79 +265,58 @@ impl CloudSilo {
         let listener = Listener::bind(&deployment.tonic, seed)?;
         let me = listener.me().clone();
         let border = outside.me().clone();
-        let mut boot = Boot::new();
-        listener.report_drains(&mut boot);
-        let config = HostConfig::default;
         let rows = EtcdRows::connect(&deployment.etcd)
             .await
             .map_err(teatro_etcd::Error::Etcd)?;
-        let database = shared::pin_all(&mut boot, config(), rows);
-        let mut etcd = EtcdDirectory::<Bytes, _, _>::connect(
-            &me,
-            &Tokio::new(Handle::current()),
-            Postcard,
-            seed,
-            &deployment.cluster,
-            &deployment.etcd,
-        )
-        .await?;
-        let lease_watch = etcd.lease_watch();
-        let publisher = etcd.publisher();
-        let mut tasks = JoinSet::new();
-
-        // One link for both: it speaks TLS to `https` addresses, the edges',
-        // and none to the `http` ones of the cluster.
-        let links = TonicLink::new(me.clone(), &settings);
-        let directory = Beyond::new(seed, etcd);
-        let joining = Joining {
-            me: me.clone(),
-            codec: Postcard,
-            seed,
-            config: deployment.cluster.clone(),
-            links: shared::pin_all(&mut boot, config(), links),
-            directory: shared::pin_all(&mut boot, config(), directory),
-        };
-        let network = shared::network(&mut boot, joining);
+        let (cluster, publisher) = join(deployment, listener, seed, &settings).await?;
         let (undelivered, reports) = unbounded_channel();
-        let silo = assemble(
-            &mut boot,
-            deployment,
-            network,
-            database,
-            undelivered,
-            (router, &edges, key_size),
-        );
-        let running = boot.start(silo)?;
+        let stored = StoredConfig::builder().grains(deployment.grains).build();
+        let topics = || TopicConfig::builder().streams(stored).build();
+        let store = TursoStore::new(Postcard, &TursoConfig::default());
+        // Nothing but publishing: an edge calls no grain of the cloud.
+        let exports = Exports::new().publish::<Telemetry, _>(Postcard);
+        let cloud = Cloud {
+            cluster,
+            database: Pinned::new(rows),
+            gateways: Stateless::default().with(deployment.grains),
+            installations: Stored::new(store.clone()).with(stored),
+            climates: Stored::new(store.clone()).with(stored),
+            support: Stored::new(store.clone()).with(stored),
+            fleet: Stored::new(store.clone()).with(stored),
+            devices: Remote::default().with(deployment.grains),
+            sensors: Remote::default().with(deployment.grains),
+            telemetry: Topic::new(store.clone()).with(topics()).subscribers(stored),
+            letters: Topic::new(store.clone()).with(topics()).subscribers(stored),
+            silos: Topic::new(store).with(topics()).subscribers(stored),
+            authenticate: Pinned::new(CertificateAuthenticator::default()),
+            authorize: Pinned::new(policy()),
+            attributes: Pinned::new(attributes(&edges, key_size)),
+            sessions: Sessions::new(router, &Arc::new(exports)),
+            table: Pinned::new(RouteTable::new(routes(&edges, key_size))),
+            undelivered: Undelivered::new(move |lost: &Undeliverable<Peer>| {
+                let _nobody_listens = undelivered.send(lost.clone());
+            }),
+        };
+        let config = StartConfig::builder().silo(deployment.silo).build();
+        let running = cloud.start_with(Tokio::new(Handle::current()), config)?;
 
-        tasks.spawn(async move {
-            let _stopped = listener.serve(silo, core::future::pending()).await;
-        });
         let (stop_border, stopped) = oneshot::channel();
-        let serving = serve::<Publishers, _>(outside, silo, router, connections, async {
-            let _stopped = stopped.await;
-        });
+        let serving =
+            serve::<Publishers, _>(outside, running.handle(), router, connections, async {
+                let _stopped = stopped.await;
+            });
         let border_served = tokio::spawn(async move {
             let _stopped = serving.await;
         });
-        let fencer = running.fencer();
-        tasks.spawn(lease_watch.run(move || fencer.fence()));
         let retry = deployment.cluster.renew_every;
-        tasks.spawn(async move {
-            let client = Client::new(silo);
-            // Presence is published only once the fleet took note to follow
-            // the silos, or nobody would hear of the first silos of a cluster.
-            while client.grain::<FleetApi>(()).watch().await.is_err() {
-                sleep(retry).await;
-            }
-            Box::pin(publisher.publish(client)).await;
-        });
+        let mut presence = JoinSet::new();
+        presence.spawn(publish_presence(publisher, running.client(), retry));
         let mut started = Self {
-            silo,
             me,
             border,
             undelivered: Some(reports),
             running,
-            tasks,
+            presence,
             chores: JoinSet::new(),
             stop_border,
             border_served,
@@ -348,8 +334,8 @@ impl CloudSilo {
     /// A client of the silo, reaching every grain of the cluster and of its
     /// edges.
     #[must_use]
-    pub const fn client(&self) -> Client<Cloud> {
-        Client::new(self.silo)
+    pub const fn client(&self) -> Client<SiloOf<Cloud>> {
+        self.running.client()
     }
 
     /// Hand the silo's grains over to its peers and leave the cluster. If
@@ -357,11 +343,12 @@ impl CloudSilo {
     /// the drain went.
     pub async fn shut_down(mut self) -> Drained {
         self.chores.shutdown().await;
+        // Ends the listener to the peers and the lease watch last.
         let drained = self.running.drain(DrainConfig::default()).await;
         // The border's server answers what the drain waited for.
         let _already_ended = self.stop_border.send(());
         let _ended = self.border_served.await;
-        self.tasks.shutdown().await;
+        self.presence.shutdown().await;
         drained
     }
 
@@ -402,7 +389,8 @@ impl CloudSilo {
             .map_err(|_unanswered| "the rights were not confirmed")?;
         // In this order, or a session could be opened by the old rights. All of
         // them, as an earlier change may have failed to tell its own.
-        reauthenticate::<Publishers, _>(self.silo, &self.router, Reauthenticate::Everyone)
+        let silo = self.running.handle();
+        reauthenticate::<Publishers, _>(silo, &self.router, Reauthenticate::Everyone)
             .await
             .map_err(|_unanswered| "not every session heard of it")
     }
@@ -459,6 +447,57 @@ impl Edges for CloudSilo {
     }
 }
 
+/// Join the cluster of `deployment` as the silo behind `listener`, whose links
+/// speak as `settings` say. Returns too the silo's turn at publishing the
+/// cluster's silos.
+async fn join(
+    deployment: &Deployment,
+    listener: Listener,
+    seed: Seed,
+    settings: &TonicConfig,
+) -> Result<(CloudCluster, teatro_etcd::Publisher<Peer, Postcard>), StartError> {
+    let me = listener.me().clone();
+    let binding = Tokio::new(Handle::current());
+    let mut etcd = EtcdDirectory::<Bytes, _, _>::connect(
+        &me,
+        &binding,
+        Postcard,
+        seed,
+        &deployment.cluster,
+        &deployment.etcd,
+    )
+    .await?;
+    let publisher = etcd.publisher();
+    let cluster = Membership {
+        upkeep: etcd.lease_watch(),
+        // One link for both: it speaks TLS to `https` addresses, the edges',
+        // and none to the `http` ones of the cluster.
+        links: TonicLink::new(me.clone(), settings),
+        directory: Beyond::new(seed, etcd),
+        me,
+        codec: Postcard,
+        seed,
+        config: deployment.cluster.clone(),
+        host: HostConfig::default(),
+        listener,
+    };
+    Ok((cluster, publisher))
+}
+
+/// Publish the presence of the cluster's silos while this one leads.
+async fn publish_presence(
+    publisher: teatro_etcd::Publisher<Peer, Postcard>,
+    client: Client<SiloOf<Cloud>>,
+    retry: Duration,
+) {
+    // Presence is published only once the fleet took note to follow the silos,
+    // or nobody would hear of the first silos of a cluster.
+    while client.grain::<FleetApi>(()).watch().await.is_err() {
+        sleep(retry).await;
+    }
+    Box::pin(publisher.publish(client)).await;
+}
+
 /// Where the devices of `edges` are.
 fn routes<'a>(edges: impl IntoIterator<Item = &'a EdgeSpec>, size: FrameSize) -> Routes<Peer> {
     edges.into_iter().fold(Routes::new(), |routes, edge| {
@@ -506,57 +545,4 @@ fn policy() -> RulePolicy<Publishers> {
         grants: Vec::from([Grant::publish::<Telemetry>(own)]),
     }]);
     RulePolicy::new(RulePolicyConfig::builder().rules(rules).build())
-}
-
-/// Host every grain of the silo.
-fn assemble(
-    boot: &mut Boot<Cloud>,
-    deployment: &Deployment,
-    network: Network<Cloud>,
-    database: Host<DatabaseApi, Cloud>,
-    undelivered: UnboundedSender<Undeliverable<Peer>>,
-    (router, edges, key_size): (RouterConfig, &[EdgeSpec], FrameSize),
-) -> &'static Cloud {
-    let config = HostConfig::default;
-    let grains = || deployment.grains;
-    let stored = || StoredConfig::builder().grains(grains()).build();
-    let topics = || TopicConfig::builder().streams(stored()).build();
-    let store = TursoStore::new(Postcard, &TursoConfig::default());
-    let (telemetry, climate_subscribers) = shared::topic(boot, topics(), &store)
-        .subscriber::<ClimateApi, TemperatureRead>(stored())
-        .finish();
-    let (letters, support_subscribers) = shared::topic(boot, topics(), &store)
-        .subscriber::<SupportApi, CommandLost>(stored())
-        .finish();
-    let (silos, fleet_subscribers) = shared::topic(boot, topics(), &store)
-        .subscriber::<FleetApi, SiloSeen>(stored())
-        .finish();
-    // Nothing but publishing: an edge calls no grain of the cloud.
-    let exports = Exports::new().publish::<Telemetry, _>(Postcard);
-    Box::leak(Box::new(Cloud {
-        binding: Tokio::new(Handle::current()),
-        config: deployment.silo,
-        network,
-        undelivered,
-        spawner: shared::spawner(boot, config()),
-        database,
-        gateways: shared::host_stateless::<Gateway, _>(boot, grains()),
-        installations: shared::host_stored(boot, stored(), &store),
-        climates: shared::host_stored(boot, stored(), &store),
-        support: shared::host_stored(boot, stored(), &store),
-        fleet: shared::host_stored(boot, stored(), &store),
-        devices: shared::host_remote(boot, grains()),
-        sensors: shared::host_remote(boot, grains()),
-        telemetry,
-        climate_subscribers,
-        letters,
-        support_subscribers,
-        silos,
-        fleet_subscribers,
-        authenticate: shared::pin_all(boot, config(), CertificateAuthenticator::default()),
-        authorize: shared::pin_all(boot, config(), policy()),
-        attributes: shared::pin_all(boot, config(), attributes(edges, key_size)),
-        sessions: pin_sessions::<Publishers, _>(boot, config(), router, &Arc::new(exports)),
-        table: shared::pin_all(boot, config(), RouteTable::new(routes(edges, key_size))),
-    }))
 }
