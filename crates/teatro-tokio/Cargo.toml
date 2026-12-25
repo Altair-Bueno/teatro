@@ -8,10 +8,23 @@ authors.workspace = true
 publish = false
 description = "Tokio binding and reminder grains for teatro silos."
 
-# Its grains, beside the binaries of the conformance suite.
+# Its grains, beside the binaries of the conformance suite. Several programs,
+# as one of them all took most of the memory that builds may use.
 [[test]]
-name = "grains"
-path = "tests/tokio/main.rs"
+name = "clustered"
+path = "tests/tokio/clustered.rs"
+
+[[test]]
+name = "one_silo"
+path = "tests/tokio/one_silo.rs"
+
+[[test]]
+name = "one_silo_topics"
+path = "tests/tokio/one_silo_topics.rs"
+
+[[test]]
+name = "silo_macro"
+path = "tests/tokio/silo_macro.rs"
 
 [dependencies]
 teatro = { workspace = true }
