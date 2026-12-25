@@ -5,6 +5,8 @@
 //! can all reach an etcd: [`join`] completes the links of each, such as those
 //! of `teatro-tonic`, with an [`EtcdDirectory`].
 //!
+//! Building it needs `protoc`, the compiler of Protocol Buffers, on the path.
+//!
 //! # A silo
 //!
 //! This silo joins the cluster over gRPC, hosts the grains of `CounterApi`

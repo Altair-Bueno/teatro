@@ -78,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      MISE_ENABLE_TOOLS: rust,mr-boxington
+      MISE_ENABLE_TOOLS: rust,mr-boxington,aqua:protocolbuffers/protobuf/protoc
     steps:
       - uses: actions/checkout@v7
         with:
@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      MISE_ENABLE_TOOLS: rust,mr-boxington
+      MISE_ENABLE_TOOLS: rust,mr-boxington,aqua:protocolbuffers/protobuf/protoc
     steps:
       - uses: actions/checkout@v7
         with:
@@ -138,7 +138,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.groups.outputs.matrix) }}
     env:
-      MISE_ENABLE_TOOLS: rust,mr-boxington,cargo-nextest,github:etcd-io/etcd,github:nats-io/nats-server
+      MISE_ENABLE_TOOLS: rust,mr-boxington,cargo-nextest,github:etcd-io/etcd,github:nats-io/nats-server,aqua:protocolbuffers/protobuf/protoc
     steps:
       - uses: actions/checkout@v7
         with:

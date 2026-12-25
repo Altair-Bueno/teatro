@@ -6,6 +6,8 @@ min_version = "2026.12"
 "github:CtrlSpice/otel-desktop-viewer" = "0.10.0"
 "github:nats-io/nats-server" = "2.14"
 "aqua:oxc-project/oxc/oxfmt" = "0.83"
+# Builds etcd-client, which compiles its proto files.
+"aqua:protocolbuffers/protobuf/protoc" = "37"
 cargo-nextest = "0.9"
 mr-boxington = "2.5"
 cargo-deny = "0.22"
