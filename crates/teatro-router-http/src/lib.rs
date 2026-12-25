@@ -25,7 +25,6 @@
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::spawn::SpawnApi;
 //! use teatro::time::Clock;
 //! use teatro_postcard::Postcard;
 //! use teatro_router::authenticate::AuthenticateApi;
@@ -38,7 +37,7 @@
 //! use teatro_router::border::Exports;
 //! use teatro_router::border::RouterConfig;
 //! use teatro_router::border::SessionsApi;
-//! use teatro_router::border::pin_sessions;
+//! use teatro_router::part::Sessions;
 //! use teatro_router_http::HttpConfig;
 //! use teatro_router_http::front;
 //! use teatro_router_token::GrantTable;
@@ -46,17 +45,11 @@
 //! use teatro_router_token::TokenAuthenticatorConfig;
 //! use teatro_router_token::TokenKey;
 //! use teatro_silo::Binding;
-//! use teatro_silo::Boot;
-//! use teatro_silo::Host;
-//! use teatro_silo::HostConfig;
 //! use teatro_silo::MemoryStores;
-//! use teatro_silo::SendTask;
 //! use teatro_silo::Silo;
-//! use teatro_silo::SiloConfig;
-//! use teatro_silo::Standalone;
-//! use teatro_silo::Stored;
-//! use teatro_silo::StoredConfig;
-//! use teatro_silo::shared;
+//! use teatro_silo::part::Pinned;
+//! use teatro_silo::part::SiloOf;
+//! use teatro_silo::part::Stored;
 //! use teatro_tokio::Tokio;
 //! use teatro_tokio::TokioChannels;
 //!
@@ -93,54 +86,24 @@
 //! /// Names this border, apart from any other of the same silo.
 //! struct Plant;
 //!
-//! struct Edge {
-//!     binding: Tokio,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<SendTask>, Self>,
-//!     counters: Stored<Counter, Self>,
-//!     authenticate: Host<AuthenticateApi<Plant>, Self>,
-//!     authorize: Host<AuthorizeApi<Plant>, Self>,
-//!     attributes: Host<AttributesApi<Plant>, Self>,
-//!     sessions: Host<SessionsApi<TokioChannels, Plant>, Self>,
-//! }
-//!
-//! impl Silo for Edge {
-//!     type Binding = Tokio;
-//!     type Flavor = teatro_silo::binding::Shared;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &Tokio {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     struct Edge on Tokio {
+//!         counters: stored CounterApi => Counter in MemoryStores,
+//!         authenticate: pinned AuthenticateApi<Plant> => TokenAuthenticator<Plant>,
+//!         authorize: pinned AuthorizeApi<Plant> => GrantsFromSubject<Plant>,
+//!         attributes: pinned AttributesApi<Plant> => AttributeTable<Plant>,
+//!         sessions: hosted SessionsApi<TokioChannels, Plant> by Sessions<SiloOf<Edge>, Plant>,
 //!     }
 //! }
 //!
 //! // Tokens expire, so the authenticator reads the time since the Unix epoch.
-//! impl Clock for Edge {
+//! impl Clock for SiloOf<Edge> {
 //!     type Instant = Duration;
 //!
 //!     fn now(&self) -> Duration {
-//!         self.binding.since_epoch().unwrap_or_default()
+//!         self.binding().since_epoch().unwrap_or_default()
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Edge {
-//!     SpawnApi<SendTask> => spawner,
-//!     stored CounterApi = Counter => counters,
-//!     AuthenticateApi<Plant> => authenticate,
-//!     AuthorizeApi<Plant> => authorize,
-//!     AttributesApi<Plant> => attributes,
-//!     SessionsApi<TokioChannels, Plant> => sessions,
-//! });
-//! teatro_silo::tasks!(Edge {
-//!     virtual Counter,
-//!     pinned TokenAuthenticator<Plant>,
-//!     pinned GrantsFromSubject<Plant>,
-//!     pinned AttributeTable<Plant>,
-//! });
 //!
 //! fn authenticator(
 //!     secret: &[u8],
@@ -163,22 +126,17 @@
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let router = RouterConfig::default();
 //!     let exports = Arc::new(Exports::new().call::<CounterApi, Add, _>(Postcard));
-//!     let config = HostConfig::default;
-//!     let mut boot = Boot::new();
-//!     let silo: &'static Edge = Box::leak(Box::new(Edge {
-//!         binding: Tokio::new(tokio::runtime::Handle::current()),
-//!         config: SiloConfig::default(),
-//!         spawner: shared::spawner(&mut boot, config()),
-//!         counters: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-//!         authenticate: shared::pin_all(&mut boot, config(), authenticator(b"secret")?),
-//!         authorize: shared::pin_all(&mut boot, config(), GrantsFromSubject::new()),
-//!         attributes: shared::pin_all(&mut boot, config(), AttributeTable::new()),
-//!         sessions: pin_sessions::<Plant, _>(&mut boot, config(), router, &exports),
-//!     }));
-//!     let _running = boot.start(silo)?;
+//!     let edge = Edge {
+//!         counters: Stored::new(MemoryStores),
+//!         authenticate: Pinned::new(authenticator(b"secret")?),
+//!         authorize: Pinned::new(GrantsFromSubject::new()),
+//!         attributes: Pinned::new(AttributeTable::new()),
+//!         sessions: Sessions::new(router, &exports),
+//!     };
+//!     let running = edge.start(Tokio::new(tokio::runtime::Handle::current()))?;
 //!
 //!     // Plain HTTP on the loopback interface, for a proxy that ends TLS.
-//!     let app = front::<Plant, _>(silo, router, exports, HttpConfig::default());
+//!     let app = front::<Plant, _>(running.handle(), router, exports, HttpConfig::default());
 //!     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
 //!     axum::serve(listener, app).await?;
 //!     Ok(())

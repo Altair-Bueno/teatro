@@ -21,14 +21,14 @@
 //! use teatro_postcard::Postcard;
 //! use teatro_router::authenticate::AuthenticateApi;
 //! use teatro_router::authorize::{AuthorizeApi, Grant, GrantsFromSubject, KeyRule};
-//! use teatro_router::border::{Exports, RouterConfig, SessionsApi, pin_sessions};
+//! use teatro_router::border::{Exports, RouterConfig, SessionsApi};
+//! use teatro_router::part::Sessions;
 //! use teatro_router_token::{GrantTable, TokenAuthenticator, TokenAuthenticatorConfig, TokenKey};
 //! # use teatro::Dispatch;
-//! # use teatro::grain::{Grain, Query, Stateless};
-//! # use teatro::system::SpawnApi;
+//! # use teatro::grain::{Grain, Query};
 //! use teatro::time::Clock;
-//! # use teatro_silo::{Boot, Host, HostConfig, SendTask, Silo, SiloConfig, Standalone, shared};
-//! # use teatro_tokio::{Tokio, TokioChannels};
+//! use teatro_silo::part::{Pinned, SiloOf, Stateless};
+//! use teatro_tokio::{Tokio, TokioChannels};
 //!
 //! #[teatro::interface(name = "doc.thermometer", version = 1, key = u8, placement = teatro::placement::Worker, derive(serde::Serialize, serde::Deserialize))]
 //! trait ThermometerApi {
@@ -41,7 +41,7 @@
 //! #     type Interface = ThermometerApi;
 //! #     type Error = Infallible;
 //! # }
-//! # impl Stateless for Thermometer {}
+//! # impl teatro::grain::Stateless for Thermometer {}
 //! # impl<C> Query<Temperature, C> for Thermometer {
 //! #     fn query(&self, _: Temperature, _: &mut C) -> impl Future<Output = Result<i32, Infallible>> {
 //! #         std::future::ready(Ok(21))
@@ -51,46 +51,26 @@
 //! /// Names the border.
 //! struct Home;
 //!
-//! struct Node {
-//!     thermometers: Host<ThermometerApi, Self>,
-//!     authenticate: Host<AuthenticateApi<Home>, Self>,
-//!     authorize: Host<AuthorizeApi<Home>, Self>,
-//!     sessions: Host<SessionsApi<TokioChannels, Home>, Self>,
-//! #     spawner: Host<SpawnApi<SendTask>, Self>,
-//! #     binding: Tokio,
-//! #     config: SiloConfig,
+//! teatro_silo::silo! {
+//!     struct Node on Tokio {
+//!         thermometers: stateless ThermometerApi => Thermometer,
+//!         authenticate: pinned AuthenticateApi<Home> => TokenAuthenticator<Home>,
+//!         authorize: pinned AuthorizeApi<Home> => GrantsFromSubject<Home>,
+//!         sessions: hosted SessionsApi<TokioChannels, Home> by Sessions<SiloOf<Node>, Home>,
+//!     }
 //! }
-//! # impl Silo for Node {
-//! #     type Binding = Tokio;
-//! #     type Flavor = teatro_silo::binding::Shared;
-//! #     type Cluster = Standalone;
-//! #     fn binding(&self) -> &Tokio { &self.binding }
-//! #     fn config(&self) -> &SiloConfig { &self.config }
-//! # }
 //!
 //! // The plug reads the time of day here, to tell an expired token.
-//! impl Clock for Node {
+//! impl Clock for SiloOf<Node> {
 //!     type Instant = Duration;
 //!     fn now(&self) -> Duration {
 //!         SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default()
 //!     }
 //! }
-//! # teatro_silo::routes!(Node {
-//! #     SpawnApi<SendTask> => spawner,
-//! #     ThermometerApi => thermometers,
-//! #     AuthenticateApi<Home> => authenticate,
-//! #     AuthorizeApi<Home> => authorize,
-//! #     SessionsApi<TokioChannels, Home> => sessions,
-//! # });
-//! # teatro_silo::tasks!(Node {
-//! #     stateless Thermometer,
-//! #     pinned TokenAuthenticator<Home>,
-//! #     pinned GrantsFromSubject<Home>,
-//! # });
 //!
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() {
-//! let exports = Exports::<Node>::new().call::<ThermometerApi, Temperature, _>(Postcard);
+//! let exports = Arc::new(Exports::new().call::<ThermometerApi, Temperature, _>(Postcard));
 //! let tokens = TokenAuthenticatorConfig::builder()
 //!     .keys(vec![TokenKey {
 //!         id: None,
@@ -105,18 +85,14 @@
 //!     ))
 //!     .build();
 //!
-//! let mut boot = Boot::new();
-//! let config = HostConfig::default;
-//! let node = Box::leak(Box::new(Node {
-//!     thermometers: shared::host_stateless::<Thermometer, _>(&mut boot, config()),
-//!     authenticate: shared::pin_all(&mut boot, config(), TokenAuthenticator::<Home>::new(tokens)),
-//!     authorize: shared::pin_all(&mut boot, config(), GrantsFromSubject::<Home>::new()),
-//!     sessions: pin_sessions::<Home, _>(&mut boot, config(), RouterConfig::default(), &Arc::new(exports)),
-//! #     spawner: shared::spawner(&mut boot, config()),
-//! #     binding: Tokio::new(tokio::runtime::Handle::current()),
-//! #     config: SiloConfig::default(),
-//! }));
-//! let _running = boot.start(node).expect("the silo starts");
+//! let node = Node {
+//!     thermometers: Stateless::default(),
+//!     authenticate: Pinned::new(TokenAuthenticator::new(tokens)),
+//!     authorize: Pinned::new(GrantsFromSubject::new()),
+//!     sessions: Sessions::new(RouterConfig::default(), &exports),
+//! };
+//! let binding = Tokio::new(tokio::runtime::Handle::current());
+//! let _running = node.start(binding).expect("the silo starts");
 //! # }
 //! ```
 //!
