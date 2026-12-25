@@ -81,10 +81,10 @@
 //!
 //! Code that is no grain, such as `main` or a web server, uses a [`Client`].
 //! It reaches a grain by reference, with `client.grain`, and the method of a
-//! message waits for the answer: see [`messaging`](teatro::messaging). The
-//! future of such a call is not `Send`. Where it has to be, as in most web
-//! servers on several threads, use the client's own `request`, described below
-//! the example.
+//! message waits for the answer: see [`messaging`](teatro::messaging). On a
+//! shared silo the future of such a call is `Send`, so a web server on several
+//! threads can await it in its handlers. Code generic over the silo needs the
+//! client's own `request` for that, described below the example.
 //!
 //! ```
 //! # use teatro::LocalDispatch;

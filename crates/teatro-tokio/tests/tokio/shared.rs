@@ -294,6 +294,20 @@ async fn replies_awaited_by_code_without_send_bounds_may_change_threads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_by_reference_are_awaited_in_spawned_tasks() {
+    let client = Client::new(counting(None));
+    let counted = tokio::spawn(async move { client.grain::<CounterApi>(1_u32).add(2).await }).await;
+    assert_eq!(counted.unwrap(), Ok(Counted { total: 2, turns: 1 }));
+    let asked = tokio::spawn(async move {
+        let mut second = client.grain::<CounterApi>(2_u32);
+        assert!(second.post(Add { n: 1 }).await.is_ok());
+        let asked = second.request(Add { n: 2 }).await;
+        asked.map_err(|undelivered| undelivered.error())?.await
+    });
+    assert_eq!(asked.await.unwrap(), Ok(Counted { total: 3, turns: 2 }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_are_offered_to_an_activation_with_a_single_attempt() {
     let config = SiloConfig::builder()
         .resolve_attempts(NonZeroU32::MIN)

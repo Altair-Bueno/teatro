@@ -263,8 +263,11 @@ impl<S: Silo> Client<S> {
     /// A call borrows its reference, so a future made in one statement with it
     /// can't leave the statement. To spawn the call, make the reference inside:
     /// `async move { client.grain::<LampApi>("desk").dim(20).await }`. That
-    /// future is not `Send` yet, so it needs a spawner that stays on one
-    /// thread, such as tokio's `spawn_local`.
+    /// future is `Send` where the type of the silo is named and it is a shared
+    /// one, so it can be spawned on an executor of several threads. Code
+    /// generic over a [`SharedRoute`](crate::SharedRoute) can't rely on that: use
+    /// [`request`](Self::request) there. On a local silo, spawn it with
+    /// something like tokio's `spawn_local`.
     #[must_use = "a reference sends nothing by itself"]
     pub fn grain<J: Referable>(&self, key: impl Into<J::Key>) -> J::Ref<Self>
     where
