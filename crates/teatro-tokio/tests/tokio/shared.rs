@@ -495,15 +495,13 @@ async fn outcomes_asked_for_by_code_without_send_bounds_reach_their_grain() {
 
 /// Have counter 1 count one more and tell `asker`, from code that does not
 /// know the silo.
-fn count_from_outside<S>(
-    client: Client<S>,
-    asker: GrainId<AskerApi>,
-) -> impl Future<Output = Result<(), CallError>> + Send
+fn count_from_outside<S>(client: Client<S>) -> impl Future<Output = Result<(), CallError>> + Send
 where
     S: SharedRoute<CounterApi> + SharedRoute<AskerApi> + Route<SpawnApi<SendTask>>,
     S: Silo<Cluster = Standalone>,
 {
     let to = GrainId::<CounterApi>::new(1);
+    let asker = GrainId::<AskerApi>::new(());
     let called = client.request_into::<_, _, _, Told>(&to, Add { n: 1 }, &asker, 1);
     async move { called.await.map_err(|undelivered| undelivered.error()) }
 }
@@ -527,7 +525,7 @@ async fn code_generic_over_a_shared_silo_asks_for_outcomes_and_blocking_work() {
     };
     let running = asking.start(Tokio::current().unwrap()).unwrap();
 
-    let counted = tokio::spawn(count_from_outside(running.client(), GrainId::new(())));
+    let counted = tokio::spawn(count_from_outside(running.client()));
     assert_eq!(counted.await.unwrap(), Ok(()));
     let first = told.recv().await.unwrap();
     assert_eq!(first.counter, 1);
