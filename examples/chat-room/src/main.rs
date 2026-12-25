@@ -20,31 +20,19 @@ use chat_room::UserRef;
 use teatro::Dispatch;
 use teatro::grain::Grain;
 use teatro::grain::Handle;
-use teatro::grain::Pinned;
 use teatro::messaging::NoReply;
-use teatro::system::spawn::SpawnApi;
 use teatro::system::topic::Publish;
-use teatro::system::topic::SubscribersApi;
 use teatro::system::topic::TopicApi;
-use teatro_silo::binding::SendTask;
-use teatro_silo::cluster::Standalone;
-use teatro_silo::host::Host;
-use teatro_silo::host::HostConfig;
-use teatro_silo::host::Stored;
-use teatro_silo::host::StoredConfig;
-use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
-use teatro_silo::shared;
+use teatro_silo::part::Pinned;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::Stored;
+use teatro_silo::part::Topic;
 use teatro_silo::silo::Client;
-use teatro_silo::silo::Cx;
-use teatro_silo::silo::Silo;
-use teatro_silo::silo::SiloConfig;
 use teatro_silo::store::MemoryStores;
-use teatro_silo::topic::Subscribers;
-use teatro_silo::topic::TopicConfig;
-use teatro_silo::topic::TopicHosts;
 use teatro_tokio::Tokio;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::info;
 
@@ -72,13 +60,13 @@ impl Grain for Terminal {
     type Error = NoReply;
 }
 
-impl Pinned for Terminal {}
+impl teatro::grain::Pinned for Terminal {}
 
-impl Handle<Show, Cx<Node, TerminalApi>> for Terminal {
+impl<C> Handle<Show, C> for Terminal {
     fn handle(
         &mut self,
         Show { user, room, line }: Show,
-        _: &mut Cx<Node, TerminalApi>,
+        _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> {
         let sent = self.events.send(received(&user, &room, &line));
         ready(sent.map_err(|_closed| NoReply))
@@ -90,48 +78,20 @@ fn received(user: &str, room: &str, line: &Line) -> String {
     format!("[{user}] #{room} {}: {}", line.from, line.text)
 }
 
-// The subscribers of type `User` to a room: the topic's list of who listens.
-type UserSubscribers = SubscribersApi<Chat, UserApi, Heard>;
-
-struct Node {
-    binding: Tokio,
-    config: SiloConfig,
-    spawner: Host<SpawnApi<SendTask>, Self>,
-    users: Stored<User, Self>,
-    terminal: Host<TerminalApi, Self>,
-    // What the topic is made of, and the list of users listening to each room.
-    chat: TopicHosts<Chat, Self>,
-    listeners: Stored<Subscribers<Chat, UserApi, Heard>, Self>,
-}
-
-impl Silo for Node {
-    type Binding = Tokio;
-    type Flavor = teatro_silo::binding::Shared;
-    type Cluster = Standalone;
-
-    fn binding(&self) -> &Tokio {
-        &self.binding
-    }
-
-    fn config(&self) -> &SiloConfig {
-        &self.config
+teatro_silo::silo! {
+    struct Node on Tokio {
+        users: stored UserApi => User in MemoryStores,
+        terminal: pinned TerminalApi => Terminal,
+        // The rooms. Every type of grain that may listen is named here, not by
+        // publishers.
+        chat: topic Chat to [UserApi with Heard] in MemoryStores,
     }
 }
 
-teatro_silo::routes!(Node {
-    SpawnApi<SendTask> => spawner,
-    stored UserApi = User => users,
-    TerminalApi => terminal,
-    topic Chat => chat,
-    stored UserSubscribers = Subscribers<Chat, UserApi, Heard> => listeners,
-});
-teatro_silo::tasks!(Node {
-    virtual User,
-    pinned Terminal,
-});
+type Failure = Box<dyn Error + Send + Sync>;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn main() -> Result<(), Failure> {
     tracing_subscriber::fmt()
         .compact()
         .without_time()
@@ -139,47 +99,21 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .init();
     // What users receive, on its way to the prompt.
     let (events, mut shown) = mpsc::unbounded_channel();
-    let mut boot = Boot::new();
-    let (chat, listeners) = shared::topic(&mut boot, TopicConfig::default(), MemoryStores)
-        // Every type of grain that may listen is named here, not by publishers.
-        .subscriber::<UserApi, Heard>(StoredConfig::default())
-        .finish();
-    let node: &'static Node = Box::leak(Box::new(Node {
-        binding: Tokio::current()?,
-        config: SiloConfig::default(),
-        spawner: shared::spawner(&mut boot, HostConfig::default()),
-        users: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-        terminal: shared::pin_all(&mut boot, HostConfig::default(), Terminal { events }),
-        chat,
-        listeners,
-    }));
-    let running = boot.start(node)?;
+    let node = Node {
+        users: Stored::new(MemoryStores),
+        terminal: Pinned::new(Terminal { events }),
+        chat: Topic::new(MemoryStores),
+    };
+    let running = node.start(Tokio::current()?)?;
 
-    let client = Client::new(node);
-    // The user the commands act as.
-    let mut acting = None;
-    let stopped =
-        example_prompt::run(
-            "> ".to_owned(),
-            HELP,
-            &mut shown,
-            async |input: &str| match command(&client, &mut acting, input).await {
-                Ok(ControlFlow::Continue(answer)) => ControlFlow::Continue(answer),
-                Ok(ControlFlow::Break(())) => ControlFlow::Break(Ok(())),
-                Err(failed) => ControlFlow::Break(Err(failed)),
-            },
-        )
-        .await?;
-    // A command that no grain answered ends the program.
-    if let Some(outcome) = stopped {
-        outcome?;
-    }
+    let ran = run(running.client(), &mut shown).await;
 
     let drained = running.drain(DrainConfig::default()).await;
     // What users received while the silo drained.
-    while let Ok(line) = shown.try_recv() {
-        writeln!(stdout(), "{line}")?;
-    }
+    let printed = core::iter::from_fn(|| shown.try_recv().ok())
+        .try_for_each(|line| writeln!(stdout(), "{line}"));
+    ran?;
+    printed?;
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
@@ -187,12 +121,34 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     Ok(())
 }
 
+/// Run the commands typed, and print what users receive meanwhile.
+async fn run(
+    client: Client<SiloOf<Node>>,
+    shown: &mut UnboundedReceiver<String>,
+) -> Result<(), Failure> {
+    // The user the commands act as.
+    let mut acting = None;
+    // A command that no grain answered ends the program.
+    example_prompt::run(
+        "> ".to_owned(),
+        HELP,
+        shown,
+        async |input: &str| match command(&client, &mut acting, input).await {
+            Ok(ControlFlow::Continue(answer)) => ControlFlow::Continue(answer),
+            Ok(ControlFlow::Break(())) => ControlFlow::Break(Ok(())),
+            Err(failed) => ControlFlow::Break(Err(failed)),
+        },
+    )
+    .await?
+    .unwrap_or(Ok(()))
+}
+
 /// Run one command of the user `acting`: what to answer, or a break to stop.
 async fn command(
-    client: &Client<Node>,
-    acting: &mut Option<UserRef<Client<Node>>>,
+    client: &Client<SiloOf<Node>>,
+    acting: &mut Option<UserRef<Client<SiloOf<Node>>>>,
     input: &str,
-) -> Result<ControlFlow<(), String>, Box<dyn Error + Send + Sync>> {
+) -> Result<ControlFlow<(), String>, Failure> {
     let (command, rest) = split(input);
     let answer = match (command, rest, acting.as_mut()) {
         ("/quit", "", _) => return Ok(ControlFlow::Break(())),

@@ -121,9 +121,9 @@ arrive.
    subscribes the grain to the room's stream, and each line then reaches it as
    a message of its own, `Heard`.
 2. [`src/main.rs`](src/main.rs): the silo and the prompt. `/say` is the
-   publisher. `shared::topic` is where the silo is told which types of grain may
-   subscribe. The `Terminal` grain is pinned to the silo and sends what users
-   receive to the prompt.
+   publisher. The `chat` field of `silo!` is where the silo is told which types
+   of grain may subscribe. The `Terminal` grain is pinned to the silo and sends
+   what users receive to the prompt.
 3. [`../prompt/src/lib.rs`](../prompt/src/lib.rs): the prompt, a crate shared
    with [cloud-to-things](../cloud-to-things/README.md).
 4. [`tests/user.rs`](tests/user.rs): the grain's logic tested without a silo.
@@ -134,13 +134,13 @@ arrive.
   in, even from one speaker.
 - **Not exactly once.** A line may arrive twice, when a user took it but did not
   reply in time. It may also not arrive: the topic tries ten times by default
-  and then gives it up, telling only the silo's `undelivered` hook, which this
-  example leaves empty. The attempts are kept in memory. `/quit` drains the
-  silo, which waits for the lines it is still offering, and the program ends
-  with an error, not `silo drained`, when the drain gave some up or was cut
-  short. Lines are lost without a report when the program dies, or stops
-  before the drain, as on a command that no grain answered or when the prompt
-  cannot read or print.
+  and then gives it up, telling only an `undelivered` field of the silo, which
+  this example does not have. The attempts are kept in memory. `/quit` drains
+  the silo, which waits for the lines it is still offering, and the program
+  ends with an error, not `silo drained`, when the drain gave some up or was
+  cut short. A command that no grain answered, or a prompt that cannot read or
+  print, drains it too, and the program then ends with that error, which says
+  nothing of the drain. Lines are lost without a report when the program dies.
 - **`/say` returning means little.** The line is on its way, not received.
 - **Joining and leaving are not instants in the conversation.** A user who has
   joined or left when `/say` runs does or does not get that line. A line said
