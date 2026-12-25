@@ -33,7 +33,8 @@ pub enum Toward<P> {
     /// To whichever peer listens for a grain of this interface, over a link
     /// that finds grains by name. Nobody knows which until it answers, so all
     /// that goes by name to grains of one interface counts as if it went to
-    /// one peer.
+    /// one peer. A message that finds no place here does not wait for one, but
+    /// goes through the directory.
     Name(InterfaceKey),
 }
 
@@ -41,7 +42,8 @@ pub enum Toward<P> {
 /// part of every future that sends to another silo, and has to stay small.
 ///
 /// Two interfaces may have the same key. All that goes by name to their grains
-/// then shares the room of one peer, and one of them may wait for the other.
+/// then shares the room of one peer, and messages to one may go through the
+/// directory because of those to the other.
 /// Nothing else follows from it: the key only says what counts together, never
 /// where a message goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

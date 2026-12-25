@@ -85,8 +85,9 @@ pub trait CallsApi<S: Silo> {
 /// already: that call must not leave. While it has to wait, `grant` hears that
 /// first: for a turn, while the grain `to` has a queue, or, for a one-way
 /// message without a turn, for a place among the requests on their way to its
-/// peer, and then again if it goes on to wait for a turn. A sender gives back
-/// the turn or the place it does not use, and closes `grant` as it stops
+/// peer, and then again if it goes on to wait for a turn. One that is to go by
+/// name does not wait for a place, but hears that there is none. A sender gives
+/// back the turn or the place it does not use, and closes `grant` as it stops
 /// waiting. The silo's own calls take no place, and those it sends on for
 /// another silo ask for theirs with a [`Board`].
 ///

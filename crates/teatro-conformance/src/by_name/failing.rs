@@ -142,6 +142,46 @@ pub async fn by_name_a_hung_holder_leaves_one_message_in_doubt<H: Harness>(bindi
     assert_eq!(town.losses(), []);
 }
 
+/// Messages by name to a holder that does not answer, as one that hangs, may
+/// hold every place of their interface: those to grains on another silo
+/// then arrive through the directory, without waiting for a place.
+pub async fn by_name_a_silent_holder_holds_up_no_other_grain<H: Harness>(binding: H::Binding) {
+    let mut town = Town::new::<H>(binding);
+    town.cluster.in_flight = Capacity::ONE;
+    let hung = town.start(RIGHT, HOLDER).await;
+    let other = town.start(THIRD, HOLDER).await;
+    let sender = town.start(LEFT, CALLER).await;
+    town.advertised(&sender, &[RIGHT, THIRD]).await;
+    for key in [KEY + 1, KEY + 2] {
+        assert_eq!(other.call(key, 0).await, Ok(0));
+    }
+    town.activate(&hung).await;
+    other.rig(Rig::HoldReceipts(true)).await;
+    assert_eq!(sender.post(KEY, 1).await, Ok(()));
+    let receipt = heard(&town.binding, &mut town.held.1).await;
+    other.rig(Rig::HoldReceipts(false)).await;
+    for (key, item) in [(KEY + 1, 2), (KEY + 2, 3)] {
+        let posting = sender.post(key, item);
+        let posted = ended_within(&town.binding, RETRY, posting).await;
+        assert_eq!(posted, Some(Ok(())), "it waited for a place");
+        town.binding.sleep(RETRY).await;
+    }
+    let mut turns = town.turns();
+    turns.sort_unstable();
+    assert_eq!(turns, [(RIGHT, 1), (THIRD, 2), (THIRD, 3)]);
+    assert!(town.lookups(&sender) > 0, "the directory was not asked");
+    let log = sender.log().await;
+    let held = Verdict::To {
+        peer: RIGHT,
+        held: true,
+    };
+    assert_eq!(sent_by(&log, LEFT), [held], "another went by name");
+    drop(receipt);
+    town.settle().await;
+    assert_eq!(town.turns(), []);
+    assert_eq!(town.losses(), []);
+}
+
 /// A sender that remembered a holder that hangs gives it up after one message,
 /// and does not return to it by name.
 pub async fn by_name_a_sender_does_not_return_to_a_holder_it_gave_up<H: Harness>(

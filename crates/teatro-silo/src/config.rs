@@ -418,7 +418,10 @@ pub struct ClusterConfig {
     /// sender beyond it waits for one of them to land, until its message's
     /// deadline or the response timeout. One that a full grain gave back
     /// frees its place, and takes a turn instead of one as it is
-    /// [offered](Self::offers) again. Those to all peers together
+    /// [offered](Self::offers) again. Messages that
+    /// [find their grain by name](crate::cluster#finding-grains-by-name) count
+    /// for each interface as if they went to one peer. One beyond that does
+    /// not wait, but goes through the directory. Those to all peers together
     /// are also bounded by what an unbounded channel of the binding holds,
     /// such as `N` values on embassy, so that every place can come back.
     ///

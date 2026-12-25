@@ -74,6 +74,9 @@ pub(crate) struct Departure<B> {
     /// Whether it waited for that turn, so that its grain may live elsewhere
     /// by now.
     pub(crate) waited: bool,
+    /// Whether it must not leave [by name](super::Toward::Name), as requests
+    /// hold every place it could take. It has neither a turn nor a place.
+    pub(crate) crowded: bool,
 }
 
 /// The first answer to a call or a one-way message that has to wait in the

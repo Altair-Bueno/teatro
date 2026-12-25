@@ -325,7 +325,8 @@ pub(super) enum Offered<M, S: Silo> {
     /// It waited for a turn of the queue of its grain, which may live
     /// elsewhere by now, and has it: it did not leave yet.
     Look(M, Sink<S>, Turn<S>),
-    /// Its link refused it: the grain may live elsewhere now.
+    /// Its link refused it, so the grain may live elsewhere now, or it was to
+    /// go by name and found no place. It did not leave.
     Retry(M, Sink<S>),
     /// It cannot cross a link, or the peer stayed too busy for it
     /// until its deadline, as the loss tells.
@@ -443,6 +444,9 @@ impl<F> Delivery<F> {
                 terms.place = Some(leaving.order);
             } else {
                 sink.keep_place(leaving.order);
+            }
+            if leaving.crowded {
+                return Offered::Retry((), sink);
             }
             (turn, place) = (leaving.turn, leaving.place);
             if leaving.waited

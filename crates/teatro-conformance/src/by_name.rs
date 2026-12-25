@@ -109,6 +109,7 @@ pub use failing::by_name_a_full_grain_takes_the_message_in_its_turn;
 pub use failing::by_name_a_hung_holder_leaves_one_message_in_doubt;
 pub use failing::by_name_a_refused_frame_goes_through_the_directory;
 pub use failing::by_name_a_sender_does_not_return_to_a_holder_it_gave_up;
+pub use failing::by_name_a_silent_holder_holds_up_no_other_grain;
 pub use failing::by_name_fenced_holders_decline_until_their_claims_lapse;
 pub use failing::by_name_messages_wait_out_a_crashed_holder;
 pub use leaving::by_name_drains_of_a_holder_lose_no_message;

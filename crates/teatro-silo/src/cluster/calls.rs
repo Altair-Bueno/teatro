@@ -278,11 +278,16 @@ impl<S: Silo> Calls<S> {
 
     /// Give a one-way message without a turn a place among the requests on
     /// their way to `peer`, or have it wait for one, with its place in the
-    /// `order` of all.
+    /// `order` of all. None waits to go by name: a silo that hangs may hold
+    /// every place of an interface, whose other grains the directory finds.
     fn embark(&mut self, expect: Expect<S>, peer: &Toward<PeerOf<S>>, order: u64) {
         let (all_out, most) = (self.requests.all_out(), self.in_flight);
+        let full = all_out || self.lanes.get(peer).is_some_and(|lane| lane.is_full(most));
+        if full && matches!(peer, Toward::Name(_)) {
+            return Self::turn_away(expect, order);
+        }
         let lane = self.lanes.entry(peer.clone()).or_insert_with(Lane::new);
-        if all_out || lane.is_full(most) {
+        if full {
             if Self::must_wait(&expect.grant, Waits) {
                 let at = lane.waiting.partition_point(|(other, _)| *other < order);
                 lane.waiting.insert(at, (order, expect));
@@ -295,6 +300,20 @@ impl<S: Silo> Calls<S> {
         } else if self.lanes.get(peer).is_some_and(Lane::is_empty) {
             self.lanes.remove(peer);
         }
+    }
+
+    /// Tell the sender of a one-way message that it cannot go by name now. The
+    /// message keeps its place in the `order` of all.
+    fn turn_away(Expect { to, grant, .. }: Expect<S>, order: u64) {
+        let departure = Departure {
+            id: Some(order),
+            to,
+            place: order,
+            turn: None,
+            waited: false,
+            crowded: true,
+        };
+        let _sender_gone = ChannelsOf::<S>::try_send(&grant, Ok(Reply(Box::new(departure))));
     }
 
     /// Tell a sender that it has to wait, [`InLine`] or [for a place](Waits);
@@ -563,6 +582,7 @@ impl<S: Silo> Calls<S> {
             place: order,
             turn: turn.filter(|_| call.is_some()),
             waited,
+            crowded: false,
         };
         let granted = ChannelsOf::<S>::try_send(&grant, Ok(Reply(Box::new(departure))));
         if granted.is_err() {
@@ -796,6 +816,7 @@ pub(crate) mod tests {
     use crate::cluster::Unencoded;
     use crate::config::SiloConfig;
     use crate::host::ChannelsOf;
+    use crate::host::Reply;
     use crate::host::ReplyReceiver;
     use crate::still::Still;
 
@@ -905,7 +926,19 @@ pub(crate) mod tests {
     fn granted(place: &mut ReplyReceiver<Probe>) -> bool {
         core::iter::from_fn(|| ChannelsOf::<Probe>::try_recv(place))
             .flatten()
-            .any(|reply| !reply.0.is::<Waits>() && !reply.0.is::<InLine>())
+            .any(|reply| !reply.0.is::<Waits>() && !reply.0.is::<InLine>() && !is_crowded(&reply))
+    }
+
+    /// Whether `reply` turns a message away that was to go by name.
+    fn is_crowded(reply: &Reply) -> bool {
+        let departure = reply.0.downcast_ref::<Departure<Vec<u8>>>();
+        departure.is_some_and(|departure| departure.crowded)
+    }
+
+    /// Whether the first answer turns a message away that was to go by name.
+    fn turned_away(place: &mut ReplyReceiver<Probe>) -> bool {
+        let answer = ChannelsOf::<Probe>::try_recv(place);
+        answer.is_some_and(|reply| reply.is_ok_and(|reply| is_crowded(&reply)))
     }
 
     /// Give back the place of a request to `peer`.
@@ -995,28 +1028,37 @@ pub(crate) mod tests {
         let [one, other] = [1, 2].map(|name| Toward::Name(Fingerprint::from(name).into()));
         let mut calls = places(8);
         assert!(granted(&mut request_toward(&mut calls, 1, one.clone())));
-        let mut waiting = request_toward(&mut calls, 2, one.clone());
-        assert!(!granted(&mut waiting), "the interface has one place");
+        let mut crowded = request_toward(&mut calls, 2, one.clone());
+        assert!(turned_away(&mut crowded), "the interface has one place");
         assert!(granted(&mut request_toward(&mut calls, 1, other.clone())));
         assert!(granted(&mut request(&mut calls, 1)));
         let (told, mut tells) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         calls.sound(Sound { told });
         land(&mut calls, 1);
         land_toward(&mut calls, other);
+        let mut crowded = request_toward(&mut calls, 2, one.clone());
         assert!(
-            !granted(&mut waiting),
+            turned_away(&mut crowded),
             "another interface's place came back"
         );
-        land_toward(&mut calls, one.clone());
-        assert!(granted(&mut waiting));
         assert_eq!(
             ChannelsOf::<Probe>::try_recv(&mut tells),
             None,
             "a drain waits for what goes by name"
         );
-        land_toward(&mut calls, one);
+        land_toward(&mut calls, one.clone());
         assert_eq!(ChannelsOf::<Probe>::try_recv(&mut tells), Some(0));
         assert_eq!((flying(&calls), calls.lanes.len()), (0, 0));
+        assert!(granted(&mut request_toward(&mut calls, 2, one)));
+    }
+
+    #[test]
+    fn requests_by_name_do_not_wait_while_every_place_is_out() {
+        let name = Toward::Name(Fingerprint::from(1).into());
+        let mut calls = places(1);
+        assert!(granted(&mut request(&mut calls, 1)));
+        assert!(turned_away(&mut request_toward(&mut calls, 2, name)));
+        assert_eq!(calls.lanes.len(), 1, "it left a lane behind");
     }
 
     #[test]

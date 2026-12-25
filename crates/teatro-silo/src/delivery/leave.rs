@@ -53,6 +53,9 @@ pub(super) struct Leaving<S: Silo> {
     pub(super) place: Option<Place<S>>,
     /// Whether it waited for its turn.
     pub(super) waited: bool,
+    /// Whether it must not leave by name, as no place was free. It has neither
+    /// a turn nor a place then.
+    pub(super) crowded: bool,
 }
 
 impl<S: Silo> Asking<S> {
@@ -70,7 +73,7 @@ impl<S: Silo> Asking<S> {
         let place = self
             .toward
             .as_ref()
-            .filter(|_| turn.is_none())
+            .filter(|_| turn.is_none() && !departure.crowded)
             .map(|toward| {
                 let berth = Berth {
                     toward: toward.clone(),
@@ -85,6 +88,7 @@ impl<S: Silo> Asking<S> {
             turn,
             place,
             waited: departure.waited,
+            crowded: departure.crowded,
         })
     }
 }
@@ -104,7 +108,8 @@ impl<F> Delivery<F> {
     /// `to`, a call once the silo awaits its reply, and return how:
     /// while that grain has a queue and it `queues`, once it has a
     /// turn, in the `order` it got when it asked before, if it did,
-    /// and a one-way message without a turn once it has a place.
+    /// and a one-way message without a turn once it has a place, or at
+    /// once when it is to go by name and none is free.
     ///
     /// # Errors
     ///

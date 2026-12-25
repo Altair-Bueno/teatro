@@ -789,6 +789,7 @@ macro_rules! conformance_tests {
             by_name_drains_of_a_sender_lose_no_message_on_its_way,
             by_name_pools_are_found_through_the_directory,
             by_name_fenced_holders_decline_until_their_claims_lapse,
+            by_name_a_silent_holder_holds_up_no_other_grain,
             by_name_a_hung_holder_leaves_one_message_in_doubt,
             by_name_a_sender_does_not_return_to_a_holder_it_gave_up,
             by_name_messages_wait_out_a_crashed_holder,
