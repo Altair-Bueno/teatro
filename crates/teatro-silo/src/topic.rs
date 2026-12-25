@@ -7,6 +7,15 @@
 //!
 //! # Host a topic
 //!
+//! In [`silo!`](crate::silo!), a topic is one field, filled with a
+//! [`part::Topic`](crate::part::Topic):
+//!
+//! ```ignore
+//! news: topic News to [ReaderApi with Heard] in MemoryStores,
+//! ```
+//!
+//! It stands for what follows, which you write for a silo of your own.
+//!
 //! [`shared::topic`] or
 //! [`local::topic`] hosts a topic, with one call of
 //! [`subscriber`](TopicBuilder::subscriber) for each type of grain that

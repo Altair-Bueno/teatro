@@ -5,6 +5,10 @@
 //!
 //! # Host the clock
 //!
+//! In [`silo!`](crate::silo!), it is the field `clock: clock`, filled with a
+//! [`part::Clock`](crate::part::Clock). It stands for what follows, which you
+//! write for a silo of your own.
+//!
 //! Host it with [`local::clock`] or
 //! [`shared::clock`], and route
 //! [`ClockApi<Local>`](crate::clock::ClockApi) or `ClockApi<Shared>`, after the

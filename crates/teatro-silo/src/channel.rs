@@ -7,6 +7,20 @@
 //!
 //! # Host a channel
 //!
+//! In [`silo!`](crate::silo!), a channel is a field, filled with a
+//! [`part::Channel`](crate::part::Channel), and `through` its name ends the
+//! fields that use it:
+//!
+//! ```ignore
+//! outbox: channel in Postcard,
+//! log: pinned LogApi => MessageLog,
+//! orders: stored OrderApi => Order in MemoryStores through outbox,
+//! ```
+//!
+//! They stand for what follows, which you write for a silo of your own.
+//! `in` names the codec of what the channel keeps. In a silo of a cluster write
+//! `channel` alone: the codec is that of the cluster.
+//!
 //! A silo hosts one channel at most, with [`shared::channel`]
 //! or [`local::channel`]. It also routes
 //! [`LogApi`](teatro::system::log::LogApi) to a log, which decides what the

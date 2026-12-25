@@ -34,11 +34,10 @@ Stock reservations, with a persistent channel and no network:
 ```rust
 silo! {
     struct Node on Tokio {
-        codec: Postcard,
         stocks: stored StockApi => Stock in TursoStore through outbox,
         database: pinned DatabaseApi => Database,
         log: pinned LogApi => MessageLog,
-        outbox: channel,
+        outbox: channel in Postcard,
     }
 }
 ```
@@ -152,8 +151,8 @@ Built (210): see "The reply to a call may travel in the transport's own answer t
 
 Each piece lands alone, and `sweep` stays whole after each.
 
-1. The rest of `silo!` over today's engine, but for the kinds of step 2 (203).
-2. The kinds of `silo!` for reminders and topics (203). Their parts take the task of a user's store from the silo, as `Stored` does.
+1. The rest of `silo!` over today's engine (203).
+2. Stores of a user's own with only the local handler trait in the `reminders`, `topic` and `sourced` fields of a silo of several threads (201). Their parts take the task of such a store from the silo, as `Stored` does.
 3. [One handler trait](#what-is-left-of-one-handler-trait), up to dropping the `Send` halves (201).
 4. The steps of [silo-memory.md](silo-memory.md) (202). The largest and least certain piece.
 5. Delete the `Send` traits and give the local ones the plain names (201). It may also come before 4.
@@ -175,12 +174,12 @@ In this order. Steps 1 to 3 land together, as the first two only add lines that 
 4. **Drop the `Send` halves**, crate by crate and side by side: one `LocalHandle` for each `duplicate!` over both, `LocalDispatch` alone, the `Local` context traits, and `async fn` where it reads better (212). Library code that spawns tasks itself, such as the links of teatro-tonic and teatro-nats, keeps its `SharedSilo` bounds. Grains on silos of several threads then get references and a test of one (205).
 5. **Delete** `Handle`, `Query`, `Dispatch`, `Serve`, `Caller` and the rest of the `Send` family, **then rename** the `Local` traits to the plain names. It touches every crate, so nothing else may be unlanded.
 
-For step 2 of the order of work, functions that host reminders and topics with the silo's tasks are written: `reminders_by` and `ScannerJob` in e934cd45 on `201-engine-reminders`, `topic_by` and `subscriber_by` in aa151302 on `201-engine-topics`. They land with the kinds that use them.
+For step 2 of the order of work, functions that host reminders and topics with the silo's tasks are written: `reminders_by` and `ScannerJob` in e934cd45 on `201-engine-reminders`, `topic_by` and `subscriber_by` in aa151302 on `201-engine-topics`. They land with the parts that use them.
 
 ## What this rests on
 
 - **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
-- **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. So did a pinned grain that sends the outcome of a call on with `LocalCallInto`. The engine's own grains, among them those of reminders, topics and channels, have only that trait too. A user's store for reminders or topics that has only it was not tried on several threads.
+- **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. The virtual ones also set reminders, subscribe to topics and take messages of a persistent channel. A pinned one sends the outcome of a call on with `LocalCallInto`. The engine's own grains, among them those of reminders, topics and channels, have only that trait too. A user's store for reminders or topics that has only it was not tried on several threads.
 - **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
 - **Not run:** the UART, the examples above as written.
 

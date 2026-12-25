@@ -6,6 +6,17 @@
 //!
 //! # Host reminders
 //!
+//! In [`silo!`](crate::silo!), they take a field for the clock and one for each
+//! interface with reminders, filled with a [`part::Clock`](crate::part::Clock)
+//! and a [`part::Reminders`](crate::part::Reminders):
+//!
+//! ```ignore
+//! clock: clock,
+//! alarms: reminders LampApi in MemoryStores,
+//! ```
+//!
+//! They stand for what follows, which you write for a silo of your own.
+//!
 //! A silo hosts its [clock](crate::clock), and for each grain interface
 //! with reminders the hosts that [`local::host_reminders`](crate::local::host_reminders)
 //! or [`shared::host_reminders`](crate::shared::host_reminders) returns.
