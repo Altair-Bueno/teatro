@@ -36,7 +36,6 @@ use cloud_to_things_runtime::certificates::Validity;
 use cloud_to_things_runtime::certificates::edge_identity;
 use cloud_to_things_runtime::edges::EdgeSpec;
 use cloud_to_things_runtime::edges::Edges as _;
-use cloud_to_things_runtime::silo;
 use etcd_client::Client;
 use etcd_client::ConnectOptions;
 use rstest::rstest;
@@ -46,7 +45,6 @@ use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Loss;
 use teatro::system::Publish;
-use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
 use teatro::system::TopicApi;
 use teatro_etcd::Credentials;
@@ -63,15 +61,16 @@ use teatro_router::beyond::Beyond;
 use teatro_router::beyond::RouteTable;
 use teatro_router::beyond::Routes;
 use teatro_router::beyond::RoutesApi;
-use teatro_silo::Boot;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Drained;
 use teatro_silo::HostConfig;
-use teatro_silo::Joining;
-use teatro_silo::SendTask;
+use teatro_silo::Running;
 use teatro_silo::SiloConfig;
 use teatro_silo::Undeliverable;
-use teatro_silo::shared;
+use teatro_silo::cluster::Membership;
+use teatro_silo::part::Pinned;
+use teatro_silo::part::Remote;
+use teatro_silo::part::SiloOf;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioLocal;
 use teatro_tonic::Listener;
@@ -461,30 +460,23 @@ async fn the_cloud_reaches_the_devices_of_its_edges_and_hears_them(
     .await;
 }
 
-silo! {
+/// Links over gRPC and no directory beyond its routes.
+type Outsider = Membership<Peer, Postcard, TonicLink, Beyond<Alone<Bytes, Peer>>>;
+
+teatro_silo::silo! {
     /// A silo outside every domain, which names the cloud's border for the
     /// installations and an edge's for the devices.
-    Intruder on Tokio {
-        spawner: SpawnApi<SendTask>,
-        installations: InstallationApi,
-        devices: DeviceApi,
-        telemetry_streams: StreamApi<Telemetry>,
-        table: RoutesApi<Peer>,
+    struct Intruder on Tokio in Outsider {
+        installations: remote InstallationApi,
+        devices: remote DeviceApi,
+        telemetry_streams: remote StreamApi<Telemetry>,
+        table: pinned RoutesApi<Peer> => RouteTable<Peer>,
     }
 }
-teatro_silo::tasks!(Intruder {
-    pinned RouteTable<Peer>,
-    pinned TonicLink,
-    pinned Beyond<Alone<Bytes, Peer>>,
-});
 
 /// A silo presenting `certified`, which calls installations at `cloud`, and
 /// the device of `edge` there.
-fn intruder(
-    certified: &Certified,
-    cloud: &str,
-    edge: (u64, u16),
-) -> (&'static Intruder, teatro_silo::Running<Intruder>) {
+fn intruder(certified: &Certified, cloud: &str, edge: (u64, u16)) -> Running<SiloOf<Intruder>> {
     let at = |endpoint: String| Peer {
         endpoint,
         incarnation: 0,
@@ -496,32 +488,27 @@ fn intruder(
         .every::<StreamApi<Telemetry>>(at(cloud.to_owned()), [])
         .key::<DeviceApi>(key, at(format!("https://127.0.0.1:{port}")), []);
     let settings = certified.settings(loopback(0));
-    let mut boot = Boot::new();
-    let config = HostConfig::default;
     let me = at("https://intruder.invalid:1".to_owned());
     let seed = teatro_tokio::seed().unwrap();
-    let joining = Joining {
+    let cluster = Membership {
         me: me.clone(),
         codec: Postcard,
         seed,
         config: ClusterConfig::default(),
-        links: shared::pin_all(&mut boot, config(), TonicLink::new(me, &settings)),
-        directory: shared::pin_all(&mut boot, config(), Beyond::new(seed, Alone::new())),
+        host: HostConfig::default(),
+        links: TonicLink::new(me, &settings),
+        directory: Beyond::new(seed, Alone::new()),
+        listener: (),
+        upkeep: (),
     };
-    let (undelivered, _reports) = unbounded_channel();
-    let silo: &'static Intruder = Box::leak(Box::new(Intruder {
-        binding: Tokio::new(Handle::current()),
-        config: SiloConfig::default(),
-        spawner: shared::spawner(&mut boot, config()),
-        installations: shared::host_remote(&mut boot, config()),
-        devices: shared::host_remote(&mut boot, config()),
-        telemetry_streams: shared::host_remote(&mut boot, config()),
-        table: shared::pin_all(&mut boot, config(), RouteTable::new(routes)),
-        network: shared::network(&mut boot, joining),
-        undelivered,
-    }));
-    let running = boot.start(silo).unwrap();
-    (silo, running)
+    let intruder = Intruder {
+        cluster,
+        installations: Remote::default(),
+        devices: Remote::default(),
+        telemetry_streams: Remote::default(),
+        table: Pinned::new(RouteTable::new(routes)),
+    };
+    intruder.start(Tokio::new(Handle::current())).unwrap()
 }
 
 /// What a silo presenting `certified` gets of an installation in the cloud
@@ -534,8 +521,8 @@ async fn intrude(
     Result<Option<Power>, CallError>,
     Result<Option<Power>, CallError>,
 ) {
-    let (silo, _running) = intruder(certified, cloud, edge);
-    let client = teatro_silo::Client::new(silo);
+    let running = intruder(certified, cloud, edge);
+    let client = running.client();
     let mut installation = client.grain::<InstallationApi>(InstallationId(1));
     let known = installation.get_device_power(DeviceId(1));
     let installation = timeout(DEADLINE, known).await.unwrap();
