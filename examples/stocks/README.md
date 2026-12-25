@@ -105,8 +105,8 @@ cargo's own lines it prints:
 ## Limits
 
 - Reminders are kept in memory and end with the process, and so do the prices. A
-  silo without a network encodes nothing, so it cannot keep reminders in a durable
-  store. So that its drain is clean, the program first has every stock forget its
-  reminder.
+  silo without a network does not encode its reminders, so it cannot keep them in
+  a durable store. So that its drain is clean, the program first has every stock
+  forget its reminder.
 - A fetch that fails leaves the last price in place, with nothing but the `quote`
   number to tell how old it is.
