@@ -21,6 +21,7 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
 use teatro_silo::Domain;
+use teatro_silo::Held;
 use teatro_silo::Replying;
 use teatro_silo::Seed;
 use teatro_silo::SharedSilo;
@@ -134,14 +135,17 @@ impl NatsListener {
     ///
     /// See [listening and sending](crate::link#listening-and-sending).
     ///
+    /// It lets go of `silo` as the returned future ends or is dropped.
+    ///
     /// # Panics
     ///
     /// A panic while it runs ends the process, as one in a grain does.
-    pub async fn serve<S>(self, silo: &'static S, shutdown: impl Future<Output = ()> + Send)
+    pub async fn serve<S>(self, silo: Held<S>, shutdown: impl Future<Output = ()> + Send)
     where
         S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
-        let client = Client::new(silo);
+        let client = Client::new(&silo);
+        drop(silo);
         self.run(shutdown, |from, frame, answering| {
             if answering {
                 let taken = client.receive_answering(from, frame);
@@ -160,11 +164,12 @@ impl NatsListener {
     /// # Panics
     ///
     /// A panic while it runs ends the process here too.
-    pub async fn serve_local<S>(self, silo: &'static S, shutdown: impl Future<Output = ()>)
+    pub async fn serve_local<S>(self, silo: Held<S>, shutdown: impl Future<Output = ()>)
     where
         S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
-        let client = Client::new(silo);
+        let client = Client::new(&silo);
+        drop(silo);
         self.run(shutdown, |from, frame, answering| {
             if answering {
                 let taken = client.receive_answering_local(from, frame);

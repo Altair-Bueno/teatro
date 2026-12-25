@@ -239,8 +239,9 @@ impl<P, C> Publisher<P, C> {
 impl<P: Clone, C: Decode<P>> Publisher<P, C> {
     /// Publish every silo joining or leaving on the silo's [`Silos`] topic
     /// while it is this silo's turn, standing by while it is another's. Spawn
-    /// it next to the silo once it started; it runs until dropped. A panic
-    /// in it, such as of the codec, ends the process.
+    /// it next to the silo once it started; it runs until dropped, and `client`
+    /// keeps the silo until then, also once that has stopped: abort its task
+    /// after the drain. A panic in it, such as of the codec, ends the process.
     pub async fn publish<S>(self, client: Client<S>)
     where
         P: Clone + Send + 'static,

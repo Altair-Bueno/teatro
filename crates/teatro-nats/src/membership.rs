@@ -185,7 +185,7 @@ where
 {
     fn run(self, silo: Accompanied<S>) -> <flavor as Flavor>::Boxed<CompanionResult> {
         Box::pin(async move {
-            let node = silo.silo();
+            let node = silo.silo().clone();
             let mut asked = false;
             let drained = async {
                 silo.drained().await;
@@ -210,7 +210,7 @@ where
 impl<S: silo_trait> Companion<S, flavor> for Upkeep {
     fn run(self, silo: Accompanied<S>) -> <flavor as Flavor>::Boxed<CompanionResult> {
         Box::pin(async move {
-            let node = silo.silo();
+            let node = silo.silo().clone();
             let _dropped_where_it_stands = silo.until_drained(Self::run(self, node)).await;
             Ok(())
         })

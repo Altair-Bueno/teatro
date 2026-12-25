@@ -131,10 +131,12 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
     /// Resolve `shutdown` before draining the silo, and drain it once this
     /// returned. See [handing items out](crate::topic#handing-items-out).
     ///
+    /// It lets go of `silo` as the returned future ends or is dropped.
+    ///
     /// # Panics
     ///
     /// A panic while it runs ends the process, as one in a grain does.
-    pub async fn serve<S>(self, silo: &'static S, shutdown: impl Future<Output = ()> + Send)
+    pub async fn serve<S>(self, silo: Held<S>, shutdown: impl Future<Output = ()> + Send)
     where
         S: SharedSilo,
         C: Decode<T::Key> + Decode<T::Item>,
@@ -147,7 +149,7 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
     /// thread.
     ///
     /// A panic while it runs ends the process here too.
-    pub async fn serve_local<S>(self, silo: &'static S, shutdown: impl Future<Output = ()>)
+    pub async fn serve_local<S>(self, silo: Held<S>, shutdown: impl Future<Output = ()>)
     where
         S: Silo,
         C: Decode<T::Key> + Decode<T::Item>,
@@ -156,7 +158,7 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
         self.run::<S, Local>(silo, shutdown).await;
     }
 
-    async fn run<S, F>(self, silo: &'static S, shutdown: impl Future<Output = ()>)
+    async fn run<S, F>(self, silo: Held<S>, shutdown: impl Future<Output = ()>)
     where
         S: Silo,
         F: Flavor,
@@ -166,7 +168,7 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
         let Self {
             serving, consumers, ..
         } = self;
-        let silo = &Held::of(silo);
+        let silo = &silo;
         let shutdown = shutdown.shared();
         let mut types: Vec<_> = consumers
             .into_iter()

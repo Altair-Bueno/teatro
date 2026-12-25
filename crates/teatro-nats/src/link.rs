@@ -150,6 +150,7 @@ use teatro::system::Transmit;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
+use teatro_silo::Held;
 use teatro_silo::Local;
 use teatro_silo::Shared;
 use teatro_silo::SharedSilo;
@@ -235,8 +236,11 @@ where
         let wait = cx.silo().config().response_timeout;
         let sent = self.pack(&to, frame, wait).and_then(|shipment| {
             let departure = sealed::Departure { to, shipment };
-            let departed =
-                <<S as Silo>::Flavor as sealed::Departs<S>>::depart(cx.share_silo(), departure);
+            let departed = <<S as Silo>::Flavor as sealed::Departs<S>>::depart(
+                cx.silo().binding(),
+                cx.share_silo(),
+                departure,
+            );
             departed.then_some(()).ok_or(Refused)
         });
         ready(Ok(sent))
@@ -248,6 +252,7 @@ where
 mod sealed {
     use core::fmt;
 
+    use teatro_silo::Held;
     use teatro_silo::Silo;
 
     /// A frame that is about to leave.
@@ -276,9 +281,9 @@ mod sealed {
         reason = "nobody outside this crate can name it, which seals it"
     )]
     pub trait Departs<S: Silo> {
-        /// Run the delivery of `departure` on `silo`, and tell whether the
-        /// executor took it.
-        fn depart(silo: &'static S, departure: Departure) -> bool;
+        /// Run the delivery of `departure` on `binding`, that of `silo`, and
+        /// tell whether the executor took it.
+        fn depart(binding: &S::Binding, silo: Held<S>, departure: Departure) -> bool;
     }
 }
 
@@ -296,15 +301,14 @@ where
     S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     shared_bounds
 {
-    fn depart(silo: &'static S, departure: sealed::Departure) -> bool {
+    fn depart(binding: &S::Binding, silo: Held<S>, departure: sealed::Departure) -> bool {
         let sealed::Departure { to, shipment } = departure;
-        let binding = silo.binding();
         let task = Box::pin(async move {
-            let (landed, elapsed) = shipment.deliver(binding).await;
+            let (landed, elapsed) = shipment.deliver(silo.binding()).await;
             let Landed {
                 frame, fate, reply, ..
             } = landed;
-            let client = Client::new(silo);
+            let client = Client::new(&silo);
             match reply {
                 // Apart, so that no other frame makes room for it.
                 Some(reply) => Box::pin(client.answered_method(to, frame, reply)).await,

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use teatro_silo::Binding as _;
+use teatro_silo::Held;
 use teatro_silo::Silo;
 use teatro_silo::fatal;
 
@@ -40,14 +41,15 @@ impl Upkeep {
     }
 
     /// Take turns with the other silos of the cluster at removing what
-    /// ended sessions left, waiting on `silo`'s clock. Runs until dropped. A
-    /// panic in it ends the process.
-    pub async fn run<S: Silo>(self, silo: &'static S) {
-        fatal("the NATS upkeep", self.sweep(silo)).await;
+    /// ended sessions left, waiting on `silo`'s clock. Runs until dropped, and
+    /// keeps the silo until then, also once that has stopped. A panic in it
+    /// ends the process.
+    pub async fn run<S: Silo>(self, silo: Held<S>) {
+        fatal("the NATS upkeep", self.sweep(&*silo)).await;
     }
 
     /// Whoever takes the turn first sweeps; the turn expires for the next.
-    async fn sweep<S: Silo>(&self, silo: &'static S) {
+    async fn sweep<S: Silo>(&self, silo: &S) {
         let turn = self.ledger.turn();
         loop {
             silo.binding().sleep(self.sweep_every).await;

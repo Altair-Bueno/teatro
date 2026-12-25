@@ -169,7 +169,7 @@ where
                 Err(Loss::Undecodable)
             };
             published.map_err(|loss| {
-                given_up::<TopicApi<T>, Publish<T>, S>(cx.share_silo(), loss);
+                given_up::<TopicApi<T>, Publish<T>, S>(&cx.share_silo(), loss);
                 NoReply
             })
         }
