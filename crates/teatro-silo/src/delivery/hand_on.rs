@@ -11,6 +11,7 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 
+use crate::activator::Trust;
 use crate::binding::Binding as _;
 use crate::binding::Route;
 use crate::cluster::BufferOf;
@@ -25,6 +26,7 @@ use crate::delivery::grain::Refusal;
 use crate::delivery::link::Handed;
 use crate::delivery::link::Offered;
 use crate::delivery::link::Terms;
+use crate::delivery::link::To;
 use crate::delivery::loss::give_up;
 use crate::delivery::loss::give_up_queued;
 use crate::delivery::loss::given_up_by;
@@ -82,7 +84,7 @@ impl<F> Delivery<F> {
             key,
             (request, sink),
             Some(until),
-            fresh,
+            Trust::unless(fresh),
             crosses,
             (false, None),
             (Patience::Hasty, need),
@@ -98,6 +100,7 @@ impl<F> Delivery<F> {
                 Refusal::Refused((_, sink))
                 | Refusal::Full((_, sink))
                 | Refusal::Ended((_, sink))
+                | Refusal::ByName(_, (_, sink))
                 | Refusal::Fenced(_, _, (_, sink)),
             ) => (false, sink),
             Err(Refusal::Remote(_, at, (request, sink))) => {
@@ -245,7 +248,7 @@ impl<F> Delivery<F> {
                 key.clone(),
                 unrun,
                 Some(until),
-                true,
+                Trust::Fresh,
                 true,
                 (false, None),
                 (Patience::Wait, need),
@@ -373,8 +376,15 @@ impl<F> Delivery<F> {
                 last,
                 place: None,
             };
-            match alloc::boxed::Box::pin(Self::transmit_encoded::<S>(
-                silo, peer, to, key, payload, sink, &mut terms, None,
+            match alloc::boxed::Box::pin(Self::transmit_encoded(
+                silo,
+                To(peer),
+                to,
+                key,
+                payload,
+                sink,
+                &mut terms,
+                None,
             ))
             .await
             {

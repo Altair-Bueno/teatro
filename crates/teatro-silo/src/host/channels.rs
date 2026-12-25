@@ -61,6 +61,10 @@ pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>
     OnSilo(Mailbox<I, S, R>, Duration),
     /// The silo holding the grain.
     Remote(PeerOf<S>),
+    /// Nothing is known of the grain, so the sender lets the interface's
+    /// [grain link](crate::silo::Route::grain_link) find it by its name, as
+    /// it asked to when it could.
+    ByName,
     /// The silo is fenced, and claims no grain until it renewed its lease:
     /// another silo may take the grain over once its claims lapse, this
     /// long from now.
@@ -81,6 +85,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
         match self {
             Self::OnSilo(..) => f.write_str("OnSilo"),
             Self::Remote(peer) => f.debug_tuple("Remote").field(peer).finish(),
+            Self::ByName => f.write_str("ByName"),
             Self::Fenced(lapse_in) => f.debug_tuple("Fenced").field(lapse_in).finish(),
             Self::Draining => f.write_str("Draining"),
             Self::Nowhere => f.write_str("Nowhere"),

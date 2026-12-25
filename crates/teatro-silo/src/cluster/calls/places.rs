@@ -34,7 +34,26 @@ pub enum Toward<P> {
     /// that finds grains by name. Nobody knows which until it answers, so all
     /// that goes by name to grains of one interface counts as if it went to
     /// one peer.
-    Name(Fingerprint),
+    Name(InterfaceKey),
+}
+
+/// Two bytes folded from the fingerprint of an interface, as a [`Toward`] is
+/// part of every future that sends to another silo, and has to stay small.
+///
+/// Two interfaces may have the same key. All that goes by name to their grains
+/// then shares the room of one peer, and one of them may wait for the other.
+/// Nothing else follows from it: the key only says what counts together, never
+/// where a message goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InterfaceKey([u8; 2]);
+
+impl From<Fingerprint> for InterfaceKey {
+    fn from(interface: Fingerprint) -> Self {
+        let whole = interface.get();
+        let half = whole ^ (whole >> 32);
+        let [low, high, ..] = (half ^ (half >> 16)).to_le_bytes();
+        Self([low, high])
+    }
 }
 
 /// A place that is out.
@@ -129,5 +148,30 @@ impl<S: Silo> Places<S> {
 
     pub(super) const fn all_out(&self) -> bool {
         self.out >= self.room
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use core::net::SocketAddr;
+
+    use super::Toward;
+
+    /// Room for an interface comes out of what these peers leave unused.
+    #[test]
+    fn places_are_no_larger_for_peers_with_an_address_or_a_name() {
+        const fn grows<P>() -> bool {
+            size_of::<Toward<P>>() > size_of::<P>()
+        }
+        assert!(!grows::<SocketAddr>() && !grows::<String>());
+        assert!(!grows::<Box<str>>() && !grows::<Arc<str>>());
+    }
+
+    #[test]
+    fn places_grow_by_two_bytes_for_peers_with_a_number() {
+        assert_eq!((size_of::<Toward<u8>>(), align_of::<Toward<u8>>()), (3, 1));
     }
 }

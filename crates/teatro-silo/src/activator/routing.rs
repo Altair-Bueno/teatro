@@ -19,6 +19,7 @@ use super::Resolve;
 use super::Settlement;
 use super::Slot;
 use super::Stage;
+use super::Trust;
 use super::Whereabouts;
 use super::directory::is_me;
 use crate::binding::Binding as _;
@@ -39,7 +40,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         Resolve {
             key,
             reply,
-            fresh,
+            trust,
             crosses,
             foreign,
             from,
@@ -50,7 +51,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let draining = self.stage.draining();
         let standalone = silo.network().is_none();
         if draining && !(standalone && need == Need::Outcome && self.wakes()) {
-            return self.redirect(silo, key, reply, (fresh, crosses));
+            return self.redirect(silo, key, reply, (trust, crosses));
         }
         if self.stage == Stage::Leaving && self.on_silo(silo, &key) {
             return match foreign {
@@ -63,7 +64,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let ttl = self.locating.ttl;
         // A peer sent the message on, or did not take it. The directory may
         // name that one here until it heard of its drain.
-        let sent_on = fresh && reply.from.is_some() && self.on_silo(silo, &key);
+        let sent_on = trust == Trust::Fresh && reply.from.is_some() && self.on_silo(silo, &key);
         match self.slots.get_mut(&key) {
             Some(Slot::Active(active))
                 if !active.fenced && ChannelsOf::<S>::room(&active.mailbox).is_some() =>
@@ -86,7 +87,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 return Plan::Done;
             }
             Some(Slot::Elsewhere { at, since })
-                if !fresh && ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
+                if trust != Trust::Fresh
+                    && ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
             {
                 self.choices.send(silo, at, &reply);
                 return Plan::Done;
@@ -97,10 +99,11 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Self::refuse(silo, &reply, lapse);
             return Plan::Done;
         }
+        let by_name = trust == Trust::ByName;
         let plan = match self.slots.remove(&key) {
             Some(Slot::Active(active)) if active.fenced => {
                 let claim = active.claim;
-                self.place(silo, key, (reply, sent_on), (Some(active), claim))
+                self.place(silo, key, (reply, sent_on), (Some(active), claim), false)
             }
             Some(Slot::Active(active)) => {
                 let claim = active.claim;
@@ -108,9 +111,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
             Some(Slot::Pending {
                 previous, claim, ..
-            }) => self.place(silo, key, (reply, sent_on), (previous, claim)),
+            }) => self.place(silo, key, (reply, sent_on), (previous, claim), by_name),
             Some(Slot::Elsewhere { .. }) | None => {
-                self.place(silo, key, (reply, sent_on), (None, None))
+                self.place(silo, key, (reply, sent_on), (None, None), by_name)
             }
         };
         if draining && matches!(plan, Plan::Start(..)) {
@@ -222,18 +225,17 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// the directory where the grain lives, claiming nothing. The outcome of a
     /// call goes to an activation that another outcome started, as long as that
     /// takes messages: it may be asked to retire only once this one arrived.
-    /// Unless
-    /// `fresh`, the silo remembered to hold the grain is trusted. A
-    /// standalone silo has nowhere to send it. While the silo is fenced, only
-    /// the senders to a grain whose activation still runs here wait for the
-    /// claims to lapse: a draining silo claims nothing for the others, and may
-    /// stay fenced for good.
+    /// Unless [`Fresh`](Trust::Fresh), the silo remembered to hold the grain is
+    /// trusted. A standalone silo has nowhere to send it. While the silo is
+    /// fenced, only the senders to a grain whose activation still runs here
+    /// wait for the claims to lapse: a draining silo claims nothing for the
+    /// others, and may stay fenced for good.
     fn redirect(
         &mut self,
         silo: &'static S,
         key: I::Key,
         reply: Asking<I, S, Q>,
-        (fresh, crosses): (bool, bool),
+        (trust, crosses): (Trust, bool),
     ) -> Plan<I, S, Q> {
         if silo.network().is_none() {
             return Plan::Done;
@@ -282,7 +284,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 return Plan::Done;
             }
             Some(Slot::Elsewhere { at, since })
-                if !fresh && ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
+                if trust != Trust::Fresh
+                    && ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
             {
                 self.choices.send(silo, at, &reply);
                 return Plan::Done;

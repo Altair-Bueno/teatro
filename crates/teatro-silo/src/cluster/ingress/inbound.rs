@@ -43,6 +43,7 @@ use super::relay::rest;
 use super::requests::is_peer;
 use super::requests::may_send_on;
 use crate::ActivatorApi;
+use crate::activator::Trust;
 use crate::attempt::Attempts;
 use crate::attempt::Offered;
 use crate::binding::Binding;
@@ -206,6 +207,7 @@ impl<S: Silo> Terms<S> {
                 Err((crate::Declined::Busy, sink))
             }
             refusal @ (Refusal::Remote(..)
+            | Refusal::ByName(..)
             | Refusal::Fenced(..)
             | Refusal::Refused(_)
             | Refusal::Full(_)
@@ -376,7 +378,7 @@ where
                 key,
                 (request, sink),
                 until,
-                true,
+                Trust::Fresh,
                 true,
                 (false, from),
                 (Patience::Refuse, need),
@@ -415,7 +417,9 @@ where
                     frame.header.leave = Some(Duration::ZERO);
                     (sink, Duration::ZERO, Loss::Full)
                 }
-                Refusal::Refused((_, sink)) | Refusal::Ended((_, sink)) => {
+                Refusal::Refused((_, sink))
+                | Refusal::Ended((_, sink))
+                | Refusal::ByName(_, (_, sink)) => {
                     let why = (need, kept.loss(Loss::Refused));
                     return give_up(silo, (header, &origin), why, sink, receipt);
                 }
@@ -528,8 +532,7 @@ where
                 };
                 (key, value) = match refusal {
                     Refusal::Remote(holder, at, (request, sink)) if attempt.again() => {
-                        let to = (holder, at.clone());
-                        let copy = arrival.frame.clone();
+                        let (to, copy) = ((holder, at.clone()), arrival.frame.clone());
                         match Relay::<F, S>::transmit_to::<I>(silo, to, copy, times, &mut None)
                             .await
                         {
@@ -576,9 +579,11 @@ where
                         }
                         (at, (request, sink))
                     }
-                    refusal @ (Refusal::Refused(_) | Refusal::Full(_) | Refusal::Ended(_)) => {
-                        let loss = refusal.loss(kept);
-                        let (_, sink) = refusal.into_value();
+                    refusal @ (Refusal::Refused(_)
+                    | Refusal::Full(_)
+                    | Refusal::Ended(_)
+                    | Refusal::ByName(..)) => {
+                        let (loss, (_, sink)) = (refusal.loss(kept), refusal.into_value());
                         return terms.lost(silo, loss, sink, arrival.receipt);
                     }
                 };
@@ -610,7 +615,7 @@ where
             key,
             value,
             times.waits_until(),
-            fresh,
+            Trust::unless(fresh),
             matches!(terms.header.kind, Kind::Send | Kind::Call(_)),
             (!fresh && may_send_on(silo, &terms.origin), from),
             (terms.patience, terms.pressing),

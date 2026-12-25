@@ -21,6 +21,7 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Attempt;
 use teatro::system::DirectoryApi;
+use teatro::system::GrainLinkApi;
 use teatro::system::Held;
 use teatro::system::LinkApi;
 use teatro::system::Located;
@@ -29,6 +30,7 @@ use teatro::system::SpawnApi;
 use teatro::system::Unrunnable;
 
 use crate::activator::ActivatorApi;
+use crate::activator::Trust;
 use crate::binding::Binding;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
@@ -300,23 +302,31 @@ where
             Target::Activator(activator) => Some(activator.clone()),
         };
         if let Some(activator) = activator {
-            let mut fresh = false;
+            let mut trust = Trust::Remembered;
             loop {
                 let resolved = Delivery::<F>::resolve(
                     silo,
                     activator.clone(),
                     key.clone(),
                     delivery::until(silo, None),
-                    (fresh, false, false, asker.clone()),
+                    (trust, false, false, asker.clone()),
                     Need::Needed,
                 );
                 match resolved.await {
                     Some(Resolved::OnSilo(..)) => break,
-                    Some(Resolved::Remote(holder)) if !fresh && asker.as_ref() == Some(&holder) => {
-                        fresh = true;
+                    Some(Resolved::Remote(holder))
+                        if trust != Trust::Fresh && asker.as_ref() == Some(&holder) =>
+                    {
+                        trust = Trust::Fresh;
                     }
                     Some(Resolved::Remote(holder)) => return Offered::Elsewhere(holder),
-                    Some(Resolved::Draining | Resolved::Nowhere | Resolved::Fenced(_)) | None => {
+                    Some(
+                        Resolved::Draining
+                        | Resolved::Nowhere
+                        | Resolved::Fenced(_)
+                        | Resolved::ByName,
+                    )
+                    | None => {
                         return Offered::Unknown;
                     }
                 }
@@ -348,7 +358,7 @@ where
         };
         let (sender, answer) = ChannelsOf::<S>::channel(Capacity::ONE);
         let mut value = (request, Box::new(attempted), Sink::awaiting(sender));
-        let mut fresh = false;
+        let mut trust = Trust::Remembered;
         loop {
             let delivered = Delivery::<F>::deliver_to(
                 silo,
@@ -356,7 +366,7 @@ where
                 key,
                 value,
                 None,
-                fresh,
+                trust,
                 false,
                 (false, asker.as_ref()),
                 (patience, Need::Needed),
@@ -371,16 +381,17 @@ where
             match delivered {
                 Ok(()) => return Offered::Queued(answer),
                 Err(Refusal::Remote(holder, at, back))
-                    if !fresh && asker.as_ref() == Some(&holder) =>
+                    if trust != Trust::Fresh && asker.as_ref() == Some(&holder) =>
                 {
                     (key, value) = (at, back);
-                    fresh = true;
+                    trust = Trust::Fresh;
                 }
                 Err(Refusal::Remote(holder, ..)) => return Offered::Elsewhere(holder),
                 Err(
                     Refusal::Refused(_)
                     | Refusal::Full(_)
                     | Refusal::Ended(_)
+                    | Refusal::ByName(..)
                     | Refusal::Fenced(..),
                 ) => return Offered::Unknown,
             }
@@ -549,6 +560,8 @@ where
     Envelope<CallsApi<S>, S>: Send,
     Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    Mailbox<GrainLinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    Envelope<GrainLinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
     fn task(task: Carrying<J, S>) -> SendTask {
         Box::pin(Job::<Self>::run(task))

@@ -7,6 +7,13 @@
 //! failure although the request was served. A release may never be served,
 //! which nobody hears.
 //!
+//! In a world with [names](Budget::names), the interface has a grain link. Its
+//! mailbox holds one hint, so that later ones may find no room, and it takes
+//! them late. A message by name reaches any silo that listens, whatever the
+//! directory says: the other silo stops listening late or never, and may hang,
+//! and then nobody hears of the message but its sender, later. Nor does
+//! anybody of a message lost on its way.
+//!
 //! Left out:
 //!
 //! - an answer that is never reported: a claim served after its own release
@@ -26,6 +33,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::num::NonZeroUsize;
 use core::task::Context;
 use core::task::Poll;
 use core::task::Waker;
@@ -40,17 +48,22 @@ use teatro::system::IngressApi;
 use super::Activator;
 use super::Decide as _;
 use super::Drain;
+use super::Evict;
 use super::Mode;
 use super::Overdue;
 use super::Parked;
 use super::Plan;
 use super::Question;
+use super::Relocated;
 use super::Resolve;
 use super::Retired;
 use super::Seed;
 use super::Settled;
 use super::Settlement;
 use super::Slot;
+use super::Trust;
+use super::Whereabouts;
+use super::named::Hint;
 use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::binding::Silo;
@@ -263,6 +276,89 @@ enum Event {
     /// These happen to the silo's lease while the activator next asks the
     /// spawner.
     Meanwhile(&'static [Lease]),
+    /// A sender asks for the grain that can have it found by name.
+    AsksByName,
+    /// A message that went by name ends there.
+    Finds(End),
+    /// The sender of a message in doubt tells the activator: one that went to
+    /// the other silo, or, with this one, by name.
+    Doubts(u8),
+    Around(Around),
+}
+
+/// What the grain link and the other silo do by themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Around {
+    /// The link takes the next hint out of its mailbox.
+    Takes,
+    Listens,
+    Ceases,
+    /// The other silo answers nobody any more, though it is still listened for.
+    Hangs,
+}
+
+/// Where a message that went by name ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Here,
+    Other,
+    /// Nobody listens, as the sender hears.
+    Nobody,
+    /// Nobody hears of it.
+    Lost,
+}
+
+impl Names {
+    /// Put `hint` into the link's mailbox, if it has room.
+    fn take_in(&mut self, hint: Hint) -> bool {
+        let room = self.hint.is_none();
+        if room {
+            self.hint = Some(hint == Hint::Listen);
+        }
+        room
+    }
+
+    /// Do what happens to the link or the other silo.
+    fn step(&mut self, around: Around) {
+        match around {
+            Around::Takes => self.comes.0 = self.hint.take().unwrap_or(self.comes.0),
+            Around::Listens => self.comes.1 = true,
+            Around::Ceases => self.comes.1 = false,
+            Around::Hangs => self.hung = true,
+        }
+    }
+
+    /// What may happen next, when the other silo holds the grain or not.
+    fn events(&self, held: bool, left: Budget) -> impl Iterator<Item = Event> {
+        let sent = self.going > 0;
+        [
+            (left.names > 0, Event::AsksByName),
+            (self.hint.is_some(), Event::Around(Around::Takes)),
+            (sent && self.comes.0, Event::Finds(End::Here)),
+            (sent && self.comes.1, Event::Finds(End::Other)),
+            (
+                sent && !self.comes.0 && !self.comes.1,
+                Event::Finds(End::Nobody),
+            ),
+            (sent && left.losses > 0, Event::Finds(End::Lost)),
+            (self.doubts.0 > 0, Event::Doubts(THIS)),
+            (self.doubts.1 > 0, Event::Doubts(OTHER)),
+            (
+                held && !self.comes.1 && !self.hung,
+                Event::Around(Around::Listens),
+            ),
+            (
+                !held && self.comes.1 && !self.hung,
+                Event::Around(Around::Ceases),
+            ),
+            (
+                left.hangs > 0 && (held || self.comes.1),
+                Event::Around(Around::Hangs),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(may, event)| may.then_some(event))
+    }
 }
 
 /// What happens to the silo's lease, as [`Event`] tells.
@@ -298,6 +394,31 @@ struct Budget {
     drains: u8,
     refusals: u8,
     meanwhiles: u8,
+    /// Asks that can go by name: the interface has no grain link without any.
+    names: u8,
+    hangs: u8,
+}
+
+/// The grain link, and what the other silo and the messages do with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct Names {
+    /// The hint in the link's mailbox: whether it is to listen.
+    hint: Option<bool>,
+    /// Whether messages for the grain come here, and to the other silo.
+    comes: (bool, bool),
+    /// Whether the other silo hangs.
+    hung: bool,
+    /// How many messages are on their way by name.
+    going: u8,
+    /// How many messages by name, and to the other silo, are in doubt, which
+    /// the activator did not hear yet.
+    doubts: (u8, u8),
+    /// Whether the activator heard of a doubt, and no location since.
+    doubted: bool,
+    /// Whether the last `Listen` found no room.
+    unheard: bool,
+    /// The first thing that went wrong.
+    wrong: Option<&'static str>,
 }
 
 struct Activation {
@@ -398,6 +519,8 @@ struct World {
     meanwhile: &'static [Lease],
     /// How often each event may happen, and how often it still may.
     given: Budget,
+    /// The grain link, if the interface has one.
+    names: Option<Names>,
     left: Budget,
 }
 
@@ -409,6 +532,7 @@ impl World {
             locations: Capacity::Unbounded,
             ttl: None,
             prefer_own_silo,
+            by_name: left.names > 0,
         };
         let mailbox = Capacity::from_const(8);
         Self {
@@ -450,6 +574,7 @@ impl World {
             refusing: false,
             meanwhile: &[],
             given: left,
+            names: (left.names > 0).then(Names::default),
             left,
         }
     }
@@ -471,8 +596,12 @@ impl World {
             }
             Plan::Locate(_, question) => self.requests.push(Request::Lookup(question)),
             Plan::StartEach(..) | Plan::Seek(..) => unreachable!("the grain is not stateless"),
-            Plan::Release(_, claim) => self.requests.push(Request::Release(claim, None)),
+            Plan::Release(_, claim) => {
+                self.hint();
+                self.requests.push(Request::Release(claim, None));
+            }
             Plan::Hand(_, claim, question) => {
+                self.hint();
                 self.requests.push(Request::Release(claim, Some(question)));
             }
             Plan::Start(seed, active, replies) => {
@@ -489,6 +618,7 @@ impl World {
                         .activator
                         .unstarted(self.silo, seed, active.claim, fenced);
                     if let Some((_, claim)) = unclaimed {
+                        self.hint();
                         self.requests.push(Request::Release(claim, None));
                     }
                     self.activator.settle_drain();
@@ -515,9 +645,108 @@ impl World {
                 });
                 self.activator
                     .started(self.silo, GRAIN, active, &replies, fenced);
+                self.hint();
             }
         }
         self.activator.settle_drain();
+    }
+
+    /// Tell the grain link whether this silo holds the grain, as a turn does.
+    fn hint(&mut self) {
+        let Some(names) = &mut self.names else {
+            return;
+        };
+        let holds = self.activator.holds(&GRAIN);
+        let stands = matches!(self.holder, Some((THIS, _)))
+            || self.running.iter().any(|activation| activation.lapsed);
+        self.activator.named().update(&GRAIN, holds, |_, hint| {
+            if hint == Hint::Listen && !stands {
+                names.wrong = Some("the grain link listens without a claim");
+            }
+            let room = names.take_in(hint);
+            names.unheard = hint == Hint::Listen && !room;
+            room
+        });
+    }
+
+    /// Tell the grain link what it is owed, as every turn does first.
+    fn catch_up(&mut self) {
+        if let Some(names) = &mut self.names
+            && let Some(named) = &mut self.activator.named
+        {
+            named.catch_up(|_, hint| names.take_in(hint));
+        }
+    }
+
+    /// A sender hears that the grain is to be found by name.
+    fn name(&mut self) {
+        let known = !self.running.is_empty() || self.covered().is_some();
+        let shut = self.fenced || self.activator.stage.draining();
+        let Some(names) = &mut self.names else {
+            unreachable!("there is no grain link");
+        };
+        names.going += 1;
+        if known {
+            names.wrong = Some("a grain that runs here was sent for by name");
+        } else if shut {
+            names.wrong = Some("a silo fenced or draining sent by name");
+        } else if names.doubted {
+            names.wrong = Some("a message followed one in doubt by name");
+        }
+    }
+
+    /// A message that went by name ends at `end`.
+    fn find(&mut self, end: End) {
+        let Some(names) = &mut self.names else {
+            return;
+        };
+        names.going -= 1;
+        match end {
+            End::Lost => {
+                self.left.losses -= 1;
+                names.doubts.0 += 1;
+            }
+            End::Other if names.hung => names.doubts.0 += 1,
+            End::Other if self.claim().is_none() => {}
+            // A silo that no longer holds the grain sends the message on.
+            End::Here | End::Other => {
+                let fresh = end == End::Other;
+                self.ask(true, Trust::unless(fresh), Some(OTHER));
+            }
+            End::Nobody => self.ask(true, Trust::Fresh, None),
+        }
+    }
+
+    /// The activator hears that nobody knows whether a message arrived that
+    /// went to `peer`, or by name when that is this silo.
+    fn doubt(&mut self, peer: u8) {
+        self.catch_up();
+        let before = self.waits();
+        let remembered = matches!(
+            self.activator.slots.get(&GRAIN),
+            Some(Slot::Elsewhere { .. })
+        );
+        let plan = if peer == THIS {
+            let (key, from) = (GRAIN, THIS);
+            self.activator
+                .decide(self.silo, Relocated { key, peer, from })
+        } else {
+            self.activator.decide(self.silo, Evict { key: GRAIN, peer })
+        };
+        self.act(plan);
+        let after = self.waits();
+        let Some(names) = &mut self.names else {
+            return;
+        };
+        if peer == THIS {
+            names.doubts.0 -= 1;
+            if before != after {
+                names.wrong = Some("a doubt changed what is known of the grain");
+            }
+        } else {
+            names.doubts.1 -= 1;
+        }
+        names.doubted |= after.0 == 0 && (peer == THIS || remembered);
     }
 
     /// Do what `event` does to the silo's lease.
@@ -585,6 +814,7 @@ impl World {
     }
 
     fn answer(&mut self, question: Question, lost: bool) {
+        self.catch_up();
         let at = self.answers.iter().position(|(of, _)| *of == question);
         let (_, settlement) = self.answers.remove(at.unwrap());
         self.answering = Some(question);
@@ -607,6 +837,7 @@ impl World {
     }
 
     fn report(&mut self, generation: u64) {
+        self.catch_up();
         self.ended.retain(|ended| *ended != generation);
         let (offer, offered) = Wires::channel(Capacity::ONE);
         self.offers.push(offered);
@@ -620,18 +851,19 @@ impl World {
     }
 
     /// A sender asks for the grain, trusting where the activator remembers it
-    /// to live unless `fresh`. The message came `from` the other silo, or
-    /// from this one.
-    fn ask(&mut self, crosses: bool, fresh: bool, from: Option<u8>) {
-        self.resolve((crosses, fresh), from, Need::Needed);
+    /// to live as far as `trust` says. The message came `from` the other silo,
+    /// or from this one.
+    fn ask(&mut self, crosses: bool, trust: Trust, from: Option<u8>) {
+        self.resolve((crosses, trust), from, Need::Needed);
     }
 
     /// The outcome of a call asks for the grain, as one that asks again does.
     fn ask_for_outcome(&mut self) {
-        self.resolve((false, true), None, Need::Outcome);
+        self.resolve((false, Trust::Fresh), None, Need::Outcome);
     }
 
-    fn resolve(&mut self, (crosses, fresh): (bool, bool), from: Option<u8>, need: Need) {
+    fn resolve(&mut self, (crosses, trust): (bool, Trust), from: Option<u8>, need: Need) {
+        self.catch_up();
         let (reply, answer) = Wires::channel(Capacity::ONE);
         self.senders.push(Sender {
             answer,
@@ -643,7 +875,7 @@ impl World {
         let resolve = Resolve {
             key: GRAIN,
             reply,
-            fresh,
+            trust,
             crosses,
             foreign: None,
             from,
@@ -656,6 +888,7 @@ impl World {
     /// Have the activator drain, for the `last` time before the lease ends or
     /// not.
     fn drain(&mut self, last: bool) {
+        self.catch_up();
         let (done, finished) = Wires::channel(Capacity::ONE);
         self.drains.push((finished, self.activator.generations));
         let until = None;
@@ -665,16 +898,32 @@ impl World {
         self.act(plan);
     }
 
+    /// Let the window of the drain pass.
+    fn pass(&mut self) {
+        self.left.windows -= 1;
+        self.window = Window::Passed;
+        self.outlasted = self.outlasted.or(self.activator.oldest());
+        self.drains.clear();
+        for activation in &mut self.running {
+            activation.drains.clear();
+        }
+        self.catch_up();
+        let (done, _finished) = Wires::channel(Capacity::ONE);
+        let overdue = Overdue { done, until: NOW };
+        let plan = self.activator.decide(self.silo, overdue);
+        self.act(plan);
+    }
+
     fn step(&mut self, event: Event) {
         self.answering = None;
         match event {
             Event::Asks { crosses } => {
                 self.left.asks -= 1;
-                self.ask(crosses, false, None);
+                self.ask(crosses, Trust::Remembered, None);
             }
             Event::Arrives => {
                 self.left.arrivals -= 1;
-                self.ask(true, true, Some(OTHER));
+                self.ask(true, Trust::Fresh, Some(OTHER));
             }
             Event::TimesOut => {
                 self.left.timeouts -= 1;
@@ -737,19 +986,7 @@ impl World {
                 self.leaving = Leaving::LastRound;
                 self.drain(true);
             }
-            Event::Passes => {
-                self.left.windows -= 1;
-                self.window = Window::Passed;
-                self.outlasted = self.outlasted.or(self.activator.oldest());
-                self.drains.clear();
-                for activation in &mut self.running {
-                    activation.drains.clear();
-                }
-                let (done, _finished) = Wires::channel(Capacity::ONE);
-                let overdue = Overdue { done, until: NOW };
-                let plan = self.activator.decide(self.silo, overdue);
-                self.act(plan);
-            }
+            Event::Passes => self.pass(),
             Event::Leaves => {
                 self.leaving = Leaving::Left;
                 self.holder = self.holder.filter(|(silo, _)| *silo != THIS);
@@ -761,6 +998,18 @@ impl World {
             Event::Meanwhile(events) => {
                 self.left.meanwhiles -= 1;
                 self.meanwhile = events;
+            }
+            Event::AsksByName => {
+                self.left.names -= 1;
+                self.ask(true, Trust::ByName, None);
+            }
+            Event::Finds(end) => self.find(end),
+            Event::Doubts(peer) => self.doubt(peer),
+            Event::Around(around) => {
+                self.left.hangs -= u8::from(around == Around::Hangs);
+                if let Some(names) = &mut self.names {
+                    names.step(around);
+                }
             }
         }
         self.listen();
@@ -784,6 +1033,7 @@ impl World {
                 && matches!(Wires::poll_recv(drain, cx), Poll::Ready(None))
         });
         self.early += usize::from(early);
+        let (mut named, mut sent) = (0, 0);
         self.senders.retain_mut(|sender| {
             let answer = match Wires::poll_recv(&mut sender.answer, cx) {
                 Poll::Pending => return true,
@@ -801,18 +1051,33 @@ impl World {
                     let here = !self.running.is_empty() || !self.ended.is_empty();
                     self.held_up += usize::from(self.activator.stage.draining() && !here);
                 }
-                Some(Resolved::Remote(OTHER)) if sender.sent_on => {
-                    let drawn = self.answering.is_some_and(|it| self.drawn.contains(&it));
-                    let claims = !self.activator.stage.draining();
-                    self.returned += usize::from(claims && drawn);
+                Some(Resolved::ByName) => named += 1,
+                Some(Resolved::Remote(peer)) => {
+                    sent += 1;
+                    if sender.sent_on && peer == OTHER {
+                        let drawn = self.answering.is_some_and(|it| self.drawn.contains(&it));
+                        let claims = !self.activator.stage.draining();
+                        self.returned += usize::from(claims && drawn);
+                    }
                 }
-                Some(_) => {}
+                Some(Resolved::OnSilo(..) | Resolved::Draining | Resolved::Nowhere) => {}
                 None => {
                     self.dropped += usize::from(sender.draining && self.window == Window::Ahead);
                 }
             }
             false
         });
+        for _ in 0..named {
+            self.name();
+        }
+        let located = matches!(
+            self.activator.slots.get(&GRAIN),
+            Some(Slot::Elsewhere { .. })
+        );
+        if let Some(names) = &mut self.names {
+            names.doubts.1 += if names.hung { sent } else { 0 };
+            names.doubted &= !located;
+        }
         let mut handed = core::mem::take(&mut self.activator.abandoned);
         for offered in &mut self.offers {
             handed.extend(Wires::try_recv(offered).map(|parked| parked.inbox));
@@ -888,7 +1153,9 @@ impl World {
         }
         events.extend(self.ended.iter().copied().map(Event::Reports));
         match self.holder {
-            None if left.claims > 0 => events.push(Event::OtherClaims),
+            None if left.claims > 0 && !self.names.as_ref().is_some_and(|names| names.hung) => {
+                events.push(Event::OtherClaims);
+            }
             Some((OTHER, _)) => events.push(Event::OtherReleases),
             Some(_) | None => {}
         }
@@ -908,6 +1175,10 @@ impl World {
         }
         if left.meanwhiles > 0 && self.meanwhile.is_empty() {
             events.extend(MEANWHILE.map(Event::Meanwhile));
+        }
+        if let Some(names) = &self.names {
+            let other = matches!(self.holder, Some((OTHER, _)));
+            events.extend(names.events(other, left));
         }
         events
     }
@@ -976,13 +1247,48 @@ impl World {
         if slots.remembered() != slots.values().filter(|slot| slot.is_elsewhere()).count() {
             return Some("the remembered locations are miscounted");
         }
-        None
+        self.misheard()
+    }
+
+    /// What is wrong now with what the grain link was told.
+    fn misheard(&self) -> Option<&'static str> {
+        let names = self.names.as_ref()?;
+        let kept = self.activator.named.as_ref();
+        let hears = kept.is_some_and(|kept| kept.hears(&GRAIN));
+        let owes = kept.is_some_and(|kept| kept.owes(&GRAIN));
+        if hears && !owes && self.covered().is_none() {
+            return Some("the grain link listens for a grain given back");
+        }
+        let active = matches!(self.activator.slots.get(&GRAIN), Some(Slot::Active(_)));
+        if active && !names.unheard && (!hears || owes) {
+            return Some("the grain link does not listen for a grain held");
+        }
+        if names.hint.unwrap_or(names.comes.0) != hears {
+            return Some("the grain link heard something else");
+        }
+        names.wrong
     }
 
     /// Deliver everything and end every activation.
     fn run_down(&mut self) {
         loop {
-            if let Some(request) = self.requests.first().copied() {
+            let ended = |end| Some(Event::Finds(end));
+            let named = self.names.as_ref().and_then(|names| match names {
+                Names { hint: Some(_), .. } => Some(Event::Around(Around::Takes)),
+                Names { doubts, .. } if doubts.0 > 0 => Some(Event::Doubts(THIS)),
+                Names { doubts, .. } if doubts.1 > 0 => Some(Event::Doubts(OTHER)),
+                Names { going: 0, .. } => None,
+                Names {
+                    comes: (true, _), ..
+                } => ended(End::Here),
+                Names {
+                    comes: (_, true), ..
+                } => ended(End::Other),
+                Names { .. } => ended(End::Nobody),
+            });
+            if let Some(event) = named {
+                self.step(event);
+            } else if let Some(request) = self.requests.first().copied() {
                 self.serve(request);
             } else if let Some((question, _)) = self.answers.first() {
                 self.answer(*question, false);
@@ -1006,7 +1312,7 @@ impl World {
             if self.fenced {
                 self.step(Event::Renewal);
             }
-            self.ask(false, true, None);
+            self.ask(false, Trust::Fresh, None);
             self.run_down();
             self.unreleased = None;
         }
@@ -1028,6 +1334,13 @@ impl World {
             }
             if self.holder.is_some() {
                 return Some("the claim for the outcome of a call stands in the end");
+            }
+        }
+        self.catch_up();
+        if let Some(names) = &mut self.names {
+            names.step(Around::Takes);
+            if names.comes.0 {
+                return Some("the grain link listens for good");
             }
         }
         if !self.senders.is_empty() {
@@ -1081,6 +1394,22 @@ impl World {
             parked.iter().map(|it| outcome(it.need)).sum(),
             waiting.sum(),
         )
+    }
+
+    /// What the silo and its activator are in the middle of.
+    fn flags(&self) -> [bool; 10] {
+        [
+            self.activator.stage.draining(),
+            !self.activator.drains.is_empty(),
+            self.fenced,
+            self.lapsed,
+            self.refusing,
+            self.activator.lapse.is_some(),
+            self.window == Window::Passed,
+            self.outlasted.is_some(),
+            self.leaving == Leaving::LastRound,
+            self.leaving == Leaving::Left,
+        ]
     }
 
     /// Everything the rest of an order depends on. Of the numbers of
@@ -1161,22 +1490,15 @@ impl World {
                 let number = if silo == THIS { rank(claim.0) } else { 0 };
                 (silo, number)
             }),
-            flags: [
-                self.activator.stage.draining(),
-                !self.activator.drains.is_empty(),
-                self.fenced,
-                self.lapsed,
-                self.refusing,
-                self.activator.lapse.is_some(),
-                self.window == Window::Passed,
-                self.outlasted.is_some(),
-                self.leaving == Leaving::LastRound,
-                self.leaving == Leaving::Left,
-            ],
+            flags: self.flags(),
             drained_at: asked.partition_point(|lower| *lower <= self.activator.drained_at),
             outcomes: self.outcomes(),
             unreleased: self.claim() <= self.unreleased,
             meanwhile: self.meanwhile.len(),
+            names: self.names.clone().map(|names| {
+                let named = self.activator.named.as_ref();
+                (names, named.is_some_and(|named| named.owes(&GRAIN)))
+            }),
             owed: (
                 self.taken_in - self.accounted,
                 self.senders.len(),
@@ -1224,6 +1546,8 @@ struct State {
     /// How much happens to the lease while the activator next asks the
     /// spawner, which tells the lists in [`MEANWHILE`] apart.
     meanwhile: usize,
+    /// The grain link, and whether the activator owes it a hint.
+    names: Option<(Names, bool)>,
     /// Messages not accounted for, senders waiting, those of a drain, those
     /// that waited through a fence, and those of messages sent on.
     owed: (usize, usize, usize, usize, usize),
@@ -1355,6 +1679,16 @@ impl Explorer {
 #[case::waking_past_the_window(Budget { asks: 1, outcomes: 2, windows: 1, drains: 1, claims: 1, ..Budget::default() })]
 #[case::waking_in_two_drains(Budget { asks: 1, outcomes: 2, windows: 1, drains: 2, ..Budget::default() })]
 #[case::sent_on_and_draining(Budget { asks: 1, arrivals: 2, draws: 1, drains: 1, claims: 1, ..Budget::default() })]
+#[case::by_name(Budget { asks: 1, names: 2, losses: 1, claims: 1, ..Budget::default() })]
+#[case::by_name_retiring(Budget { asks: 1, names: 2, closes: 2, drops: 1, refusals: 1, ..Budget::default() })]
+#[case::by_name_to_a_silo_that_hangs(Budget { asks: 1, names: 2, claims: 1, hangs: 1, ..Budget::default() })]
+#[case::by_name_unanswered(Budget { asks: 2, names: 1, timeouts: 2, losses: 1, ..Budget::default() })]
+#[case::by_name_and_fenced(Budget { asks: 1, names: 2, timeouts: 1, fences: 1, closes: 1, ..Budget::default() })]
+#[case::by_name_and_fenced_while_starting(Budget { asks: 1, names: 2, closes: 1, refusals: 1, meanwhiles: 1, ..Budget::default() })]
+#[case::by_name_and_draining(Budget { asks: 1, names: 2, drains: 1, claims: 1, ..Budget::default() })]
+#[case::by_name_and_waking(Budget { names: 1, outcomes: 2, drains: 1, claims: 1, ..Budget::default() })]
+#[case::by_name_and_sent_on(Budget { asks: 1, names: 2, arrivals: 1, draws: 1, claims: 1, ..Budget::default() })]
+#[case::by_name_sent_on_and_draining(Budget { names: 1, arrivals: 1, draws: 1, drains: 1, claims: 1, ..Budget::default() })]
 fn every_order_keeps_one_claim_for_one_activation(
     #[case] budget: Budget,
     #[values(true, false)] prefer_own_silo: bool,
@@ -1444,9 +1778,9 @@ fn claims_granted_after_a_later_one_was_refused_are_given_back() {
 fn only_messages_sent_on_claim_a_grain_the_directory_is_to_place() {
     let mut world = World::new(node(), false, Budget::default());
     let lookup = Request::Lookup(Question::Lookup(1));
-    world.ask(true, false, Some(OTHER));
+    world.ask(true, Trust::Remembered, Some(OTHER));
     assert_eq!(world.requests, [lookup]);
-    world.ask(true, true, Some(OTHER));
+    world.ask(true, Trust::Fresh, Some(OTHER));
     assert_eq!(world.requests, [lookup, Request::Claim(ClaimNumber(2))]);
     let (_, parked, ..) = world.waits();
     assert_eq!(parked, 2);
@@ -1474,7 +1808,7 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
     let resolve = Resolve {
         key: GRAIN,
         reply,
-        fresh: false,
+        trust: Trust::Remembered,
         crosses: false,
         foreign: None,
         from: None,
@@ -1500,6 +1834,29 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
     assert_eq!(world.activator.lapse, Some(late));
 }
 
+/// Grains in doubt take up room among the locations remembered: a location
+/// makes way for them, and they for one another and for a location.
+#[test]
+fn doubts_count_among_the_locations() {
+    let silo = node();
+    let mut activator = hired();
+    activator.locating.locations = Capacity::Bounded(NonZeroUsize::MIN.saturating_add(1));
+    activator.find_by_name();
+    let remembered = |activator: &Activator<ModelApi, Node, (), u32>| {
+        let doubted = activator.named.as_ref().map_or(0, |named| named.doubted());
+        (activator.slots.remembered(), doubted)
+    };
+    for key in 1..=2 {
+        activator.remember(key, Whereabouts::One(OTHER), NOW);
+    }
+    for (key, left) in [(3, (1, 1)), (4, (0, 2)), (5, (0, 2)), (5, (0, 2))] {
+        activator.lose_track(silo, key);
+        assert_eq!(remembered(&activator), left, "after {key}");
+    }
+    activator.remember(5, Whereabouts::One(OTHER), NOW);
+    assert_eq!(remembered(&activator), (1, 1));
+}
+
 /// The activator of a stateless grain of `silo`.
 fn hired() -> Activator<ModelApi, Node, (), u32> {
     let (_, standings) = Wires::channel(Capacity::ONE);
@@ -1509,6 +1866,7 @@ fn hired() -> Activator<ModelApi, Node, (), u32> {
         locations: Capacity::Unbounded,
         ttl: None,
         prefer_own_silo: false,
+        by_name: false,
     };
     Activator::new(
         |_, _, _, _| (),
@@ -1531,7 +1889,7 @@ fn sent(
     let resolve = Resolve {
         key: GRAIN,
         reply,
-        fresh: false,
+        trust: Trust::Remembered,
         crosses: true,
         foreign,
         from: None,

@@ -84,7 +84,7 @@ impl HeldBack {
                 self.last = Some((*lapse_in).max(Duration::from_nanos(1)));
             }
             Some(Resolved::Draining | Resolved::Nowhere) => self.drain(),
-            Some(Resolved::OnSilo(..) | Resolved::Remote(_)) => self.clear(),
+            Some(Resolved::OnSilo(..) | Resolved::Remote(_) | Resolved::ByName) => self.clear(),
             None => {}
         }
     }

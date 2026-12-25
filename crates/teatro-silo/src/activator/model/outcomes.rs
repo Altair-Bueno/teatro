@@ -204,6 +204,7 @@ impl World {
             locations: Capacity::Unbounded,
             ttl: None,
             prefer_own_silo: true,
+            by_name: false,
         };
         let activator = Activator::new(
             |_, _, _, _| (),
@@ -256,7 +257,7 @@ impl World {
         let resolve = Resolve {
             key: GRAIN,
             reply,
-            fresh: false,
+            trust: Trust::Remembered,
             crosses: false,
             foreign: None,
             from: None,

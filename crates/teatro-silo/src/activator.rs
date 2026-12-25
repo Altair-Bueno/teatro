@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
@@ -40,6 +41,7 @@ mod draining;
 mod messages;
 #[cfg(test)]
 pub(crate) mod model;
+mod named;
 mod routing;
 mod settling;
 mod slots;
@@ -60,6 +62,8 @@ pub use messages::Resolve;
 pub use messages::Retired;
 pub use messages::Settled;
 pub use messages::Settlement;
+pub use messages::Trust;
+use named::Named;
 use slots::Slots;
 use whereabouts::Choices;
 use whereabouts::Whereabouts;
@@ -387,6 +391,8 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// Where it tells its own loop of the virtual activations it starts while
     /// the silo drains: `None` when it starts no virtual ones.
     waking: Option<Asker<S>>,
+    /// What it keeps for an interface with a grain link, once it has to.
+    named: Option<Box<Named<I::Key>>>,
 }
 
 /// A drain that waits for the activator.
@@ -470,7 +476,13 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             asker,
             starting,
             waking,
+            named: None,
         }
+    }
+
+    /// Have it expect messages that find its grains by their names.
+    pub(crate) const fn find_by_name(&mut self) {
+        self.locating.by_name = true;
     }
 
     /// Act on how the silo's lease stands, as heard since the last turn.
@@ -560,8 +572,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Settled<I, S>,
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Evict<I, S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, _: &'static S, evict: Evict<I, S>) -> Plan<I, S, Q> {
-        self.evict(evict);
+    fn decide(&mut self, silo: &'static S, evict: Evict<I, S>) -> Plan<I, S, Q> {
+        self.evict(silo, evict);
         Plan::Done
     }
 }

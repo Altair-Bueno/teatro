@@ -193,7 +193,7 @@ where
         let (own, heard) = (mode != Mode::Remote)
             .then(|| ChannelsOf::<S>::channel(Capacity::Unbounded))
             .unzip();
-        let activator = Activator::new(
+        let mut activator = Activator::new(
             activate,
             places.allows,
             mode,
@@ -206,6 +206,9 @@ where
         boot.defer(move |silo| {
             if mode == Mode::Remote && silo.network().is_none() {
                 return Ok(());
+            }
+            if Route::<I>::grain_link(silo).is_some() {
+                activator.find_by_name();
             }
             let running = pinned_task::<F, _, S>(silo, I::NAME, activator, backlog);
             F::spawn(silo.binding(), running).map_err(|_task| Refused)

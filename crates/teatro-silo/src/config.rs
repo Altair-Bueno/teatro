@@ -811,6 +811,9 @@ pub(crate) struct Locating {
     pub(crate) ttl: Option<Duration>,
     /// Whether it claims grains for its silo before asking the directory.
     pub(crate) prefer_own_silo: bool,
+    /// Whether messages for its grains may find them by name, over the
+    /// interface's grain link.
+    pub(crate) by_name: bool,
 }
 
 impl Locating {
@@ -819,6 +822,7 @@ impl Locating {
             locations: config.locations,
             ttl: config.location_ttl,
             prefer_own_silo: config.prefer_own_silo,
+            by_name: false,
         }
     }
 }

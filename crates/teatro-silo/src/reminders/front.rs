@@ -258,7 +258,11 @@ where
                 return kept.reply().await?.map_err(|NotArmed| NoReply);
             }
             Err(
-                Refusal::Refused(_) | Refusal::Full(_) | Refusal::Ended(_) | Refusal::Fenced(..),
+                Refusal::Refused(_)
+                | Refusal::Full(_)
+                | Refusal::Ended(_)
+                | Refusal::ByName(..)
+                | Refusal::Fenced(..),
             ) => return Err(NoReply),
             Err(Refusal::Remote(_, key, (arm, _sink))) => (key, arm),
         };

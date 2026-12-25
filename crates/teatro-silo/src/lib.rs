@@ -379,6 +379,8 @@ pub use cluster::Ingress;
 #[doc(hidden)]
 pub use cluster::Ingresses;
 #[doc(hidden)]
+pub use cluster::InterfaceKey;
+#[doc(hidden)]
 pub use cluster::Joined;
 #[doc(hidden)]
 pub use cluster::Joining;

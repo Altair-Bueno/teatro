@@ -13,6 +13,7 @@ use super::Active;
 use super::Asking;
 use super::Held;
 use super::Mode;
+use super::Named;
 use super::Plan;
 use super::Predecessor;
 use super::Seed;
@@ -28,18 +29,22 @@ use crate::host::ChannelsOf;
 use crate::host::Done;
 use crate::host::Finished;
 use crate::host::Lineage;
+use crate::host::Resolved;
 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q> {
     /// Decide where the grain `key`, known nowhere, goes. An activation
     /// started for it follows `previous`; the claims up to `claim` were asked
-    /// for before. This silo claims a virtual grain it may run if it prefers
-    /// to, or if the message of `reply` was `sent_on` by a peer.
+    /// for before. When there is neither, and no message to it is
+    /// [in doubt](Self::doubts), a sender that can finds it `by_name` instead.
+    /// Otherwise this silo claims a virtual grain it may run if it prefers to,
+    /// or if the message of `reply` was `sent_on` by a peer.
     pub(super) fn place(
         &mut self,
         silo: &'static S,
         key: I::Key,
         (reply, sent_on): (Asking<I, S, Q>, bool),
         (previous, claim): Held<I, S, Q>,
+        by_name: bool,
     ) -> Plan<I, S, Q> {
         let here = self.on_silo(silo, &key);
         if silo.network().is_none() || (here && self.mode == Mode::PerRequest) {
@@ -48,6 +53,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             } else {
                 Plan::Done
             };
+        }
+        if by_name && previous.is_none() && claim.is_none() && !self.doubts(silo, &key) {
+            reply.answer(Resolved::ByName);
+            return Plan::Done;
         }
         if here && (sent_on || self.locating.prefer_own_silo) {
             self.claim(silo, key, vec![reply], previous)
@@ -205,11 +214,66 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// `since`, forgetting where another key is served when the activator
     /// remembers that of as many keys as it may.
     pub(super) fn remember(&mut self, key: I::Key, at: Whereabouts<PeerOf<S>>, since: Duration) {
-        if let Capacity::Bounded(most) = self.locating.locations
-            && self.slots.remembered() >= most.get()
-        {
-            self.slots.forget_one();
-        }
+        self.make_room(&key);
         self.slots.insert(key, Slot::Elsewhere { at, since });
+    }
+
+    /// Remember for as long as a location that a message to `key` went by the
+    /// grain's name, or to the silo thought to serve it, and that nobody knows
+    /// whether it arrived, if messages for the grain may go by its name and
+    /// nothing else is known of it. A silo that hangs may still be listened
+    /// for, so the next messages ask the directory. It counts among the
+    /// locations [remembered](Self::remember).
+    pub(super) fn lose_track(&mut self, silo: &'static S, key: I::Key) {
+        if !self.locating.by_name || self.slots.get(&key).is_some() {
+            return;
+        }
+        self.make_room(&key);
+        self.named().doubt(key, silo.binding().now());
+    }
+
+    /// Whether a message to `key` is [in doubt](Self::lose_track).
+    fn doubts(&mut self, silo: &'static S, key: &I::Key) -> bool {
+        let (now, ttl) = (silo.binding().now(), self.locating.ttl);
+        let named = self.named.as_mut();
+        named.is_some_and(|named| named.doubts(key, now, ttl))
+    }
+
+    /// What it keeps for an interface with a grain link.
+    pub(super) fn named(&mut self) -> &mut Named<I::Key> {
+        self.named.get_or_insert_default()
+    }
+
+    /// Doubt `key` no more, and forget another location when the activator
+    /// remembers as many as it may.
+    fn make_room(&mut self, key: &I::Key) {
+        let doubted = self.named.as_mut().map_or(0, |named| {
+            named.settle(key);
+            named.doubted()
+        });
+        if let Capacity::Bounded(most) = self.locating.locations
+            && self.slots.remembered() + doubted >= most.get()
+        {
+            if self.slots.remembered() > 0 {
+                self.slots.forget_one();
+            } else if let Some(named) = &mut self.named {
+                named.settle_one();
+            }
+        }
+    }
+
+    /// Whether this silo holds the grain `key` under a claim that it was
+    /// granted and did not give back.
+    pub(super) fn holds(&self, key: &I::Key) -> bool {
+        match self.slots.get(key) {
+            Some(
+                Slot::Active(active)
+                | Slot::Pending {
+                    previous: Some(active),
+                    ..
+                },
+            ) => active.claim.is_some(),
+            Some(Slot::Pending { .. } | Slot::Elsewhere { .. }) | None => false,
+        }
     }
 }

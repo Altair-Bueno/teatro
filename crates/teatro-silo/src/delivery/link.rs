@@ -1,5 +1,6 @@
 //! Handing messages to the link to another silo.
 
+use core::hash::Hash;
 use core::time::Duration;
 
 use teatro::GrainInterface;
@@ -7,9 +8,12 @@ use teatro::Message;
 use teatro::Receives;
 use teatro::Refusal;
 use teatro::runtime::Fingerprint;
+use teatro::system::Address;
 use teatro::system::Frame;
+use teatro::system::GrainLinkApi;
 use teatro::system::Header;
 use teatro::system::Kind;
+use teatro::system::LinkApi;
 use teatro::system::OneWayId;
 use teatro::system::Transmit;
 
@@ -23,6 +27,7 @@ use crate::cluster::Callee;
 use crate::cluster::Decoder;
 use crate::cluster::Loss;
 use crate::cluster::PeerOf;
+use crate::cluster::Reach;
 use crate::cluster::Rider;
 use crate::cluster::Sends;
 use crate::cluster::Sort;
@@ -37,6 +42,7 @@ use crate::delivery::place::Place;
 use crate::delivery::times::until;
 use crate::delivery::turn::Lent;
 use crate::delivery::turn::Turn;
+use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -57,6 +63,60 @@ pub(crate) enum Handed {
     /// The link did not answer in time: it may still take the frame, so the
     /// frame is not sent again.
     Unconfirmed,
+}
+
+/// The way a frame leaves the silo.
+pub(super) trait Way<S: Silo> {
+    /// What the grain that takes the frame serves.
+    type Link: GrainInterface<Key: Hash>;
+
+    /// Where a one-way message counts among those on their way: to its peer,
+    /// or by name to grains of its `interface`.
+    fn toward(&self, interface: Fingerprint) -> Toward<PeerOf<S>>;
+
+    /// The host and the key of the grain that takes the frame.
+    fn link(self) -> (Reach<Self::Link, S>, <Self::Link as GrainInterface>::Key);
+
+    /// What hands `frame` to it.
+    fn request(frame: Frame<BufferOf<S>, PeerOf<S>>) -> <Self::Link as GrainInterface>::Request;
+}
+
+/// Over the link to this peer.
+pub(super) struct To<S: Silo>(pub(super) PeerOf<S>);
+
+impl<S: Silo> Way<S> for To<S> {
+    type Link = LinkApi<BufferOf<S>, PeerOf<S>>;
+
+    fn toward(&self, _: Fingerprint) -> Toward<PeerOf<S>> {
+        Toward::Peer(self.0.clone())
+    }
+
+    fn link(self) -> (Reach<Self::Link, S>, PeerOf<S>) {
+        (links::<S>, self.0)
+    }
+
+    fn request(frame: Frame<BufferOf<S>, PeerOf<S>>) -> <Self::Link as GrainInterface>::Request {
+        Transmit(frame).into()
+    }
+}
+
+/// By the name of its grain, over this link.
+pub(super) struct ByName<S: Silo>(pub(super) Reach<GrainLinkApi<BufferOf<S>, PeerOf<S>>, S>);
+
+impl<S: Silo> Way<S> for ByName<S> {
+    type Link = GrainLinkApi<BufferOf<S>, PeerOf<S>>;
+
+    fn toward(&self, interface: Fingerprint) -> Toward<PeerOf<S>> {
+        Toward::Name(interface.into())
+    }
+
+    fn link(self) -> (Reach<Self::Link, S>, ()) {
+        (self.0, ())
+    }
+
+    fn request(frame: Frame<BufferOf<S>, PeerOf<S>>) -> <Self::Link as GrainInterface>::Request {
+        Address(frame).into()
+    }
 }
 
 impl<F> Delivery<F> {
@@ -120,14 +180,14 @@ impl<F> Delivery<F> {
                 leaving.place
             }
         };
-        Self::depart(silo, peer, frame, stamped, until, ends, (place, turn)).await
+        Self::depart(silo, To(peer), frame, stamped, until, ends, (place, turn)).await
     }
 
     /// [`hand`](Self::hand), for a frame that holds a place, if it boards, and whose
-    /// header says what was left of its times at `stamped`.
-    async fn depart<S>(
+    /// header says what was left of its times at `stamped`, on any [`Way`].
+    async fn depart<S, W>(
         silo: &'static S,
-        peer: PeerOf<S>,
+        way: W,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         stamped: Duration,
         until: Duration,
@@ -136,17 +196,19 @@ impl<F> Delivery<F> {
     ) -> Handed
     where
         S: Silo,
-        F: Crosses<S>,
+        W: Way<S>,
+        F: Crosses<S> + Carries<Envelope<W::Link, S>, ChannelsOf<S>>,
     {
         let (sender, answer) = ChannelsOf::<S>::channel(Capacity::ONE);
         let given = turn.take();
         let lent = given
             .as_ref()
             .and_then(|turn| Some((turn.call.clone()?, turn.ends)));
+        let (link, key) = way.link();
         let handed = Self::to_pinned(
             silo,
-            links::<S>,
-            peer.clone(),
+            link,
+            key,
             (frame, (place, given)),
             Some(until),
             move |key, (mut frame, (place, turn))| {
@@ -160,7 +222,7 @@ impl<F> Delivery<F> {
                     (None, Some(turn)) => Sink::offered(sender, turn),
                     (None, None) => Sink::awaiting(sender),
                 };
-                Envelope::new(key, Transmit(frame).into(), sink, None)
+                Envelope::new(key, W::request(frame), sink, None)
             },
         )
         .await;
@@ -274,13 +336,13 @@ pub(super) enum Offered<M, S: Silo> {
 }
 
 impl<F> Delivery<F> {
-    /// Send `msg` to the grain `key` on `peer`. It waits for a `turn`,
-    /// unless it has one, while its grain has a queue, and a one-way
+    /// Send `msg` to the grain `key`, which `way` leads to. It waits for a
+    /// `turn`, unless it has one, while its grain has a queue, and a one-way
     /// message for a place if it has no turn. A call registers where
     /// its reply goes before its frame leaves.
-    pub(super) async fn transmit<S, J, M>(
+    pub(super) async fn transmit<S, J, M, W>(
         silo: &'static S,
-        peer: PeerOf<S>,
+        way: W,
         key: J::Key,
         msg: M,
         sink: Sink<S>,
@@ -291,7 +353,8 @@ impl<F> Delivery<F> {
         S: Silo,
         J: Receives<M> + GrainInterface<Placement: Sends<S, J, M>>,
         M: Message,
-        F: Crosses<S>,
+        W: Way<S>,
+        F: Crosses<S> + Carries<Envelope<W::Link, S>, ChannelsOf<S>>,
     {
         let encoded = silo.network().and_then(|network| {
             <J::Placement as Sends<S, J, M>>::request(
@@ -309,7 +372,7 @@ impl<F> Delivery<F> {
             J::VERSION,
             Fingerprint::message::<M>(),
         );
-        match Self::transmit_encoded::<S>(silo, peer, to, key, payload, sink, terms, turn).await {
+        match Self::transmit_encoded(silo, way, to, key, payload, sink, terms, turn).await {
             Offered::Sent => Offered::Sent,
             Offered::Look((), sink, turn) => Offered::Look(msg, sink, turn),
             Offered::Retry((), sink) => Offered::Retry(msg, sink),
@@ -318,16 +381,16 @@ impl<F> Delivery<F> {
         }
     }
 
-    /// Send a message, already encoded with its key, to a grain on
-    /// `peer`: `to` holds the fingerprint and version of its
+    /// Send a message, already encoded with its key, to a grain which
+    /// `way` leads to: `to` holds the fingerprint and version of its
     /// interface and the fingerprint of the message.
     #[expect(
         clippy::too_many_arguments,
         reason = "every argument is part of the message and none belongs with another"
     )]
-    pub(super) async fn transmit_encoded<S>(
+    pub(super) async fn transmit_encoded<S, W>(
         silo: &'static S,
-        peer: PeerOf<S>,
+        way: W,
         (interface, version, message): (Fingerprint, u16, Fingerprint),
         mut key: BufferOf<S>,
         payload: BufferOf<S>,
@@ -337,7 +400,8 @@ impl<F> Delivery<F> {
     ) -> Offered<(), S>
     where
         S: Silo,
-        F: Crosses<S>,
+        W: Way<S>,
+        F: Crosses<S> + Carries<Envelope<W::Link, S>, ChannelsOf<S>>,
     {
         let continuation = match (sink.continues(), sink.continuation()) {
             (false, _) => None,
@@ -349,12 +413,10 @@ impl<F> Delivery<F> {
         }
         let mut place = None;
         let (sort, stuck) = match (sink.awaited(), terms.decode.or_else(|| sink.decoder())) {
-            (None, _) => (
-                Sort::OneWay {
-                    toward: Toward::Peer(peer.clone()),
-                },
-                Loss::Unreachable,
-            ),
+            (None, _) => {
+                let toward = way.toward(interface);
+                (Sort::OneWay { toward }, Loss::Unreachable)
+            }
             (Some(_), None) => return Offered::Failed((), sink, Loss::Refused),
             (Some(reply), Some(decode)) => (Sort::Call { reply, decode }, Loss::Refused),
         };
@@ -419,16 +481,8 @@ impl<F> Delivery<F> {
         let until = turn
             .as_ref()
             .map_or(leaves_by, |turn| turn.ends.min(leaves_by));
-        let handed = Self::depart(
-            silo,
-            peer,
-            frame,
-            now,
-            until,
-            terms.last,
-            (place, &mut turn),
-        )
-        .await;
+        let handed =
+            Self::depart(silo, way, frame, now, until, terms.last, (place, &mut turn)).await;
         // What did not leave keeps its place in the order, not its turn.
         drop(turn);
         if handed == Handed::Taken {

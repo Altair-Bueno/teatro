@@ -10,6 +10,7 @@ use teatro::GrainInterface;
 use crate::activator::ActivatorApi;
 use crate::activator::Evict;
 use crate::activator::Resolve;
+use crate::activator::Trust;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels;
@@ -38,14 +39,14 @@ use crate::host::recv_until;
 impl<F> Delivery<F> {
     /// The mailbox of the activation of `key`, as its activator
     /// answers before `until`, asked as [`Resolve`] says with
-    /// `fresh` and `crosses`, with `until` when `foreign`, with the
-    /// silo it came `from`, and as `need` says.
+    /// `trust` and `crosses`, with `until` when `foreign`, with the
+    /// silo it came `from` and as `need` says.
     pub(crate) async fn resolve<J, S, R>(
         silo: &'static S,
         activator: Mailbox<ActivatorApi<J, S, R>, S>,
         key: J::Key,
         until: Duration,
-        (fresh, crosses, foreign, from): (bool, bool, bool, Option<PeerOf<S>>),
+        (trust, crosses, foreign, from): (Trust, bool, bool, Option<PeerOf<S>>),
         need: Need,
     ) -> Option<Resolved<J, S, R>>
     where
@@ -62,7 +63,7 @@ impl<F> Delivery<F> {
                 Resolve {
                     key,
                     reply,
-                    fresh,
+                    trust,
                     crosses,
                     foreign,
                     from,
@@ -112,13 +113,13 @@ impl<F> Delivery<F> {
                 activator.clone(),
                 key.clone(),
                 asked,
-                (false, false, false, None),
+                (Trust::Remembered, false, false, None),
                 Need::Expendable,
             );
             match asking.await {
                 Some(Resolved::Nowhere) => {}
                 Some(Resolved::OnSilo(..) | Resolved::Remote(_)) => return Whereabouts::Somewhere,
-                None | Some(Resolved::Draining | Resolved::Fenced(_)) => {
+                None | Some(Resolved::Draining | Resolved::Fenced(_) | Resolved::ByName) => {
                     return Whereabouts::Doubtful;
                 }
             }
@@ -146,6 +147,9 @@ pub(crate) enum Refusal<J: GrainInterface, S: Silo, T> {
     Ended(T),
     /// The grain `J::Key` lives on another silo.
     Remote(PeerOf<S>, J::Key, T),
+    /// Nothing is known of the grain `J::Key`, and the interface's grain
+    /// link may find it by its name, as the delivery allowed.
+    ByName(J::Key, T),
     /// The silo is fenced, and claims the grain `J::Key` no
     /// more until it renewed its lease; its claims lapse this
     /// long from now, never zero. Zero when no silo hosts the
@@ -171,9 +175,11 @@ impl<J: GrainInterface, S: Silo, T> Refusal<J, S, T> {
     pub(crate) fn loss(&self, kept: HeldBack) -> Loss {
         match self {
             Self::Full(_) => Loss::Full,
-            Self::Refused(_) | Self::Ended(_) | Self::Remote(..) | Self::Fenced(..) => {
-                kept.loss(Loss::Refused)
-            }
+            Self::Refused(_)
+            | Self::Ended(_)
+            | Self::Remote(..)
+            | Self::ByName(..)
+            | Self::Fenced(..) => kept.loss(Loss::Refused),
         }
     }
 
@@ -184,6 +190,7 @@ impl<J: GrainInterface, S: Silo, T> Refusal<J, S, T> {
             | Self::Full(value)
             | Self::Ended(value)
             | Self::Remote(_, _, value)
+            | Self::ByName(_, value)
             | Self::Fenced(_, _, value) => value,
         }
     }
@@ -210,8 +217,9 @@ impl<F> Delivery<F> {
     /// on, or when `kept` says so already, a grain no silo hosts is waited
     /// for in the same way, even after the drain. `kept` also takes
     /// note of what kept the value back last, which names its loss.
-    /// Unless `fresh`,
-    /// it trusts where the activator remembers the grain to live.
+    /// `trust` says whether it goes where the activator remembers the
+    /// grain to live, and whether it comes back as [`Refusal::ByName`]
+    /// when nothing is known of the grain.
     /// Only a value that `crosses` to
     /// another silo once wrapped is taken in for an activation
     /// retiring from a draining silo, to be handed on to the
@@ -234,7 +242,7 @@ impl<F> Delivery<F> {
         key: J::Key,
         value: T,
         deadline: Option<Duration>,
-        mut fresh: bool,
+        mut trust: Trust,
         crosses: bool,
         (foreign, from): (bool, Option<&PeerOf<S>>),
         (patience, need): (Patience, Need),
@@ -286,7 +294,7 @@ impl<F> Delivery<F> {
                 activator.clone(),
                 key.clone(),
                 until,
-                (fresh, crosses, foreign, from.cloned()),
+                (trust, crosses, foreign, from.cloned()),
                 need,
             )
             .await;
@@ -306,19 +314,17 @@ impl<F> Delivery<F> {
                     if !Self::wait_to_ask(silo, &activator, until).await {
                         return Err(Refusal::kept(*kept, key, value));
                     }
-                    fresh = true;
+                    trust = Trust::Fresh;
                     continue;
                 }
                 Some(Resolved::Remote(peer)) => return Err(Refusal::Remote(peer, key, value)),
+                Some(Resolved::ByName) => return Err(Refusal::ByName(key, value)),
                 Some(Resolved::Fenced(lapse_in)) => {
                     if patience != Patience::Wait || !wait_out(silo, lapse_in, until).await {
-                        return Err(Refusal::Fenced(
-                            lapse_in.max(Duration::from_nanos(1)),
-                            key,
-                            value,
-                        ));
+                        let lapse_in = lapse_in.max(Duration::from_nanos(1));
+                        return Err(Refusal::Fenced(lapse_in, key, value));
                     }
-                    fresh = true;
+                    trust = Trust::Fresh;
                     continue;
                 }
                 Some(Resolved::OnSilo(mailbox, prepared)) => (mailbox, prepared),
@@ -373,7 +379,7 @@ impl<F> Delivery<F> {
             key,
             value,
             deadline,
-            false,
+            Trust::Remembered,
             false,
             (false, None),
             (Patience::Wait, Need::Needed),
@@ -410,7 +416,7 @@ impl<F> Delivery<F> {
             key,
             request,
             deadline,
-            false,
+            Trust::Remembered,
             false,
             (false, None),
             (Patience::Wait, Need::Needed),
@@ -470,7 +476,7 @@ impl<F> Delivery<F> {
             key,
             value,
             None,
-            false,
+            Trust::Remembered,
             false,
             (false, None),
             (Patience::Wait, need),

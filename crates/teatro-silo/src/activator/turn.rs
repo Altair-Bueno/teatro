@@ -21,8 +21,10 @@ use teatro::LocalHandle;
 use teatro::Message;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
+use teatro::system::Cease;
 use teatro::system::Claim;
 use teatro::system::DirectoryApi;
+use teatro::system::Listen;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 
@@ -43,6 +45,7 @@ use super::directory::claimed;
 use super::directory::encoded_key;
 use super::directory::located;
 use super::directory::lookup;
+use super::named::Hint;
 use crate::activation::PinnedLoop;
 use crate::activation::Requests;
 use crate::binding::Binding;
@@ -53,6 +56,7 @@ use crate::binding::SendChannels;
 use crate::binding::SendTask;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
+use crate::cluster::GrainLinks;
 use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::context::Cx;
@@ -238,11 +242,16 @@ where
                     (Some(during), Some(now)) => Some(during.min(now)),
                     (during, now) => during.or(now),
                 };
+                let named = Route::<I>::grain_link(silo).map(|_| key.clone());
                 this.started(silo, key, active, &replies, fenced);
+                if let Some(key) = named {
+                    Self::hint(this, silo, &key);
+                }
             }
             (Err(seed), fenced) => {
                 let unclaimed = this.unstarted(silo, seed, active.claim, fenced);
                 if let Some((key, claim)) = unclaimed {
+                    Self::hint(this, silo, &key);
                     let releasing = Directory::<F, I, S>::release(silo, key, claim);
                     let ((), _fenced) = Self::fencing(this, silo, releasing).await;
                 }
@@ -266,6 +275,33 @@ where
             let spawning = Self::spawning(this.activate, silo, seed);
             Self::start(this, silo, spawning, key.clone(), active, vec![reply]).await;
         }
+    }
+
+    /// Have the grain link of `I`, if it has one, listen for `key` while this
+    /// silo holds that grain, and cease once it does not. It hears so without
+    /// this turn waiting for it, as [`Named`](super::named::Named) says.
+    fn hint(this: &mut ActivatorOf<F, I, S>, silo: &'static S, key: &I::Key) {
+        let holds = this.holds(key);
+        if let Some(link) = Route::<I>::grain_link(silo)
+            && (holds || this.named.is_some())
+        {
+            let named = this.named();
+            named.update(key, holds, |key, hint| Self::tell(silo, link, key, hint));
+        }
+    }
+
+    /// Tell `link` `hint` about `key`, if it has room.
+    fn tell(silo: &'static S, link: &GrainLinks<S>, key: &I::Key, hint: Hint) -> bool {
+        let Some(key) = encoded_key::<I, S>(silo, key) else {
+            return false;
+        };
+        let interface = Fingerprint::interface::<I>();
+        let request = match hint {
+            Hint::Listen => Listen { interface, key }.into(),
+            Hint::Cease => Cease { interface, key }.into(),
+        };
+        link.try_deliver(silo, (), request, Envelope::internal)
+            .is_ok()
     }
 
     /// `key` as the directory reads it. The grain is forgotten when its key
@@ -332,10 +368,12 @@ where
                 Step::StartEach(key, late, asking)
             }
             Plan::Release(key, claim) => {
+                Self::hint(this, silo, &key);
                 let releasing = Directory::<F, I, S>::release(silo, key, claim);
                 Step::Ask(Some(Either::Right(Either::Left(Box::pin(releasing)))))
             }
             Plan::Hand(key, claim, question) => {
+                Self::hint(this, silo, &key);
                 Step::Ask(Self::encoded(this, silo, &key).map(|encoded| {
                     let handing =
                         Directory::<F, I, S>::hand_over(silo, key, encoded, (claim, question));
@@ -382,6 +420,11 @@ where
         ActivatorOf<F, I, S>: Decide<M, I, S, Mail<I, S>>,
     {
         this.absorb(silo);
+        if let Some(link) = Route::<I>::grain_link(silo)
+            && let Some(named) = &mut this.named
+        {
+            named.catch_up(|key, hint| Self::tell(silo, link, key, hint));
+        }
         let plan = this.decide(silo, msg);
         Self::turn(this, silo, plan)
     }

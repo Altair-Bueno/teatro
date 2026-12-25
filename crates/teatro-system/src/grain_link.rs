@@ -11,13 +11,28 @@
 //!
 //! That a silo listens for a grain is a hint and never a right to run it: the
 //! directory still grants the claims, and the silo a frame reaches decides
-//! whether it may take it. Replies, outcomes and notices go to a silo, so they
-//! still need a link to each peer.
+//! whether it may take it. Today the silo sends only the first try of a message
+//! this way. Replies, outcomes, notices and messages passed on go over the
+//! ordinary [links](crate::link), so a silo has one of those to each peer too.
+//!
+//! # Which grains are listened for
+//!
+//! Virtual grains, each by its key while a silo holds its claim. No silo
+//! listens for stateless grains or the keys of a pool, which nobody claims: a
+//! link knows neither the version of an interface nor how its grains are
+//! [shared](crate::directory::Sharing). During a rolling update it could give a
+//! message to a silo too old to read it, or have a stateless grain run it while
+//! the virtual grain that replaces it is claimed elsewhere. The directory
+//! prevents both, so these grains are found through it.
+//!
+//! An interface with such grains therefore gains nothing from a grain link. It
+//! costs a sender one extra trip, to hear that nobody listens, for each grain
+//! and each time it forgot where that grain lives.
 //!
 //! # What such a link must keep
 //!
 //! - **One receiver.** Each frame goes to at most one of the silos that listen
-//!   for its grain, whether they listen for its key or for every key.
+//!   for its grain.
 //! - **Taking a frame.** Answer [`Address`] with `Ok` once the frame is on its
 //!   way, and with [`Refused`] only if it certainly did not leave. A name the
 //!   transport cannot carry, such as a key that is too long, is refused.
@@ -33,9 +48,11 @@
 //!   through `Client::receive`, and is answered with the receipt that gives.
 //!   This holds for frames that still arrive after a [`Cease`] too.
 //! - **Listening.** The silo sends [`Listen`] and [`Cease`] in order and waits
-//!   for neither to take effect. A [`Listen`] the link cannot serve, as over a
-//!   limit on subscriptions, may be left out: senders then find nobody and ask
-//!   the directory.
+//!   for neither to take effect, nor for room in the link's mailbox. A
+//!   [`Listen`] without room is not sent. A [`Cease`] without room is sent
+//!   later, once the silo handles another message for the interface. A
+//!   [`Listen`] the link cannot serve, as over a limit on subscriptions, may be
+//!   left out: senders then find nobody and ask the directory.
 //!
 //! What [the module of links](crate::link) says of writing frames, their order
 //! and their time to live holds here too.
@@ -44,11 +61,12 @@
 //!
 //! It saves the lookup in the directory, and in exchange:
 //!
-//! - A silo that hangs is listened for until the transport notices, which may
-//!   be long after its lease ended. Part of the messages to the grains taken
-//!   over from it are then in doubt: they may have run, are never sent again,
-//!   and their senders are told.
-//! - A message on its way while its grain moves can be lost in doubt, too.
+//! - A silo that hangs is listened for until the transport drops it, which may
+//!   be long after its lease ended. Messages that go to it by name meanwhile
+//!   are in doubt: they may have run and are not sent again. After each such
+//!   message, the sending silo asks the directory for that grain for as long as
+//!   it would remember a location.
+//! - A message on its way while its grain moves can be in doubt, too.
 //! - A message to a grain that is not active goes to nobody first and then
 //!   takes the usual way, so the first messages of a sender may change order.
 //! - The transport holds a subscription for each active grain.
@@ -57,7 +75,6 @@ use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
 
-use crate::directory::Eligible;
 use crate::link::Frame;
 use crate::link::Refused;
 
@@ -84,14 +101,14 @@ pub trait GrainLinkApi<B: 'static, P: 'static> {
     fn address(_: Address<B, P>);
 }
 
-/// Have frames for some grains of an interface come to this silo. Listening
-/// twice is the same as once.
+/// Have frames for a grain come to this silo. Listening twice is the same as
+/// once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listen<B> {
-    /// Interface of the grains.
+    /// Interface of the grain.
     pub interface: Fingerprint,
-    /// Which of its grains: one, or all.
-    pub eligible: Eligible<B>,
+    /// Its key, encoded by the cluster's codec.
+    pub key: B,
 }
 
 impl<B: 'static> Message for Listen<B> {
@@ -104,10 +121,10 @@ impl<B: 'static> Message for Listen<B> {
 /// Frames that still arrive are handed to the silo all the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cease<B> {
-    /// Interface of the grains.
+    /// Interface of the grain.
     pub interface: Fingerprint,
-    /// Which of its grains, as it was listened for.
-    pub eligible: Eligible<B>,
+    /// Its key, as it was listened for.
+    pub key: B,
 }
 
 impl<B: 'static> Message for Cease<B> {

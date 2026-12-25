@@ -362,7 +362,7 @@ macro_rules! links_side {
             ///   have taken the frame. It is never sent again. What this silo
             ///   sends to that grain next goes where the directory says, for as
             ///   long as the silo
-            ///   [remembers](crate::ClusterConfig::location_ttl) a location.
+            ///   [remembers](crate::HostConfig::location_ttl) a location.
             ///
             /// The frame gives its place back to those on their way by name to
             /// grains of its interface, which all count together.
@@ -467,7 +467,7 @@ where
     let boarded = rider.map(|rider| {
         let toward = match &carrier {
             Carrier::Peer(to) => Toward::Peer(to.clone()),
-            Carrier::Name(_) => Toward::Name(frame.header.interface),
+            Carrier::Name(_) => Toward::Name(frame.header.interface.into()),
         };
         crate::cluster::Berth { toward, rider }
     });

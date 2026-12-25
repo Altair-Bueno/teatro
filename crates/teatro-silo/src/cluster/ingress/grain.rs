@@ -829,7 +829,7 @@ where
                             wait,
                             loss,
                             drained,
-                            at_once: _,
+                            ..
                         } = retry;
                         let sink = Sink::nobody();
                         let attempt = Attempt::Again {

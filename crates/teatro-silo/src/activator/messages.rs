@@ -20,6 +20,27 @@ use crate::host::Resolver;
 use crate::host::Stop;
 use crate::host::Stopper;
 
+/// What a sender lets the activator answer from when the grain is not here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// Where the activator remembers the grain to live, before it asks the
+    /// directory.
+    Remembered,
+    /// The same, but the interface's grain link is to find a grain that nothing
+    /// is known of [by its name](crate::host::Resolved::ByName).
+    ByName,
+    /// The directory alone, as what the activator remembers failed the sender.
+    Fresh,
+}
+
+impl Trust {
+    /// The directory alone when `fresh`, and what is remembered otherwise.
+    #[must_use]
+    pub const fn unless(fresh: bool) -> Self {
+        if fresh { Self::Fresh } else { Self::Remembered }
+    }
+}
+
 /// Send `reply` where messages to `key` go: the mailbox of its activation,
 /// started if there is none or its mailbox closed, or the silo holding it, or
 /// one drawn for the message among the silos that serve it, which is the silo
@@ -46,10 +67,8 @@ pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface
     pub key: I::Key,
     /// Where the answer goes.
     pub reply: Resolver<I, S, Q>,
-    /// Whether to distrust where the activator remembers the grain lives,
-    /// as for a request another silo forwarded here because its directory
-    /// named this silo.
-    pub fresh: bool,
+    /// What the answer may rest on.
+    pub trust: Trust,
     /// Whether the message may be taken in for an activation retiring from
     /// a draining silo, to be handed on to the grain's next activation,
     /// which lives on another silo: only one that can cross to another silo
@@ -80,7 +99,7 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Resolve")
             .field("key", &self.key)
-            .field("fresh", &self.fresh)
+            .field("trust", &self.trust)
             .field("crosses", &self.crosses)
             .field("foreign", &self.foreign)
             .field("from", &self.from)
@@ -270,7 +289,9 @@ pub struct Settled<I: GrainInterface, S: Silo> {
 
 /// The link to `peer` refused a message to `key`, or never confirmed taking
 /// it: send there no more what is for `key`, until the directory names `peer`
-/// again. Other silos remembered to serve the grain stay remembered.
+/// again. Other silos remembered to serve the grain stay remembered. With this
+/// silo as `peer`, the message went by the grain's name, and nobody knows to
+/// which silo.
 #[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.evict", reply = ())]
@@ -286,7 +307,9 @@ pub struct Evict<I: GrainInterface, S: Silo> {
 /// this silo. The new location is trusted no longer than the one it
 /// replaces. When this silo knows several silos to serve `key`, only `from`
 /// is forgotten: it tells nothing of the others. A notice from any other silo
-/// is ignored, as is one for a grain that runs or is being placed here.
+/// is ignored, as is one for a grain that runs or is being placed here. One
+/// from this silo itself tells that a message that went by the grain's name
+/// may have been lost.
 #[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.relocated", reply = ())]

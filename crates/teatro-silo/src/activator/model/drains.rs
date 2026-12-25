@@ -266,6 +266,7 @@ impl Overlap {
             locations: Capacity::Unbounded,
             ttl: None,
             prefer_own_silo: true,
+            by_name: false,
         };
         let mut activator = Activator::new(
             |_, _, _, _| (),
@@ -929,7 +930,7 @@ fn resolve(
     Resolve {
         key: GRAIN,
         reply,
-        fresh: false,
+        trust: Trust::Remembered,
         crosses,
         foreign: None,
         from,

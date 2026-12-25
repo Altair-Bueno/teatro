@@ -236,6 +236,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         silo: &'static S,
         Relocated { key, peer, from }: Relocated<I, S>,
     ) {
+        if is_me(silo, &from) {
+            return self.lose_track(silo, key);
+        }
         // Only the holder is believed, and for no longer than what this silo
         // learnt itself: the holder may only remember where the grain is.
         let since = match self.slots.get(&key) {
@@ -247,11 +250,13 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(Slot::Elsewhere {
                 at: Whereabouts::Among(_),
                 ..
-            }) => return self.leave_out(&key, &from),
+            }) => return self.leave_out(silo, key, &from),
             Some(_) | None => return,
         };
         self.slots.remove(&key);
-        if !is_me(silo, &peer) {
+        if is_me(silo, &peer) {
+            self.lose_track(silo, key);
+        } else {
             self.remember(key, Whereabouts::One(peer), since);
         }
     }
@@ -296,17 +301,22 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         });
     }
 
-    pub(super) fn evict(&mut self, Evict { key, peer }: Evict<I, S>) {
-        self.leave_out(&key, &peer);
+    pub(super) fn evict(&mut self, silo: &'static S, Evict { key, peer }: Evict<I, S>) {
+        if is_me(silo, &peer) {
+            self.lose_track(silo, key);
+        } else {
+            self.leave_out(silo, key, &peer);
+        }
     }
 
     /// Send no more messages for `key` to `peer`, until the directory names it
     /// again: any other silo remembered to serve the grain still gets them.
-    fn leave_out(&mut self, key: &I::Key, peer: &PeerOf<S>) {
-        if let Some(Slot::Elsewhere { at, .. }) = self.slots.get_mut(key)
+    fn leave_out(&mut self, silo: &'static S, key: I::Key, peer: &PeerOf<S>) {
+        if let Some(Slot::Elsewhere { at, .. }) = self.slots.get_mut(&key)
             && at.leave_out(peer)
         {
-            self.slots.remove(key);
+            self.slots.remove(&key);
+            self.lose_track(silo, key);
         }
     }
 }

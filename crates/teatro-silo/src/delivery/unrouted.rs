@@ -35,6 +35,7 @@ use crate::delivery::Delivery;
 use crate::delivery::leave::Leaving;
 use crate::delivery::link::Offered;
 use crate::delivery::link::Terms;
+use crate::delivery::link::To;
 use crate::delivery::mailbox::Incoming;
 use crate::delivery::mailbox::internal;
 use crate::delivery::message::answered;
@@ -137,9 +138,9 @@ impl<F> Delivery<F> {
                 }
             };
             kept.clear();
-            let sending = Self::transmit_encoded::<S>(
+            let sending = Self::transmit_encoded(
                 silo,
-                holder,
+                To(holder),
                 to,
                 key.clone(),
                 payload.clone(),

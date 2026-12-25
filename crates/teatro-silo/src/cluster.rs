@@ -198,6 +198,14 @@
 //! messages. The silo still needs its directory and its links. What it costs is
 //! on the page of [`grain_link`](teatro::system::grain_link#what-choosing-one-costs).
 //!
+//! A silo sends a message this way when it neither runs the grain nor remembers
+//! where it lives, unless it is fenced or draining. If nobody listens, it asks
+//! the directory at once. If nobody knows whether the message arrived, it is
+//! not sent again, and the silo asks the directory for that grain until
+//! `location_ttl` has passed. Such a grain takes up room among the `locations`
+//! a silo remembers. The silo that holds a grain has its link listen for it
+//! from when its claim is granted until just before it gives the claim back.
+//!
 //! # Messages between silos
 //!
 //! For a grain on another silo, the `Ok` of a one-way message says that the
@@ -263,6 +271,8 @@ pub use calls::Forget;
 #[doc(hidden)]
 pub use calls::GivenBack;
 pub(crate) use calls::InLine;
+#[doc(hidden)]
+pub use calls::InterfaceKey;
 #[doc(hidden)]
 pub use calls::Landed;
 pub(crate) use calls::Landing;
@@ -1033,6 +1043,14 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
     silo: &'static S,
 ) -> Option<&'static Host<J, S, crate::host::Mail<J, S>>> {
     Some(crate::binding::Route::<J>::host(silo))
+}
+
+/// The link that finds grains of `J` by their names, if the silo routes `J`
+/// over one.
+pub(crate) fn named<J: GrainInterface, S: crate::binding::Route<J>>(
+    silo: &'static S,
+) -> Option<&'static GrainLinks<S>> {
+    crate::binding::Route::<J>::grain_link(silo)
 }
 
 /// As what `frame`, which `silo` sends without a turn, takes a place among

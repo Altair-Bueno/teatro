@@ -39,6 +39,7 @@ use super::NOW;
 use super::Node;
 use super::OTHER;
 use super::THIS;
+use super::Trust;
 use super::Wires;
 use super::listed;
 use super::node;
@@ -102,6 +103,7 @@ fn activator(mode: Mode, allows: bool, locations: Capacity) -> Hired {
         locations,
         ttl: Some(TTL),
         prefer_own_silo: false,
+        by_name: false,
     };
     let allows: Allows<ModelApi, Node> = if allows { |_, _| true } else { |_, _| false };
     Activator::new(
@@ -493,7 +495,7 @@ impl World {
         let resolve = Resolve {
             key: GRAIN,
             reply,
-            fresh,
+            trust: Trust::unless(fresh),
             crosses: true,
             foreign: from.map(|_| NOW * 2),
             from,
@@ -801,7 +803,7 @@ fn a_set_counts_as_one_location() {
         let resolve = Resolve {
             key,
             reply,
-            fresh: false,
+            trust: Trust::Remembered,
             crosses: true,
             foreign: None,
             from: None,
@@ -839,7 +841,7 @@ fn virtual_grains_named_with_other_silos_are_claimed(
     let resolve = Resolve {
         key: GRAIN,
         reply,
-        fresh: false,
+        trust: Trust::Remembered,
         crosses: true,
         foreign: None,
         from: None,

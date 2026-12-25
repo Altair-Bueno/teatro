@@ -17,6 +17,7 @@ use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
 use teatro::runtime::LocalDispatch;
 use teatro::system::DirectoryApi;
+use teatro::system::GrainLinkApi;
 use teatro::system::IngressApi;
 use teatro::system::LinkApi;
 use teatro::system::Undeliverable;
@@ -54,6 +55,7 @@ use crate::host::Standing;
 type Answered = Result<Reply, CallError>;
 type Calls<S> = Envelope<CallsApi<S>, S>;
 type Links<S> = Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>;
+type Named<S> = Envelope<GrainLinkApi<BufferOf<S>, PeerOf<S>>, S>;
 type Ingress<S> = Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
 /// What the directory reads.
 pub(crate) type Told<S> = Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>;
@@ -109,6 +111,7 @@ duplicate! {
                     Receiver<Done<this>>: Send,
                     Sender<Calls<this>>: Send,
                     Sender<Links<this>>: Send,
+                    Sender<Named<this>>: Send,
                     Sender<Ingress<this>>: Send,
                     Sender<Told<this>>: Send,
                     Sender<Persistent<this>>: Send,
@@ -457,14 +460,18 @@ impl<F, J: GrainInterface, S: Silo, R: 'static> Reaches<J, S, R> for F where
 {
 }
 
-/// A flavour that carries what the calls grain and the links of a silo read:
-/// all that a message for another silo passes through.
+/// A flavour that carries what the calls grain, the links and the grain links
+/// of a silo read: all that a message for another silo passes through.
 pub(crate) trait Crosses<S: Silo>:
-    Carries<Calls<S>, ChannelsOf<S>> + Carries<Links<S>, ChannelsOf<S>>
+    Carries<Calls<S>, ChannelsOf<S>>
+    + Carries<Links<S>, ChannelsOf<S>>
+    + Carries<Named<S>, ChannelsOf<S>>
 {
 }
 
 impl<F, S: Silo> Crosses<S> for F where
-    F: Carries<Calls<S>, ChannelsOf<S>> + Carries<Links<S>, ChannelsOf<S>>
+    F: Carries<Calls<S>, ChannelsOf<S>>
+        + Carries<Links<S>, ChannelsOf<S>>
+        + Carries<Named<S>, ChannelsOf<S>>
 {
 }

@@ -15,6 +15,7 @@ use teatro::runtime::Fingerprint;
 use teatro::system::ATTEMPT;
 use teatro::system::Progress;
 
+use crate::activator::Trust;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
@@ -27,13 +28,16 @@ use crate::cluster::Decoder;
 use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::cluster::Sends;
+use crate::cluster::named;
 use crate::cluster::routed;
 use crate::context::Awaiting;
 use crate::context::deadline_of;
 use crate::delivery::Delivery;
 use crate::delivery::grain::Refusal;
+use crate::delivery::link::ByName;
 use crate::delivery::link::Offered;
 use crate::delivery::link::Terms;
+use crate::delivery::link::To;
 use crate::delivery::times::Need;
 use crate::delivery::times::Patience;
 use crate::delivery::times::until;
@@ -55,6 +59,33 @@ fn on_turn<S: Silo>(turn: Option<&Turn<S>>, leaves_by: Duration) -> (Option<Dura
     turn.map_or((Some(leaves_by), Patience::Wait), |turn| {
         (Some(turn.ends), Patience::Refuse)
     })
+}
+
+/// What the first try of a message for a grain of `J` may rest on.
+fn trust_at_first<J: GrainInterface, S: Route<J>>(silo: &'static S) -> Trust {
+    if named::<J, S>(silo).is_some() {
+        Trust::ByName
+    } else {
+        Trust::Remembered
+    }
+}
+
+/// Note in the trace that a message `M` for the grain `to` went nowhere.
+#[cfg(feature = "tracing")]
+fn trace_undelivered<J: GrainInterface, M: Message>(to: &J::Key) {
+    tracing::Span::current().record("outcome", "undelivered");
+    crate::trace::undelivered::<J>(to, Some(M::NAME));
+}
+
+/// What became of a message sent by the name of its grain.
+enum Addressed<M, S: Silo> {
+    /// It left, or its sender was told what became of it.
+    Sent,
+    /// It is not to be sent again.
+    Lost(((M, Sink<S>), Loss)),
+    /// It did not leave, or nobody listened for its grain: the directory tells
+    /// where it goes, for which it has a turn if it had to wait for one.
+    Back((M, Sink<S>), Option<Turn<S>>),
 }
 
 impl<F> Delivery<F> {
@@ -83,9 +114,9 @@ impl<F> Delivery<F> {
         let until = terms.leaves_by();
         let need = Need::of(&sink);
         let mut value = (msg, sink);
-        let mut kept = HeldBack::default();
-        let mut turn = None::<Turn<S>>;
-        let loss = loop {
+        let (mut kept, mut turn) = (HeldBack::default(), None::<Turn<S>>);
+        let mut trust = trust_at_first::<J, S>(silo);
+        let gone = loop {
             let (waits_until, patience) = on_turn(turn.as_ref(), until);
             let delivered = Self::deliver_to::<J, S, _, _>(
                 silo,
@@ -93,7 +124,7 @@ impl<F> Delivery<F> {
                 key,
                 value,
                 waits_until,
-                turn.is_some(),
+                turn.as_ref().map_or(trust, |_| Trust::Fresh),
                 true,
                 (false, None),
                 (patience, need),
@@ -103,33 +134,42 @@ impl<F> Delivery<F> {
             .await;
             let (peer, at, (msg, sink)) = match delivered {
                 Err(Refusal::Remote(peer, at, value)) => (peer, at, value),
+                Err(Refusal::ByName(at, (msg, sink))) => {
+                    // What does not arrive this way asks the directory.
+                    (trust, key) = (Trust::Remembered, at);
+                    let going = Self::address::<S, J, M>(silo, key.clone(), msg, sink, &mut terms);
+                    match alloc::boxed::Box::pin(going).await {
+                        Addressed::Sent => return Ok(()),
+                        Addressed::Lost(lost) => break lost,
+                        Addressed::Back(back, granted) => (value, turn) = (back, granted),
+                    }
+                    continue;
+                }
                 delivered => {
-                    let held = turn.take();
-                    let waits = held.is_some();
-                    if let Some(turn) = held {
+                    let waits = turn.is_some();
+                    if let Some(turn) = turn.take() {
                         Self::step_aside(silo, turn).await;
                     }
                     match delivered {
                         Ok(()) => return Ok(()),
                         Err(Refusal::Fenced(lapse_in, at, refused)) => {
-                            value = refused;
                             if !waits || !wait_out(silo, lapse_in, until).await {
-                                break kept.loss(Loss::Refused);
+                                break (refused, kept.loss(Loss::Refused));
                             }
+                            value = refused;
                             key = at;
                             continue;
                         }
                         Err(refusal) => {
                             let loss = refusal.loss(kept);
-                            value = refusal.into_value();
-                            break loss;
+                            break (refusal.into_value(), loss);
                         }
                     }
                 }
             };
-            match alloc::boxed::Box::pin(Self::transmit::<S, J, M>(
+            match alloc::boxed::Box::pin(Self::transmit::<S, J, M, _>(
                 silo,
-                peer.clone(),
+                To(peer.clone()),
                 at.clone(),
                 msg,
                 sink,
@@ -140,41 +180,70 @@ impl<F> Delivery<F> {
             {
                 Offered::Sent => return Ok(()),
                 Offered::Look(msg, sink, granted) => {
-                    key = at;
-                    value = (msg, sink);
+                    (key, value) = (at, (msg, sink));
                     turn = Some(granted);
                 }
-                Offered::Failed(msg, sink, loss) => {
-                    value = (msg, sink);
-                    break loss;
-                }
+                Offered::Failed(msg, sink, loss) => break ((msg, sink), loss),
                 Offered::Unconfirmed(msg, sink) => {
                     Self::evict::<J, S>(silo, at, peer, terms.ends).await;
                     if !sink.ignored() {
                         sink.fail(CallError::NoReply);
                         return Ok(());
                     }
-                    value = (msg, sink);
-                    break Loss::Lost;
+                    break ((msg, sink), Loss::Lost);
                 }
                 Offered::Retry(msg, sink) => {
                     #[cfg(feature = "tracing")]
                     crate::trace::peer_refused::<J>(&at, &peer);
                     Self::evict::<J, S>(silo, at.clone(), peer, terms.ends).await;
-                    key = at;
-                    value = (msg, sink);
                     if !wait_out(silo, Duration::ZERO, until).await {
-                        break Loss::Unreachable;
+                        break ((msg, sink), Loss::Unreachable);
                     }
+                    (key, value) = (at, (msg, sink));
                 }
             }
         };
         #[cfg(feature = "tracing")]
-        {
-            tracing::Span::current().record("outcome", "undelivered");
-            crate::trace::undelivered::<J>(&to, Some(M::NAME));
+        trace_undelivered::<J, M>(&to);
+        let ((msg, sink), loss) = gone;
+        Err((msg, sink, loss))
+    }
+
+    /// Send `msg` to the grain `key`, letting the interface's grain link find
+    /// it by its name. When nobody knows whether it arrived, the activator
+    /// hears so, and the next messages to the grain ask the directory.
+    async fn address<S, J, M>(
+        silo: &'static S,
+        key: J::Key,
+        msg: M,
+        sink: Sink<S>,
+        terms: &mut Terms<S>,
+    ) -> Addressed<M, S>
+    where
+        S: Route<J>,
+        J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
+        M: Message,
+        F: Reaches<J, S, Mail<J, S>>,
+        F: Crosses<S>,
+    {
+        let way = ByName(named::<J, S>);
+        let offered =
+            Self::transmit::<S, J, M, _>(silo, way, key.clone(), msg, sink, terms, None).await;
+        let (msg, sink) = match offered {
+            Offered::Sent => return Addressed::Sent,
+            Offered::Look(msg, sink, turn) => return Addressed::Back((msg, sink), Some(turn)),
+            Offered::Retry(msg, sink) => return Addressed::Back((msg, sink), None),
+            Offered::Failed(msg, sink, loss) => return Addressed::Lost(((msg, sink), loss)),
+            Offered::Unconfirmed(msg, sink) => (msg, sink),
+        };
+        if let Some(network) = silo.network() {
+            Self::evict::<J, S>(silo, key, network.me.clone(), terms.ends).await;
         }
-        Err((value.0, value.1, loss))
+        if sink.ignored() {
+            return Addressed::Lost(((msg, sink), Loss::Lost));
+        }
+        sink.fail(CallError::NoReply);
+        Addressed::Sent
     }
 
     /// Send `msg` one way to the grain `key`, through the persistent
@@ -344,9 +413,9 @@ impl<F> Delivery<F> {
         let sink = Sink::calling(sender, progressed::<S>, ends, false);
         let mut terms = Terms::awaited(None, ends, progressed::<S>, false);
         let to = (Fingerprint::interface::<J>(), J::VERSION, ATTEMPT);
-        let sending = Self::transmit_encoded::<S>(
+        let sending = Self::transmit_encoded(
             silo,
-            peer.clone(),
+            To(peer.clone()),
             to,
             encoded,
             attempt,

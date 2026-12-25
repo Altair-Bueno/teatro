@@ -35,6 +35,7 @@ pub use self::messages::Sort;
 pub use self::messages::Sound;
 pub use self::messages::TimeOut;
 pub(crate) use self::places::Berth;
+pub use self::places::InterfaceKey;
 pub(crate) use self::places::Landing;
 use self::places::Places;
 pub(crate) use self::places::Rider;
@@ -991,7 +992,7 @@ pub(crate) mod tests {
     /// from those to a peer and from those to grains of another interface.
     #[test]
     fn requests_that_go_by_name_count_together_for_each_interface() {
-        let [one, other] = [1, 2].map(|name| Toward::Name(Fingerprint::from(name)));
+        let [one, other] = [1, 2].map(|name| Toward::Name(Fingerprint::from(name).into()));
         let mut calls = places(8);
         assert!(granted(&mut request_toward(&mut calls, 1, one.clone())));
         let mut waiting = request_toward(&mut calls, 2, one.clone());
