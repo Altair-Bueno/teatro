@@ -57,6 +57,8 @@ pub use delivery::one_silo::colocated_capabilities_share_the_key;
 pub use delivery::one_silo::grains_are_only_activated_where_placement_allows;
 pub use delivery::one_silo::one_way_messages_arrive;
 pub use delivery::one_silo::outcomes_arrive_as_messages;
+pub use delivery::one_silo::references_reach_their_grain;
+pub use delivery::one_silo::references_report_calls_handed_back;
 pub use delivery::one_silo::retiring_activations_lose_no_requests;
 pub use delivery::one_silo::stateless_workers_only_read;
 use delivery::one_silo::tick;

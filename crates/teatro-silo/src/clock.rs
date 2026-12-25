@@ -139,6 +139,7 @@ pub use self::messages::Asking;
 pub use self::messages::ClockApi;
 #[doc(hidden)]
 pub use self::messages::ClockFull;
+pub use self::messages::ClockRef;
 #[doc(hidden)]
 pub use self::messages::Ended;
 pub use self::messages::Flush;

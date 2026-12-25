@@ -28,11 +28,14 @@ use teatro::Message;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::SingleActivation;
+use teatro::messaging::Referable;
+use teatro::messaging::Reference;
 use teatro::runtime::Acknowledgement;
 use teatro::runtime::Respond;
 use teatro::system::Wanted;
 
 use crate::binding::Binding as _;
+use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::Encoded;
 use crate::cluster::Replies;
@@ -150,6 +153,19 @@ impl<S: Silo, I: GrainInterface> Cx<S, I> {
         self.deadline
     }
 
+    /// The grain `key` of the interface `J`, to call it from this turn.
+    ///
+    /// As [`Client::grain`], for a handler written for one silo. A handler
+    /// generic over its context has the same method through its bounds, by
+    /// [`GrainContext`](teatro::messaging::GrainContext).
+    #[must_use = "a reference sends nothing by itself"]
+    pub fn grain<J: Referable>(&mut self, key: impl Into<J::Key>) -> J::Ref<&mut Self>
+    where
+        S: Route<J>,
+    {
+        J::refer(Reference::new(GrainId::new(key.into()), self))
+    }
+
     /// The silo running the turn.
     #[must_use]
     pub const fn silo(&self) -> &'static S {
@@ -198,6 +214,61 @@ impl<S: Silo> Client<S> {
     #[must_use]
     pub const fn new(silo: &'static S) -> Self {
         Self { silo }
+    }
+
+    /// The grain `key` of the interface `J`, to call it from outside any
+    /// grain.
+    ///
+    /// The reference has a method for each message, and owns a copy of the
+    /// client:
+    ///
+    /// ```
+    /// # use teatro::messaging::{CallError, LocalCaller};
+    /// # use teatro::placement::Anywhere;
+    /// # use teatro_silo::silo::{Client, Route};
+    /// #[teatro::interface(name = "doc.lamp", version = 1, key = String, placement = Anywhere)]
+    /// trait LampApi {
+    ///     fn dim(percent: u8);
+    /// }
+    ///
+    /// async fn dim_desk<S: Route<LampApi>>(client: Client<S>) -> Result<(), CallError>
+    /// where
+    ///     Client<S>: LocalCaller<LampApi, Dim>,
+    /// {
+    ///     client.grain::<LampApi>("desk").dim(20).await
+    /// }
+    /// ```
+    ///
+    /// The key is anything that converts into that of `J`. An integer literal
+    /// needs its suffix, as in `1_u8`: without one it is an `i32`.
+    ///
+    /// A silo that does not host the interface is a compile error, which names
+    /// both:
+    ///
+    /// ```compile_fail,E0277
+    /// # use teatro::placement::Anywhere;
+    /// # use teatro_silo::silo::{Client, Route};
+    /// # #[teatro::interface(name = "doc.lamp", version = 1, key = String, placement = Anywhere)]
+    /// # trait LampApi {
+    /// #     fn dim(percent: u8);
+    /// # }
+    /// #[teatro::interface(name = "doc.fan", version = 1, key = String, placement = Anywhere)]
+    /// trait FanApi {}
+    ///
+    /// fn fan<S: Route<LampApi>>(client: Client<S>) {
+    ///     let _ = client.grain::<FanApi>("desk");
+    /// }
+    /// ```
+    ///
+    /// A call borrows its reference, so a future made in one statement with it
+    /// can't leave the statement. To spawn the call, make the reference inside:
+    /// `async move { client.grain::<LampApi>("desk").dim(20).await }`.
+    #[must_use = "a reference sends nothing by itself"]
+    pub fn grain<J: Referable>(&self, key: impl Into<J::Key>) -> J::Ref<Self>
+    where
+        S: Route<J>,
+    {
+        J::refer(Reference::new(GrainId::new(key.into()), *self))
     }
 
     pub(crate) const fn silo(self) -> &'static S {

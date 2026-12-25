@@ -592,10 +592,14 @@ pub trait EchoApi {
     /// Suite message `kit.echo.feel`: what bus `bus` of this silo answers.
     #[silo_only]
     fn feel(bus: u32) -> Result<u32, CallError>;
+    /// Suite message `kit.echo.visit`: add `n` to counter `to`, and answer its
+    /// count and what bus `bus` of this silo answers.
+    #[silo_only]
+    fn visit(to: u32, n: u32, bus: u32) -> Result<(u32, u32), CallError>;
 }
 
 /// Answers [`Name`] with its key, after a while, in read turns, relays
-/// [`Relay`] to its counter, and [`Feel`] to its bus.
+/// [`Relay`] to its counter, [`Feel`] to its bus, and [`Visit`] to both.
 #[derive(Debug, teatro::LocalDispatch)]
 pub struct Echo;
 
@@ -635,6 +639,22 @@ impl<B: Binding + SpawnLocal> LocalHandle<Feel, Cx<Kit<B>, EchoApi>> for Echo {
         cx: &mut Cx<Kit<B>, EchoApi>,
     ) -> Result<Result<u32, CallError>, Infallible> {
         Ok(LocalOnSilo::<BusApi, Sense>::call_on_silo(cx, &bus, Sense).await)
+    }
+}
+
+/// Bounded by what it sends alone, as the handlers of an application are.
+impl<C> LocalHandle<Visit, C> for Echo
+where
+    C: LocalCaller<CounterApi, Add> + LocalOnSilo<BusApi, Sense>,
+{
+    async fn handle(
+        &mut self,
+        Visit { to, n, bus }: Visit,
+        cx: &mut C,
+    ) -> Result<Result<(u32, u32), CallError>, Infallible> {
+        let count = cx.grain::<CounterApi>(to).add(Add(n)).await;
+        let sensed = cx.grain::<BusApi>(bus).sense().await;
+        Ok(count.and_then(|count| Ok((count, sensed?))))
     }
 }
 

@@ -256,6 +256,7 @@ use teatro::system::Unsettled;
 
 pub use self::grain::Channel;
 pub use self::messages::ChannelApi;
+pub use self::messages::ChannelRef;
 #[doc(hidden)]
 pub use self::messages::Delete;
 #[doc(hidden)]

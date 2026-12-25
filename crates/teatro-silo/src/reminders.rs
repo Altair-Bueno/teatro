@@ -71,6 +71,7 @@ pub use messages::Fired;
 pub use messages::Firing;
 pub use messages::NotArmed;
 pub use messages::RemindersApi;
+pub use messages::RemindersRef;
 pub(crate) use messages::is_due;
 pub(crate) use messages::is_fired;
 

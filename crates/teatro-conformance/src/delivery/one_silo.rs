@@ -6,6 +6,7 @@ use futures_util::future::join_all;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::Refusal;
+use teatro::Undelivered;
 use teatro::system::Publish;
 use teatro::system::TopicApi;
 use teatro_silo::Binding;
@@ -17,6 +18,7 @@ use crate::Activations;
 use crate::Add;
 use crate::BUS;
 use crate::CounterApi;
+use crate::EchoApi;
 use crate::Get;
 use crate::Kit;
 use crate::LastReport;
@@ -29,6 +31,7 @@ use crate::Survey;
 use crate::Ticks;
 use crate::Total;
 use crate::UNREADABLE;
+use crate::Visit;
 use crate::WorkerApi;
 use crate::ask;
 use crate::count;
@@ -43,6 +46,57 @@ pub async fn one_way_messages_arrive<B: Binding + SpawnLocal>(binding: B) {
     );
     silo.binding().sleep(Duration::from_millis(50)).await;
     assert_eq!(count(client, 2).await, Ok(1));
+}
+
+/// A reference to a grain calls it, hands a request over and posts one way,
+/// from outside any grain and from a turn.
+pub async fn references_reach_their_grain<B: Binding + SpawnLocal>(binding: B) {
+    let silo = Kit::start(binding, None);
+    let client = Client::new(silo);
+    let mut counter = client.grain::<CounterApi>(1_u32);
+    assert_eq!(counter.add(Add(2)).await, Ok(2), "the call");
+    let requested = match counter.request(Add(3)).await {
+        Ok(reply) => reply.await,
+        Err(undelivered) => Err(undelivered.error()),
+    };
+    assert_eq!(requested, Ok(5), "the request");
+    assert_eq!(counter.post(Add(4)).await, Ok(()), "the one-way message");
+    silo.binding().sleep(Duration::from_millis(50)).await;
+    assert_eq!(counter.get().await, Ok(9), "all three ran");
+    let visit = Visit {
+        to: 1,
+        n: 1,
+        bus: BUS,
+    };
+    assert_eq!(
+        ask::<B, EchoApi, _>(client, 1, visit).await,
+        Ok(Ok((10, BUS * 10))),
+        "the calls of a turn"
+    );
+}
+
+/// A call through a reference that teatro takes no charge of ends with the
+/// error it was handed back with, in a turn too.
+pub async fn references_report_calls_handed_back<B: Binding + SpawnLocal>(binding: B) {
+    let client = Client::new(Kit::start(binding, None));
+    let mut nobody = client.grain::<NobodyApi>(1_u32);
+    assert_eq!(
+        nobody.get(Get).await,
+        Err(CallError::Refused(Refusal::Other))
+    );
+    let handed_back = Err(Undelivered::new(Get, CallError::Refused(Refusal::Other)));
+    assert_eq!(nobody.request(Get).await.map(drop), handed_back);
+    assert_eq!(nobody.post(Get).await, handed_back);
+    let visit = Visit {
+        to: 1,
+        n: 1,
+        bus: BUS + 1,
+    };
+    assert_eq!(
+        ask::<B, EchoApi, _>(client, 1, visit).await,
+        Ok(Err(CallError::Refused(Refusal::Other))),
+        "a capability the silo lacks"
+    );
 }
 
 /// The outcome of a call made with `call_into` arrives as a message, and so
@@ -111,20 +165,14 @@ pub async fn grains_are_only_activated_where_placement_allows<B: Binding + Spawn
     let undelivered = client
         .post_local(&GrainId::<MeterApi>::new(BUS + 1), Measure)
         .await;
-    assert_eq!(
-        undelivered.map_err(teatro::Undelivered::into_message),
-        Err(Measure)
-    );
+    assert_eq!(undelivered.map_err(Undelivered::into_message), Err(Measure));
 }
 
 /// A message for an interface nobody hosts is handed back.
 pub async fn unhosted_interfaces_hand_messages_back<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
     let undelivered = client.post_local(&GrainId::<NobodyApi>::new(1), Get).await;
-    assert_eq!(
-        undelivered.map_err(teatro::Undelivered::into_message),
-        Err(Get)
-    );
+    assert_eq!(undelivered.map_err(Undelivered::into_message), Err(Get));
 }
 
 /// Activations retiring between bursts of writes lose no request and never

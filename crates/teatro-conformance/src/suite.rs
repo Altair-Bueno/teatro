@@ -61,6 +61,8 @@ macro_rules! conformance_tests {
             calls_to_a_capability_the_silo_lacks_are_refused,
             replies_time_out,
             one_way_messages_arrive,
+            references_reach_their_grain,
+            references_report_calls_handed_back,
             outcomes_arrive_as_messages,
             lone_silos_hear_of_items_they_give_up,
             lone_silos_hear_of_messages_that_expired,

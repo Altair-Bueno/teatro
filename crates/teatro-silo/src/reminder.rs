@@ -337,3 +337,4 @@ pub use crate::reminders::ReminderFront;
 pub use crate::reminders::ReminderHosts;
 pub use crate::reminders::Reminders;
 pub use crate::reminders::RemindersApi;
+pub use crate::reminders::RemindersRef;
