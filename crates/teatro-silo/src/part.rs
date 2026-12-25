@@ -99,9 +99,9 @@
 //!
 //! [`silo!`](crate::silo!) makes the task of the grain that the field names, as
 //! the kind of the field says: see [`MakesTask`]. On a silo of several threads
-//! everything that hosts a grain takes that task, the parts here and the
-//! functions of [`shared`](crate::shared) alike. So the compiler refuses a part
-//! that hosts the grain in another way than the kind says. On one thread any
+//! the parts here and the functions of [`shared`](crate::shared) take that task.
+//! So the compiler refuses a part that hosts the grain in another way than the
+//! kind says, unless it makes the task itself. On one thread any
 //! task will do, and only the grain is checked: it must be one of that kind.
 //!
 //! For some grains of a part the silo makes no task:

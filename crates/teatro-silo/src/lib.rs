@@ -726,8 +726,10 @@ pub use teatro::system::Undeliverable;
 ///   nor counts them.
 /// - `hosted` is for a part that hosts no grain, `hosted Api by Part`, or that
 ///   makes the task of its grain itself, `hosted Api => Grain by Part`. The
-///   grains of this crate go there too, as in a `pinned` or `pool` field of a
-///   shared silo they do not compile.
+///   grains of this crate go there too, such as `hosted StoreApi<Lamp> =>
+///   MemoryStore<Lamp> by Pinned<MemoryStore<Lamp>>`. In a `pinned` or `pool`
+///   field of a shared silo the compiler reports conflicting implementations of
+///   `MakesTask` for them (E0119).
 /// - `on local` after the grain and its store keeps the grain on one thread
 ///   although the silo is `shared`, as `pinned Api => Grain on local` does. The
 ///   binding must spawn both ways, and the grain must be one that runs beside

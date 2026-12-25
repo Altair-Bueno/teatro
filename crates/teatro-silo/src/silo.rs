@@ -785,8 +785,10 @@ macro_rules! routes {
 /// field. Leave out too what a library hosts with
 /// [`shared::pin_all_by`](crate::shared::pin_all_by).
 ///
-/// For a silo with generics, and for the store of a
-/// [`part::Stored`](crate::part::Stored), write the implementation by hand. A
+/// For a silo with generics, and for the stores of the parts
+/// [`Stored`](crate::part::Stored), [`Topic`](crate::part::Topic),
+/// [`Sourced`](crate::part::Sourced) and [`Reminders`](crate::part::Reminders),
+/// write the implementation by hand. A
 /// silo generic over a store cannot do so for `PinnedJob<P::Grain, Self>`, as
 /// that might be a grain of this crate: it names the grain, as in
 /// `P: Stores<Lamp, Grain = LampStore>`, or hosts the store with
