@@ -17,7 +17,6 @@
 //! use serde::Serialize;
 //! use teatro::Dispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::GrainId;
 //! use teatro::grain::Handle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
@@ -108,13 +107,7 @@
 //!         database: shared::pin_all(&mut boot, HostConfig::default(), database),
 //!     }));
 //!     let running = boot.start(silo)?;
-//!     let counter = GrainId::<CounterApi>::new(1);
-//!     let total = Client::new(silo)
-//!         .request(&counter, Add { n: 1 })
-//!         .await
-//!         .map_err(|undelivered| undelivered.error())?
-//!         .reply()
-//!         .await?;
+//!     let total = Client::new(silo).grain::<CounterApi>(1_u32).add(1).await?;
 //!     println!("{total}");
 //!     assert!(running.drain(DrainConfig::default()).await.is_clean());
 //!     Ok(())

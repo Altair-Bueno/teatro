@@ -580,7 +580,7 @@ pub use teatro::system::Undeliverable;
 /// silo, which holds their hosts, and a method that starts it:
 ///
 /// ```
-/// use teatro::grain::{Grain, GrainId, LocalHandle, Virtual};
+/// use teatro::grain::{Grain, LocalHandle, Virtual};
 /// use teatro::messaging::NoReply;
 /// use teatro::placement::Anywhere;
 /// use teatro_silo::lifecycle::DrainConfig;
@@ -623,9 +623,8 @@ pub use teatro::system::Undeliverable;
 ///     let running = node.start(binding.clone())?;
 ///
 ///     let serving = async {
-///         let counter = GrainId::<CounterApi>::new(1);
-///         let added = running.client().request_local(&counter, Add { number: 2 }).await;
-///         assert_eq!(added.map_err(|undelivered| undelivered.error())?.reply().await?, 2);
+///         let mut counter = running.client().grain::<CounterApi>(1_u8);
+///         assert_eq!(counter.add(2).await?, 2);
 ///
 ///         assert!(running.drain(DrainConfig::default()).await.is_clean());
 ///         Ok(())

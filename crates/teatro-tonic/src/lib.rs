@@ -19,7 +19,6 @@
 //! use serde::Serialize;
 //! use teatro::Dispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::GrainId;
 //! use teatro::grain::Handle;
 //! use teatro::grain::Query;
 //! use teatro::grain::Virtual;
@@ -181,13 +180,7 @@
 //!     tokio::spawn(lease_watch.run(move || fencer.fence()));
 //!
 //!     let client = Client::new(node);
-//!     let lamp = GrainId::<LampApi>::new(1);
-//!     client
-//!         .request(&lamp, Switch { on: true })
-//!         .await
-//!         .map_err(|undelivered| undelivered.error())?
-//!         .reply()
-//!         .await?;
+//!     client.grain::<LampApi>(1_u8).switch(true).await?;
 //!
 //!     // Stay a member for a while, so that the other silo can join.
 //!     tokio::time::sleep(Duration::from_secs(60)).await;

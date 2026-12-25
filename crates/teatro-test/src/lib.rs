@@ -48,7 +48,8 @@
 //! impl<C: LocalMessenger<ChimeApi, Ring>> LocalHandle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, cx: &mut C) -> Result<(), NoReply> {
 //!         if on {
-//!             cx.send(&GrainId::new(7), Ring).await.map_err(|_| NoReply)?;
+//!             let mut chime = cx.grain::<ChimeApi>(7_u8);
+//!             chime.post(Ring).await.map_err(|_| NoReply)?;
 //!         }
 //!         self.0 = on;
 //!         Ok(())
