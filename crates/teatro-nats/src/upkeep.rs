@@ -130,6 +130,7 @@ mod tests {
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
     use teatro_postcard::Postcard;
+    use teatro_silo::Boot;
     use teatro_silo::Cluster;
     use teatro_silo::Silo;
     use teatro_silo::SiloConfig;
@@ -170,6 +171,9 @@ mod tests {
         }
     }
 
+    teatro_silo::routes!(Bare {});
+    teatro_silo::tasks!(Bare {});
+
     /// Silos take turns at sweeping ended sessions: whoever finds no record
     /// here writes one and sweeps, and the next can once it expired. A
     /// version that writes it without a time to live the server knows leaves
@@ -195,13 +199,14 @@ mod tests {
         let stream = jetstream.get_stream("teatro-directory").await.unwrap();
         let consumer = stream.create_consumer(watch).await.unwrap();
         let mut stored = consumer.messages().await.unwrap();
-        let silo: &'static Bare = Box::leak(Box::new(Bare {
+        let silo = Bare {
             binding: Tokio::current().unwrap(),
             config: SiloConfig::default(),
-        }));
+        };
+        let running = Boot::new().start(silo).unwrap();
         let upkeep = Upkeep::new(ledger, Duration::from_millis(100));
 
-        let turn = match select(pin!(upkeep.run(silo)), pin!(stored.next())).await {
+        let turn = match select(pin!(upkeep.run(running.handle())), pin!(stored.next())).await {
             Either::Left(_) => panic!("the upkeep ended"),
             Either::Right((turn, _)) => turn.unwrap().unwrap(),
         };

@@ -78,6 +78,7 @@ impl Stepped {
 
 impl Binding for Stepped {
     type Channels = <Tokio as Binding>::Channels;
+    type Handles = <Tokio as Binding>::Handles;
     type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
 
     fn now(&self) -> Duration {

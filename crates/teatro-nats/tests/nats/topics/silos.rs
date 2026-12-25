@@ -54,6 +54,7 @@ use teatro_silo::Client;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::DrainConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -213,7 +214,7 @@ macro_rules! subscriber {
                             Subscriptions::<News, $api, Heard>::unsubscribe(cx, &context, &me)
                                 .await
                                 .is_ok();
-                        let published = publish(&Client::new(silo), next, CHAINED).await;
+                        let published = publish(&Client::new(&silo), next, CHAINED).await;
                         let _test_over = silo.told.send(Told {
                             churned: Some(subscribed && unsubscribed && published),
                             ..told
@@ -274,8 +275,8 @@ impl Silo for Paper {
     }
 
     /// Tell the test of a message the silo gave up.
-    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
-        if let Some(lost) = &self.lost {
+    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+        if let Some(lost) = &silo.lost {
             let _test_over = lost.send(undeliverable.clone());
         }
     }
@@ -353,7 +354,7 @@ struct Handing {
 }
 
 impl Handing {
-    fn start(hand_out: NewsHandOut, silo: &'static Paper) -> Self {
+    fn start(hand_out: NewsHandOut, silo: Held<Paper>) -> Self {
         let (stop, stopped) = oneshot::channel();
         let ended = tokio::spawn(async move {
             hand_out.serve(silo, told_to(stopped)).await;
@@ -370,7 +371,7 @@ type Kinds = (((), (FirstApi, first::Heard)), (SecondApi, second::Heard));
 
 pub(crate) struct Started {
     pub(crate) client: Client<Paper>,
-    silo: &'static Paper,
+    silo: Held<Paper>,
     /// Kept by a silo that was told to hand nothing out.
     hand_out: Option<NewsHandOut>,
     running: Running<Paper>,
@@ -485,7 +486,7 @@ async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         directory,
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Paper = Box::leak(Box::new(Paper {
+    let silo = Paper {
         at,
         binding,
         config: silo_config,
@@ -504,19 +505,19 @@ async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         first_news,
         second_news,
         network: Some(network),
-    }));
+    };
     let running = boot.start(silo).unwrap();
-    tokio::spawn(upkeep.run(silo));
+    tokio::spawn(upkeep.run(running.handle()));
     let (hang_up, gone) = oneshot::channel();
-    let listening = tokio::spawn(listener.serve(silo, told_to(gone)));
+    let listening = tokio::spawn(listener.serve(running.handle(), told_to(gone)));
     let (handing, hand_out) = if serves {
-        (Some(Handing::start(hand_out, silo)), None)
+        (Some(Handing::start(hand_out, running.handle())), None)
     } else {
         (None, Some(hand_out))
     };
     Started {
-        client: Client::new(silo),
-        silo,
+        client: running.client(),
+        silo: running.handle(),
         hand_out,
         running,
         handing,
@@ -886,7 +887,7 @@ async fn items_that_arrive_as_a_silo_stops_are_given_back(#[future(awt)] nats: O
         // Holds up the whole hand-out, so that it looks at nothing meanwhile.
         tokio::task::block_in_place(|| Handle::current().block_on(arrived)).unwrap();
     };
-    let handing = tokio::spawn(hand_out.serve(leaving.silo, shutdown));
+    let handing = tokio::spawn(hand_out.serve(leaving.silo.clone(), shutdown));
     consumers_are(&server, |info| info.num_waiting == 1).await;
     stop.send(()).unwrap();
     blocks.await.unwrap();

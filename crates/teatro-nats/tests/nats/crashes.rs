@@ -28,6 +28,7 @@ use teatro_postcard::Postcard;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Network;
@@ -97,9 +98,9 @@ struct Bare {
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     feed: Host<TopicApi<Silos<u8>>, Self>,
-    /// Whether it panics when asked for its part in a cluster, as it is by
-    /// its start and by each frame that arrives.
-    panics: bool,
+    /// Once closed, the silo panics when asked for its part in a cluster, as
+    /// each frame that arrives does.
+    calm: mpsc::UnboundedSender<Infallible>,
 }
 
 impl Silo for Bare {
@@ -116,7 +117,7 @@ impl Silo for Bare {
     }
 
     fn network(&self) -> Option<&Network<Self>> {
-        assert!(!self.panics, "{PANIC}");
+        assert!(!self.calm.is_closed(), "{PANIC}");
         None
     }
 }
@@ -127,21 +128,19 @@ teatro_silo::routes!(Bare {
 });
 teatro_silo::tasks!(Bare {});
 
-/// A silo that has started, unless it `panics` and so cannot.
-fn bare(panics: bool) -> &'static Bare {
+/// A silo that has started, and what keeps it from panicking.
+fn bare() -> (Held<Bare>, mpsc::UnboundedReceiver<Infallible>) {
+    let (calm, keeps_calm) = mpsc::unbounded_channel();
     let mut boot = Boot::new();
-    let silo: &'static Bare = Box::leak(Box::new(Bare {
+    let silo = Bare {
         binding: Tokio::current().unwrap(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         feed: shared::host_remote::<TopicApi<Silos<u8>>, _>(&mut boot, HostConfig::default()),
-        panics,
-    }));
-    assert!(
-        panics || boot.start(silo).is_ok(),
-        "the binding refused a grain"
-    );
-    silo
+        calm,
+    };
+    let running = boot.start(silo).unwrap();
+    (running.handle(), keeps_calm)
 }
 
 /// Listen for a silo that panics, and send the listener a frame.
@@ -154,7 +153,9 @@ async fn serve(nats: async_nats::Client) {
         incarnation: 1,
     };
     let subject = subject(listener.me(), &from);
-    let serving = tokio::spawn(listener.serve(bare(true), pending()));
+    let (silo, keeps_calm) = bare();
+    drop(keeps_calm);
+    let serving = tokio::spawn(listener.serve(silo, pending()));
     let headers = headers::<TallyApi, Read>("send", 1);
     nats.publish_with_headers(subject, headers, body(&Read {}))
         .await
@@ -178,12 +179,13 @@ async fn publish(nats: async_nats::Client, local: bool) {
     .await
     .unwrap();
     let publisher = directory.publisher();
+    let (silo, _keeps_calm) = bare();
     let ended = if local {
         let tasks = LocalSet::new();
-        let publishing = tasks.spawn_local(publisher.publish_local(Client::new(bare(false))));
+        let publishing = tasks.spawn_local(publisher.publish_local(Client::new(&silo)));
         tasks.run_until(publishing).await
     } else {
-        tokio::spawn(publisher.publish(Client::new(bare(false)))).await
+        tokio::spawn(publisher.publish(Client::new(&silo))).await
     };
     tell(format_args!("went on {ended:?}"));
 }

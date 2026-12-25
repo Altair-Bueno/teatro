@@ -186,7 +186,7 @@ async fn start(address: &str) -> (Client<Shop>, Running<Shop>) {
         directory: shared::pin_all(&mut boot, config(), Alone::new()),
     };
     let replay = ReplayConfig::builder().retry_every(Duration::from_millis(10));
-    let silo: &'static Shop = Box::leak(Box::new(Shop {
+    let silo = Shop {
         binding,
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, config()),
@@ -194,8 +194,9 @@ async fn start(address: &str) -> (Client<Shop>, Running<Shop>) {
         outbox: shared::channel(&mut boot, replay.build()),
         log: shared::pin_all(&mut boot, config(), log),
         network: shared::network(&mut boot, joining),
-    }));
+    };
     let running = boot.start(silo).unwrap();
+    let silo = &running.handle();
     (Client::new(silo), running)
 }
 

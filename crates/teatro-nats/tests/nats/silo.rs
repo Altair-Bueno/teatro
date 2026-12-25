@@ -55,6 +55,7 @@ use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Fencer;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -156,8 +157,8 @@ impl Silo for Node {
     }
 
     /// Tell the test of a frame the silo reports undelivered.
-    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
-        if let Some(lost) = &self.lost {
+    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+        if let Some(lost) = &silo.lost {
             let _test_gone = lost.send(undeliverable.clone());
         }
     }
@@ -203,7 +204,7 @@ pub(crate) struct Plan {
     /// remembers where one lives, so that each call goes by name.
     pub(crate) counts: bool,
     /// The silo whose store and directory it shares.
-    pub(crate) shared: Option<&'static Node>,
+    pub(crate) shared: Option<Held<Node>>,
     pub(crate) link: LinkConfig,
     pub(crate) lost: Option<UnboundedSender<Undeliverable<Peer>>>,
     pub(crate) shares: Shares,
@@ -252,7 +253,7 @@ impl Shares {
 
 /// A running silo, serving its links.
 pub(crate) struct Started {
-    pub(crate) silo: &'static Node,
+    pub(crate) silo: Held<Node>,
     pub(crate) client: Client<Node>,
     pub(crate) me: Peer,
     running: Running<Node>,
@@ -409,7 +410,7 @@ async fn tables(
     boot: &mut Boot<Node>,
     nats: &async_nats::Client,
     among: &Shares,
-    shared: Option<&'static Node>,
+    shared: Option<&Held<Node>>,
     reminders: Option<&RemindersConfig>,
 ) -> (Host<StoreApi<Tally>, Node>, ReminderHosts<TallyApi, Node>) {
     let replicas = among.replicas();
@@ -466,7 +467,7 @@ fn gate(boot: &mut Boot<Node>, shut: Option<oneshot::Receiver<()>>) -> (Host<Gat
 /// is the one of `shared` if there is such a silo.
 fn counters(
     boot: &mut Boot<Node>,
-    shared: Option<&'static Node>,
+    shared: Option<&Held<Node>>,
     here: bool,
 ) -> (Host<CounterApi, Node>, Host<StoreApi<Counter>, Node>) {
     let forgets = HostConfig::builder()
@@ -504,12 +505,8 @@ pub(crate) fn cluster() -> ClusterConfig {
 }
 
 /// Run the chores of `silo`, publishing presence only if it `announces`.
-fn work(
-    silo: &'static Node,
-    (upkeep, publisher): Chores,
-    announces: bool,
-) -> Option<JoinHandle<()>> {
-    tokio::spawn(upkeep.run(silo));
+fn work(silo: &Held<Node>, (upkeep, publisher): Chores, announces: bool) -> Option<JoinHandle<()>> {
+    tokio::spawn(upkeep.run(silo.clone()));
     announces.then(|| tokio::spawn(publisher.publish(Client::new(silo))))
 }
 
@@ -560,6 +557,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let me = listener.me().clone();
     let mut boot = Boot::new();
     let config = HostConfig::default;
+    let shared = shared.as_ref();
     let (store, reminders) = tables(&mut boot, &nats, &shares, shared, reminders.as_ref()).await;
     let registry = shared
         .and_then(|other| other.registry.share())
@@ -595,7 +593,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         directory,
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Node = Box::leak(Box::new(Node {
+    let silo = Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
             .response_timeout(response_timeout.unwrap_or(RESPONSE_TIMEOUT))
@@ -616,16 +614,16 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         gate,
         lost,
         network: Some(network),
-    }));
+    };
     let running = boot.start(silo).unwrap();
-    let publishing = chores.and_then(|chores| work(silo, chores, publishes));
+    let publishing = chores.and_then(|chores| work(&running.handle(), chores, publishes));
     let (hang_up, gone) = oneshot::channel();
-    let serving = tokio::spawn(listener.serve(silo, hung_up(gone)));
-    let client = Client::new(silo);
+    let serving = tokio::spawn(listener.serve(running.handle(), hung_up(gone)));
+    let client = running.client();
     let hosted = [hosts, gated, counts].map(|here| in_memory && here);
     await_adverts(&client, &me, hosted).await;
     Started {
-        silo,
+        silo: running.handle(),
         client,
         me,
         running,

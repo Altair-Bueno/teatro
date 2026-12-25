@@ -59,7 +59,7 @@ pub(crate) async fn pair(server: &Server, left_hosts: bool) -> (Started, Started
         server,
         Plan {
             hosts: true,
-            shared: Some(left.silo),
+            shared: Some(left.silo.clone()),
             ..Plan::default()
         },
     ))
@@ -148,7 +148,7 @@ async fn one_way_messages_to_a_silo_that_crashed_wait_until_their_time_ran_out(
         &server,
         Plan {
             hosts: true,
-            shared: Some(left.silo),
+            shared: Some(left.silo.clone()),
             ..Plan::default()
         },
     ))
@@ -303,7 +303,7 @@ async fn messages_too_large_for_the_link_are_handed_back(#[future(awt)] nats: Op
         &server,
         Plan {
             hosts: true,
-            shared: Some(left.silo),
+            shared: Some(left.silo.clone()),
             ..Plan::default()
         },
     )
@@ -368,7 +368,7 @@ async fn calls_to_a_fenced_silo_wait_for_the_next_activation(#[future(awt)] nats
         &server,
         Plan {
             hosts: true,
-            shared: Some(left.silo),
+            shared: Some(left.silo.clone()),
             cluster: cluster(),
             ..Plan::default()
         },

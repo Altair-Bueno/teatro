@@ -180,7 +180,7 @@ async fn calls_by_name_follow_a_grain_that_moved(#[future(awt)] nats: Option<Ser
     let caller = Box::pin(start(&server, Plan::default())).await;
     let host = || Plan {
         counts: true,
-        shared: Some(caller.silo),
+        shared: Some(caller.silo.clone()),
         ..Plan::default()
     };
     let old = Box::pin(start(&server, host())).await;

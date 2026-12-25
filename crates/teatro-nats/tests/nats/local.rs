@@ -281,7 +281,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     let (seen, feed) = Feed::new();
     let watcher = Watcher::telling(seen);
     let network = local::network(&mut boot, joining);
-    let silo: &'static Edge = Box::leak(Box::new(Edge {
+    let silo = Edge {
         binding: binding.clone(),
         config: silo_config,
         spawner: local::spawner(&mut boot, config()),
@@ -292,19 +292,19 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         directory: directory_host,
         feed: local::pin_all(&mut boot, config(), watcher),
         network: Some(network),
-    }));
+    };
     let running = boot.start(silo).unwrap();
     if let Some((upkeep, publisher)) = chores {
-        binding.spawn_local(upkeep.run(silo));
-        binding.spawn_local(publisher.publish_local(Client::new(silo)));
+        binding.spawn_local(upkeep.run(running.handle()));
+        binding.spawn_local(publisher.publish_local(running.client()));
     }
     let (hang_up, gone) = oneshot::channel();
-    let serving = binding.spawn_local(listener.serve_local(silo, async {
+    let serving = binding.spawn_local(listener.serve_local(running.handle(), async {
         if gone.await.is_err() {
             core::future::pending::<()>().await;
         }
     }));
-    let client = Client::new(silo);
+    let client = running.client();
     if holder.is_none() {
         assert!(eventually(|| async { ask(&client, 0, Read {}).await.is_ok() }).await);
     }

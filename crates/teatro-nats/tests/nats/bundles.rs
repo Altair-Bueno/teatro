@@ -32,6 +32,7 @@ use teatro_nats::store::StoreGrain;
 use teatro_postcard::Postcard;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Silo;
@@ -169,22 +170,22 @@ teatro_silo::tasks!(Node {
     pinned StoreGrain<Subscribers<Chatter, ListenerApi, Heard>, Postcard>,
 });
 
-fn node(store: &NatsStore<Postcard>) -> &'static Node {
+fn node(store: &NatsStore<Postcard>) -> Held<Node> {
     let mut boot = Boot::new();
     let stored = StoredConfig::default;
     let (chatter, listening) = shared::topic(&mut boot, TopicConfig::default(), store)
         .subscriber::<ListenerApi, Heard>(stored())
         .finish();
-    let node: &'static Node = Box::leak(Box::new(Node {
+    let node = Node {
         binding: Tokio::current().unwrap(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         listeners: shared::host_stored(&mut boot, stored(), store),
         chatter,
         listening,
-    }));
-    assert!(boot.start(node).is_ok(), "the binding refused a grain");
-    node
+    };
+    let running = boot.start(node).unwrap();
+    running.handle()
 }
 
 async fn open(server: &Server) -> NatsStore<Postcard> {
@@ -204,7 +205,7 @@ async fn open(server: &Server) -> NatsStore<Postcard> {
 async fn bundled_grains_save_to_nats_and_load_from_it(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let first = node(&open(&server).await);
-    let client = &Client::new(first);
+    let client = &Client::new(&first);
     let listen = client
         .request(&GrainId::<ListenerApi>::new(1), Listen { stream: 5 })
         .await
@@ -232,7 +233,7 @@ async fn bundled_grains_save_to_nats_and_load_from_it(#[future(awt)] nats: Optio
     assert!(eventually(stored).await, "the grain was never stored");
 
     let second = node(&open(&server).await);
-    let asked = Client::new(second)
+    let asked = Client::new(&second)
         .request(&GrainId::<ListenerApi>::new(1), Logged)
         .await
         .unwrap();

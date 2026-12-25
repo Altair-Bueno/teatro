@@ -171,7 +171,7 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply(
     let right = Box::pin(start(
         &server,
         Plan {
-            shared: Some(left.silo),
+            shared: Some(left.silo.clone()),
             ..plan(true, &tx)
         },
     ))
@@ -211,7 +211,7 @@ async fn remote_senders_wait_for_slow_grains(#[future(awt)] nats: Option<Server>
     let right = Box::pin(start(
         &server,
         Plan {
-            shared: Some(left.silo),
+            shared: Some(left.silo.clone()),
             ..plan(true, &tx)
         },
     ))
@@ -260,7 +260,7 @@ async fn idle_grain_answers(server: &Server) {
         server,
         Plan {
             hosts: true,
-            shared: Some(left.silo),
+            shared: Some(left.silo.clone()),
             tallies: Some(tight()),
             response_timeout: Some(BUSY),
             cluster: Some(roomy()),

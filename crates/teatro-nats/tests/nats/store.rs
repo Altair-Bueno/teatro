@@ -909,13 +909,14 @@ async fn a_silo_is_asked_which_grains_its_bucket_holds(#[future(awt)] nats: Opti
     let store = counters(&server).await;
     counted(&store, 0..3).await;
     let mut boot = Boot::new();
-    let silo: &'static Lone = Box::leak(Box::new(Lone {
+    let silo = Lone {
         binding: binding(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         scanner: shared::pin_all(&mut boot, HostConfig::default(), store.scanner()),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    };
+    let running = boot.start(silo).expect("the binding refused a grain");
+    let silo = &running.handle();
     let scan = Scan::new(NonZeroUsize::MAX, |Counter(n)| *n > 1);
     let scanner = GrainId::<ScanApi<Counter>>::new(());
     let sent = Client::new(silo).request_local(&scanner, scan).await;

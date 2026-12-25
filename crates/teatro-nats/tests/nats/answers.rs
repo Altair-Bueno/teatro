@@ -57,7 +57,7 @@ async fn pair(server: &Server, answer_within: Option<Duration>, plan: Plan) -> (
     let right = Box::pin(start(
         server,
         Plan {
-            shared: Some(left.silo),
+            shared: Some(left.silo.clone()),
             link: LinkConfig::builder().answer_within(answer_within).build(),
             ..plan
         },

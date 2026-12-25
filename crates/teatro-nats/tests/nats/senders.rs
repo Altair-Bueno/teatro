@@ -181,7 +181,7 @@ async fn pair(server: &Server) -> (Started, Started) {
     let left = Box::pin(start(
         server,
         Plan {
-            shared: Some(right.silo),
+            shared: Some(right.silo.clone()),
             link: LinkConfig::builder().name("left").build(),
             ..Plan::default()
         },
