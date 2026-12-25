@@ -56,6 +56,7 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -296,8 +297,8 @@ impl Silo for Far {
         Some(&self.network)
     }
 
-    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
-        let _test_gone = self.lost.send(undeliverable.clone());
+    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+        let _test_gone = silo.lost.send(undeliverable.clone());
     }
 }
 
@@ -334,7 +335,7 @@ teatro_silo::tasks!(Far {
 
 /// A started silo outside.
 pub struct Outsider {
-    silo: &'static Far,
+    client: Client<Far>,
     /// What it reports undelivered.
     pub losses: mpsc::UnboundedReceiver<Undeliverable<Peer>>,
     /// Which border its directory named, each time it was asked.
@@ -372,7 +373,7 @@ impl Outsider {
             links,
             directory: shared::pin_all(&mut boot, config(), Borders { borders, located }),
         };
-        let silo: &'static Far = Box::leak(Box::new(Far {
+        let silo = Far {
             binding: Tokio::new(Runtime::current()),
             config: SiloConfig::builder().response_timeout(DEADLINE).build(),
             spawner: shared::spawner(&mut boot, config()),
@@ -381,10 +382,10 @@ impl Outsider {
             links: shared_links,
             lost,
             network: shared::network(&mut boot, joining),
-        }));
-        let _running = boot.start(silo).unwrap();
+        };
+        let running = boot.start(silo).unwrap();
         Self {
-            silo,
+            client: running.client(),
             losses,
             located: asked,
             told,
@@ -401,7 +402,7 @@ impl Outsider {
         M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
         CounterApi: Accepts<M> + Decodes<M>,
     {
-        let client = Client::new(self.silo);
+        let client = self.client.clone();
         async move {
             let called = client.request(&GrainId::<CounterApi>::new(key), msg);
             let awaiting = called.await.map_err(|undelivered| undelivered.error())?;
@@ -412,15 +413,14 @@ impl Outsider {
     /// Hand `frame` to the link to `border`, as it is.
     pub async fn transmit(&self, border: &Peer, frame: Frame<Bytes, Peer>) {
         let link = GrainId::<LinkApi<Bytes, Peer>>::new(border.clone());
-        let taken = Client::new(self.silo).request(&link, Transmit(frame)).await;
+        let taken = self.client.request(&link, Transmit(frame)).await;
         assert_eq!(taken.unwrap().reply().await, Ok(Ok(())));
     }
 
     /// Have its grain add `n` to `counter`, and wait for the outcome it hears.
     pub async fn call_into(&mut self, counter: u32, n: u32) -> Result<u32, CallError> {
         let asker = GrainId::<AskerApi>::new(1);
-        let client = &Client::new(self.silo);
-        let ask = client.request(&asker, Ask { counter, n }).await;
+        let ask = self.client.request(&asker, Ask { counter, n }).await;
         assert_eq!(ask.unwrap().reply().await, Ok(()));
         let told = tokio::time::timeout(DEADLINE * 2, self.told.recv()).await;
         let (from, count) = told.unwrap().unwrap();

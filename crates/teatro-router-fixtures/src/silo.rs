@@ -59,6 +59,7 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Route;
@@ -219,6 +220,7 @@ impl Timed {
 
 impl Binding for Timed {
     type Channels = TokioChannels;
+    type Handles = <Tokio as Binding>::Handles;
     type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
 
     fn now(&self) -> Duration {
@@ -450,7 +452,7 @@ pub fn exports() -> Exports<Edge> {
 /// A started border, and what its counters saw.
 pub struct Started {
     /// The silo.
-    pub silo: &'static Edge,
+    pub silo: Held<Edge>,
     /// Drains the silo.
     pub running: Rc<Running<Edge>>,
     /// What reached a counter, in order.
@@ -586,7 +588,7 @@ impl Started {
 
     async fn deliver(&self, inbound: Inbound<TokioChannels>) {
         let shard = shard_of(&inbound.session, self.silo.router.session_shards);
-        let posted = Client::new(self.silo)
+        let posted = Client::new(&self.silo)
             .post(
                 &GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard),
                 inbound,
@@ -637,7 +639,7 @@ impl Started {
             extends,
             answer,
         };
-        let posted = Client::new(self.silo)
+        let posted = Client::new(&self.silo)
             .post(
                 &GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard),
                 refresh,
@@ -651,7 +653,7 @@ impl Started {
     pub async fn close(&self, session: &str) {
         let session = SessionKey(session.as_bytes().to_vec());
         let shard = shard_of(&session, self.silo.router.session_shards);
-        let posted = Client::new(self.silo)
+        let posted = Client::new(&self.silo)
             .post(
                 &GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard),
                 Close { session },
@@ -833,7 +835,7 @@ fn start_on(
     let counters = Counters::new(seen, gate_rx);
     let exports = Arc::new(exports);
     let (authenticate, authorize) = plugs(&mut boot);
-    let silo = Box::leak(Box::new(Edge {
+    let silo = Edge {
         binding: Timed {
             tokio: Tokio::new(Runtime::current()),
             still: hosting.still,
@@ -849,11 +851,11 @@ fn start_on(
         attributes: attributes(&mut boot),
         sessions: host_shards(&mut boot, hosting.shards, router, &exports),
         router,
-    }));
-    let running = boot.start(silo);
+    };
+    let running = boot.start(silo).unwrap();
     Started {
-        silo,
-        running: Rc::new(running.unwrap()),
+        silo: running.handle(),
+        running: Rc::new(running),
         seen: seen_rx,
         gate,
         exports,

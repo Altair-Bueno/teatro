@@ -119,7 +119,7 @@ pub fn border(
 /// Have the border know `table` instead, as its operator's code does.
 pub async fn replace(border: &Started, table: AttributeTable<Plant>) {
     let to = GrainId::<AttributesApi<Plant>>::new(());
-    let client = &Client::new(border.silo);
+    let client = &Client::new(&border.silo);
     let sent = client.request(&to, ReplaceAttributes { table }).await;
     let replaced = sent.ok().unwrap();
     assert_eq!(replaced.reply().await, Ok(()));
@@ -130,7 +130,7 @@ pub async fn replace(border: &Started, table: AttributeTable<Plant>) {
 pub async fn change(border: &Started, table: AttributeTable<Plant>, identity: &str) {
     replace(border, table).await;
     let who = Reauthenticate::Peer(Identity(identity.as_bytes().to_vec()));
-    let told = reauthenticate::<Plant, _>(border.silo, &border.silo.router, who).await;
+    let told = reauthenticate::<Plant, _>(&border.silo, &border.silo.router, who).await;
     assert_eq!(told, Ok(()));
 }
 
