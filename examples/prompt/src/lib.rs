@@ -57,6 +57,12 @@ fn forward(mut next: impl FnMut() -> Option<io::Result<String>>, lines: &Unbound
     }
 }
 
+/// [`forward`] the lines of `input`.
+fn forward_piped(input: impl io::BufRead, lines: &UnboundedSender<Typed>) {
+    let mut input = input.lines();
+    forward(|| input.next(), lines);
+}
+
 /// The next line typed at `prompt`, kept in the history. Ctrl-C drops the line
 /// being typed.
 fn typed_line(editor: &mut DefaultEditor, prompt: &str) -> Option<String> {
@@ -92,10 +98,7 @@ fn read(prompt: String) -> io::Result<(Screen, UnboundedReceiver<Typed>)> {
     } else {
         // Not through rustyline, which would print the prompt before each
         // line on a terminal it does not support, such as `TERM=dumb`.
-        let _detached = thread.spawn(move || {
-            let mut piped = io::stdin().lines();
-            forward(|| piped.next(), &lines);
-        })?;
+        let _detached = thread.spawn(move || forward_piped(io::stdin().lock(), &lines))?;
         Screen(None)
     };
     Ok((screen, typed))
@@ -171,14 +174,7 @@ mod tests {
     fn a_read_error_is_handed_over_and_ends_the_reading() {
         let (lines, mut typed) = mpsc::unbounded_channel();
         let reader = thread::spawn(move || {
-            let mut input = [
-                Ok(String::from("first")),
-                Ok(String::from("  ")),
-                Err(io::Error::from(io::ErrorKind::InvalidData)),
-                Ok(String::from("after")),
-            ]
-            .into_iter();
-            forward(|| input.next(), &lines);
+            forward_piped(io::Cursor::new(b"first\n  \n\xff\nafter\n"), &lines);
         });
         let mut got = Vec::new();
         while let Some((line, answered)) = typed.blocking_recv() {

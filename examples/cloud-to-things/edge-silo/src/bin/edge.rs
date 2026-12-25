@@ -155,14 +155,20 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
             let _shell_gone = tell.send(format!("a message was lost: {:?}", lost.loss));
         }
     });
-    let exit = if edge.node.no_shell {
+    let (exit, failed) = if edge.node.no_shell {
         tokio::signal::ctrl_c().await?;
-        Exit::ShutDown
+        (Exit::ShutDown, None)
     } else {
-        edge_shell(silo.client(), format!("{name}> "), events).await?
+        match edge_shell(silo.client(), format!("{name}> "), events).await {
+            Ok(exit) => (exit, None),
+            Err(error) => (Exit::ShutDown, Some(error)),
+        }
     };
     let drained = silo.end(exit).await;
     tracing.finish().await?;
+    if let Some(error) = failed {
+        return Err(error.into());
+    }
     if drained.is_clean() {
         Ok(())
     } else {

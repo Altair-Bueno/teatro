@@ -86,13 +86,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let _shell_gone = tell.send(format!("a message was lost: {:?}", lost.loss));
         }
     });
-    let exit = if cluster.node.no_shell {
+    let (exit, failed) = if cluster.node.no_shell {
         tokio::signal::ctrl_c().await?;
-        Exit::ShutDown
+        (Exit::ShutDown, None)
     } else {
         let name = name.as_deref().unwrap_or("cloud");
         let (client, me) = (silo.client(), silo.me.clone());
-        cloud_shell(client, &me, &mut silo, format!("{name}> "), events).await?
+        match cloud_shell(client, &me, &mut silo, format!("{name}> "), events).await {
+            Ok(exit) => (exit, None),
+            Err(error) => (Exit::ShutDown, Some(error)),
+        }
     };
     let drained = if exit == Exit::ShutDown {
         silo.shut_down().await
@@ -100,6 +103,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Drained::default()
     };
     tracing.finish().await?;
+    if let Some(error) = failed {
+        return Err(error.into());
+    }
     if drained.is_clean() {
         Ok(())
     } else {
