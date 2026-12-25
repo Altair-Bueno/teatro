@@ -406,3 +406,34 @@ async fn drains_wait_for_running_and_queued_work_of_clients() {
     let digs = join(work(client, first), work(client, second));
     assert_eq!(join(digs, steer).await, ((Ok(0), Ok(1)), ()));
 }
+
+/// The stop does not wait for work that began, as nothing can cancel it. It
+/// would wait for an hour if the pool did not say what it had left.
+#[tokio::test]
+async fn a_stop_leaves_work_that_began_running() {
+    let config = SiloConfig::builder()
+        .response_timeout(Duration::from_secs(3600))
+        .build();
+    let (client, running) = start(config, pool(1, Capacity::Unbounded));
+    let (events, mut heard) = unbounded_channel();
+    let (first, release) = held(0, &events);
+    let (second, _never) = held(1, &events);
+    drop(events);
+    let stop = async {
+        assert_eq!(heard.recv().await, Some(Event::Started(0)));
+        let window = Some(Duration::from_millis(10));
+        let window = DrainConfig::builder().window(window).build();
+        let drained = running.stop(window).await;
+        assert!(drained.cut_short, "{drained:?}");
+        assert!(heard.try_recv().is_err(), "the work ended");
+    };
+    // Polled in this order, so both are in the mailbox before `stop` hears.
+    let digs = join(work(client, first), work(client, second));
+    let queued = Err(CallError::Refused(Refusal::Other));
+    let (dug, ()) = join(digs, stop).await;
+    assert_eq!(dug, (Err(CallError::NoReply), queued));
+
+    release.send(()).unwrap();
+    assert_eq!(heard.recv().await, Some(Event::Ended(0)));
+    assert_eq!(heard.recv().await, None, "a closure is kept");
+}

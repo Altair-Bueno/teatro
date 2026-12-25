@@ -310,6 +310,11 @@
 //! grains are free once the [claims lapse](#as-the-window-passes). After a
 //! drain that every activation ended in, they are free at once.
 //!
+//! Once the window passed, a stop does not wait for
+//! [blocking work](crate::Binding::block) that began on another thread, as
+//! nothing can cancel it. Whoever asked for it hears `NoReply`, and the work
+//! runs on to its end, with nobody to take its value.
+//!
 //! - **Give a [window](DrainConfig::window).** `DrainConfig::default()` has
 //!   none, and then a turn that never ends holds the stop for ever. A turn that
 //!   blocks its thread does so with a window too, as nothing can drop it.
