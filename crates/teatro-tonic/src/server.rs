@@ -771,7 +771,7 @@ mod tests {
     }
 
     /// The caller's link gives up on an answer as the call's time to live ends,
-    /// so the server answers well before.
+    /// so the server waits for at most half of it.
     #[rstest]
     #[case::no_time_to_live(Kind::Call(4), None, Some(20))]
     #[case::a_long_one(Kind::Call(4), Some(1_000), Some(20))]
