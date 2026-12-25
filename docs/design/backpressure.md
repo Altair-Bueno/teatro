@@ -8,4 +8,4 @@ A sender must also be able to wait for room for less than the response timeout, 
 
 ## Done when
 
-On tokio and on embassy, as a conformance scenario beside those in `queues.rs` of teatro-conformance, a sender's shorter wait for room ends in `Refused` at that time.
+On tokio and on embassy, as a conformance scenario beside those in `queues.rs` of teatro-conformance, a sender's shorter wait for room ends in `Refusal::Full` at that time.

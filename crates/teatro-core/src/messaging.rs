@@ -117,11 +117,11 @@
 //! - **The limit** on how much runs at once is `PoolConfig::members` of the
 //!   pool, and `PoolConfig::mailbox` how much may queue behind that. While the
 //!   mailbox is full, `blocking` waits for room, for the response timeout at
-//!   most, and then fails with [`CallError::Refused`].
+//!   most, and then fails with [`Refusal::Full`].
 //! - **No timeout** applies once the work is queued, though whoever called the
 //!   grain waits no longer for that. If the message that the turn handles has a
 //!   [time to live](Message::TTL), work still queued when that passed never
-//!   runs, and fails with [`CallError::Refused`].
+//!   runs, and fails with [`Refusal::Other`].
 //! - **It can wait for ever** if the closure itself waits for other work of the
 //!   same pool while all members do so, or if nothing drives the silo's
 //!   executor any more.
@@ -388,8 +388,7 @@ impl CallError {
 pub enum Refusal {
     /// The grain, or the persistent channel that keeps its messages, had no
     /// room for it until the sender's time ran out. Waiting before sending
-    /// again helps. teatro's own silos do not say so yet: from them a full
-    /// grain is [`Other`](Self::Other).
+    /// again helps.
     Full,
     /// Anything else, which includes that nobody said that it was for want of
     /// room, as of a full ingress or executor of a peer, or of an older peer.
@@ -532,9 +531,9 @@ pub trait LocalBlocking {
     ///
     /// # Errors
     ///
-    /// [`CallError::Refused`] when it never ran, as when the silo had no room
-    /// for it in time. [`CallError::NoReply`] when it gave no value and may
-    /// have run, as when it panicked.
+    /// [`CallError::Refused`] when it never ran, with [`Refusal::Full`] when
+    /// the silo had no room for it in time. [`CallError::NoReply`] when it gave
+    /// no value and may have run, as when it panicked.
     fn blocking<T, W>(&mut self, work: W) -> impl Future<Output = Result<T, CallError>>
     where
         T: Send + 'static,
