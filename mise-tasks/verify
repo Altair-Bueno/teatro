@@ -56,7 +56,10 @@ check() {
 quick=(check-fmt typos)
 builds=(deny lint check-docs)
 tests=(test test-failover)
-if git diff --quiet "$base" "$tip" -- . ':(exclude)docs' ':(exclude,glob)*.md' ':(exclude).claude'; then
+# A change to documents alone needs no build. README.md counts as code: the
+# doctests of hello-world compile it.
+if git diff --quiet "$base" "$tip" -- . ':(exclude)docs' ':(exclude,glob)*.md' ':(exclude).claude' &&
+  git diff --quiet "$base" "$tip" -- README.md; then
   builds=()
   tests=()
 fi
