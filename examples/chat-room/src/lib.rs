@@ -1,8 +1,10 @@
 //! The chat: the topic of the rooms and the `User` grain that listens to
 //! them. There is no grain for a room: a room is one stream of the topic.
 
-use core::future::Future;
-use core::future::ready;
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "teaching code: every handler is a plain `async fn`"
+)]
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -152,11 +154,7 @@ where
 }
 
 impl<C> Query<Inbox, C> for User {
-    fn query(
-        &self,
-        _: Inbox,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Vec<(String, Line)>, NotSubscribed>> {
-        ready(Ok(self.inbox.clone()))
+    async fn query(&self, _: Inbox, _: &mut C) -> Result<Vec<(String, Line)>, NotSubscribed> {
+        Ok(self.inbox.clone())
     }
 }

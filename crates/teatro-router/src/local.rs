@@ -31,8 +31,8 @@
 //! # }
 //! # impl teatro::grain::Pinned for Lamp {}
 //! # impl<C> teatro::grain::Handle<Switch, C> for Lamp {
-//! #     fn handle(&mut self, _: Switch, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
-//! #         std::future::ready(Ok(()))
+//! #     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), Infallible> {
+//! #         Ok(())
 //! #     }
 //! # }
 //! /// Names the border.

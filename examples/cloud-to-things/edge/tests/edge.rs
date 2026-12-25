@@ -1,8 +1,11 @@
 //! The rules of the edge grains, each turn run on a stage that hosts the
 //! device's bus and the silo's settings.
 
-use core::future::Future;
-use core::future::ready;
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "teaching code: every handler is a plain `async fn`"
+)]
+
 use core::time::Duration;
 
 use cloud_to_things_edge::api::DeviceId;
@@ -59,11 +62,11 @@ impl ErrorType for Registers {
 }
 
 impl I2c for Registers {
-    fn transaction(
+    async fn transaction(
         &mut self,
         _: u8,
         operations: &mut [Operation<'_>],
-    ) -> impl Future<Output = Result<(), ErrorKind>> {
+    ) -> Result<(), ErrorKind> {
         let mut cursor = 0;
         for operation in operations {
             match operation {
@@ -81,7 +84,7 @@ impl I2c for Registers {
                 }
             }
         }
-        ready(Ok(()))
+        Ok(())
     }
 }
 

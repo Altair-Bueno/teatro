@@ -1,8 +1,11 @@
 //! The `Stock` grain: the units left of one product, and which orders got
 //! some. It knows nothing about channels or crashes.
 
-use core::future::Future;
-use core::future::ready;
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "teaching code: every handler is a plain `async fn`"
+)]
+
 use core::time::Duration;
 
 use serde::Deserialize;
@@ -109,8 +112,8 @@ impl<C> Handle<Reserve, C> for Stock {
 }
 
 impl<C> Query<Books, C> for Stock {
-    fn query(&self, _: Books, _: &mut C) -> impl Future<Output = Result<Ledger, NoReply>> {
-        ready(Ok(self.books.clone()))
+    async fn query(&self, _: Books, _: &mut C) -> Result<Ledger, NoReply> {
+        Ok(self.books.clone())
     }
 }
 

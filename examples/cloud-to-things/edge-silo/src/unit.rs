@@ -1,8 +1,5 @@
 //! A simulated HVAC unit, so that edge silos run without hardware.
 
-use core::future::Future;
-use core::future::ready;
-
 use cloud_to_things_api::Power;
 use cloud_to_things_edge::device;
 use cloud_to_things_edge::device::POWER_REGISTER;
@@ -93,15 +90,15 @@ impl ErrorType for SimulatedUnit {
 }
 
 impl I2c for SimulatedUnit {
-    fn transaction(
+    async fn transaction(
         &mut self,
         address: u8,
         operations: &mut [Operation<'_>],
-    ) -> impl Future<Output = Result<(), ErrorKind>> {
-        ready(if address == ADDRESS {
+    ) -> Result<(), ErrorKind> {
+        if address == ADDRESS {
             self.run(operations)
         } else {
             Err(ErrorKind::NoAcknowledge(NoAcknowledgeSource::Address))
-        })
+        }
     }
 }

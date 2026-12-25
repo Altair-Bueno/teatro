@@ -1,8 +1,6 @@
 //! Grains hosted by the edge silo of one device.
 
 use core::convert::Infallible;
-use core::future::Future;
-use core::future::ready;
 use core::time::Duration;
 
 use embedded_hal_async::i2c::I2c;
@@ -66,12 +64,8 @@ impl Grain for ConfiguredDevices {
 impl Pinned for ConfiguredDevices {}
 
 impl<C> Query<GetVerifyAfter, C> for ConfiguredDevices {
-    fn query(
-        &self,
-        _: GetVerifyAfter,
-        _cx: &mut C,
-    ) -> impl Future<Output = Result<Duration, Infallible>> {
-        ready(Ok(self.0.verify_after))
+    async fn query(&self, _: GetVerifyAfter, _cx: &mut C) -> Result<Duration, Infallible> {
+        Ok(self.0.verify_after)
     }
 }
 
@@ -188,12 +182,8 @@ where
 }
 
 impl<C> Query<GetPower, C> for Device {
-    fn query(
-        &self,
-        _: GetPower,
-        _cx: &mut C,
-    ) -> impl Future<Output = Result<Option<Power>, DeviceError>> {
-        ready(Ok(self.power))
+    async fn query(&self, _: GetPower, _cx: &mut C) -> Result<Option<Power>, DeviceError> {
+        Ok(self.power)
     }
 }
 

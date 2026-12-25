@@ -5,8 +5,11 @@
 //! The hash is a demonstration of CPU-bound work, not a way to store
 //! passwords.
 
-use core::future::Future;
-use core::future::ready;
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "teaching code: every handler is a plain `async fn`"
+)]
+
 use std::time::Instant;
 
 use sha2::Digest as _;
@@ -176,7 +179,7 @@ impl Grain for Pulse {
 impl Pinned for Pulse {}
 
 impl<C> Query<Beat, C> for Pulse {
-    fn query(&self, _: Beat, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
-        ready(Ok(()))
+    async fn query(&self, _: Beat, _: &mut C) -> Result<(), NoReply> {
+        Ok(())
     }
 }

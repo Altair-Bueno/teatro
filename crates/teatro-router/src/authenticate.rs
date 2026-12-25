@@ -28,7 +28,6 @@
 //!
 //! ```
 //! use std::convert::Infallible;
-//! use std::future::ready;
 //!
 //! use teatro::Dispatch;
 //! use teatro::grain::{Grain, Query, Pinned};
@@ -70,12 +69,12 @@
 //! impl Pinned for BusUsers {}
 //!
 //! impl<C> Query<Authenticate, C> for BusUsers {
-//!     fn query(
+//!     async fn query(
 //!         &self,
 //!         message: Authenticate,
 //!         _: &mut C,
-//!     ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> {
-//!         ready(Ok(self.subject(message.credentials)))
+//!     ) -> Result<Result<Subject, Refused>, Infallible> {
+//!         Ok(self.subject(message.credentials))
 //!     }
 //! }
 //! ```

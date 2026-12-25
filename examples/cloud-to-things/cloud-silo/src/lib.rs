@@ -18,6 +18,11 @@
 //! ([`Intended`]) and derives both tables from the whole record, so that the
 //! same command again, or any other, completes a change that failed half way.
 
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "teaching code: every handler is a plain `async fn`"
+)]
+
 extern crate alloc;
 
 pub mod fleet;

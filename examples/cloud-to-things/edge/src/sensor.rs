@@ -1,8 +1,6 @@
 //! The edge grain that samples a unit's temperature: a periodic reminder, a
 //! topic publisher, and write turns that skip their save.
 
-use core::future::Future;
-use core::future::ready;
 use core::time::Duration;
 
 use serde::Deserialize;
@@ -108,11 +106,7 @@ where
 }
 
 impl<C> Query<GetReading, C> for Sensor {
-    fn query(
-        &self,
-        _: GetReading,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Option<Reading>, DeviceError>> {
-        ready(Ok(self.last))
+    async fn query(&self, _: GetReading, _: &mut C) -> Result<Option<Reading>, DeviceError> {
+        Ok(self.last)
     }
 }

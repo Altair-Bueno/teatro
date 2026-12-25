@@ -16,6 +16,10 @@
 //! The `cloud-to-things-edge-silo` crate runs all of them on an edge silo of a
 //! normal computer, wired to simulated units.
 #![no_std]
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "teaching code: every handler is a plain `async fn`"
+)]
 
 extern crate alloc;
 

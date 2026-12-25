@@ -1,13 +1,15 @@
 //! The `Hello` grain: its interface, its state and what it does with each
 //! message. Nothing here knows which silo or executor runs it.
 #![no_std]
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "teaching code: every handler is a plain `async fn`"
+)]
 
 extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use core::future::Future;
-use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -59,17 +61,17 @@ where
     C: Activation<Interface = HelloApi>,
 {
     // `&mut self` needs no lock: a grain runs one such turn at a time.
-    fn handle(&mut self, _: Greet, cx: &mut C) -> impl Future<Output = Result<String, NoReply>> {
+    async fn handle(&mut self, _: Greet, cx: &mut C) -> Result<String, NoReply> {
         self.greetings += 1;
         let name = cx.id().key();
         let number = self.greetings;
-        ready(Ok(format!("Hello, {name}! This is greeting #{number}.")))
+        Ok(format!("Hello, {name}! This is greeting #{number}."))
     }
 }
 
 // The same for turns that only read, which take `&self`.
 impl<C> Query<Greetings, C> for Hello {
-    fn query(&self, _: Greetings, _: &mut C) -> impl Future<Output = Result<u64, NoReply>> {
-        ready(Ok(self.greetings))
+    async fn query(&self, _: Greetings, _: &mut C) -> Result<u64, NoReply> {
+        Ok(self.greetings)
     }
 }

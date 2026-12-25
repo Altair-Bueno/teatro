@@ -43,8 +43,8 @@
 //! # }
 //! # impl teatro::grain::Stateless for Thermometer {}
 //! # impl<C> Query<Temperature, C> for Thermometer {
-//! #     fn query(&self, _: Temperature, _: &mut C) -> impl Future<Output = Result<i32, Infallible>> {
-//! #         std::future::ready(Ok(21))
+//! #     async fn query(&self, _: Temperature, _: &mut C) -> Result<i32, Infallible> {
+//! #         Ok(21)
 //! #     }
 //! # }
 //!

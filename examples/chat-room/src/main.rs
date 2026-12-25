@@ -1,8 +1,11 @@
 //! A silo that hosts the chat, and a prompt to act as its users.
 
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "teaching code: every handler is a plain `async fn`"
+)]
+
 use core::error::Error;
-use core::future::Future;
-use core::future::ready;
 use core::iter::once;
 use core::ops::ControlFlow;
 use core::time::Duration;
@@ -63,13 +66,9 @@ impl Grain for Terminal {
 impl teatro::grain::Pinned for Terminal {}
 
 impl<C> Handle<Show, C> for Terminal {
-    fn handle(
-        &mut self,
-        Show { user, room, line }: Show,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> {
+    async fn handle(&mut self, Show { user, room, line }: Show, _: &mut C) -> Result<(), NoReply> {
         let sent = self.events.send(received(&user, &room, &line));
-        ready(sent.map_err(|_closed| NoReply))
+        sent.map_err(|_closed| NoReply)
     }
 }
 

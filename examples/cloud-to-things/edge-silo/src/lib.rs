@@ -7,6 +7,11 @@
 //! any border has: the cloud is known by its certificate, and nobody else is
 //! permitted anything.
 
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "teaching code: every handler is a plain `async fn`"
+)]
+
 extern crate alloc;
 
 pub mod unit;
