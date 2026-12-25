@@ -98,7 +98,7 @@ its sender goes on.
 - Run it once more after it finished: nothing is left to do, and the books are
   the same.
 - Send 3600 orders. A channel keeps 1024 messages for one grain unless told
-  otherwise, and refuses more: the program stops with `Error: Refused`. Those it
+  otherwise, and refuses more: the program stops with `Error: Refused(Other)`. Those it
   took still run when you start it again.
 - Set `ORDERS_PER_ATTEMPT` to 32 in `src/main.rs`: a grain then answers the
   program's questions less often, and the progress moves in larger steps.

@@ -166,9 +166,10 @@
 //!
 //! # What a failure means
 //!
-//! You learn whether a message may have run and, of one that did not, whether
-//! the reason was a grain without room. `Silo::undelivered` tells the silo why
-//! a one-way message was lost.
+//! You learn whether a message may have run. Of one that did not, a
+//! [`Refusal`] can say that the reason was a grain without room, and
+//! [`Refusal::Other`] does not rule that out. `Silo::undelivered` tells the
+//! silo why a one-way message was lost.
 //!
 //! | You get                | It ran                                | What to do                              |
 //! | ---------------------- | ------------------------------------- | --------------------------------------- |
@@ -326,7 +327,8 @@ impl CallError {
 pub enum Refusal {
     /// The grain, or the persistent channel that keeps its messages, had no
     /// room for it until the sender's time ran out. Waiting before sending
-    /// again helps.
+    /// again helps. teatro's own silos do not say so yet: from them a full
+    /// grain is [`Other`](Self::Other).
     Full,
     /// Anything else, which includes that nobody said that it was for want of
     /// room, as of a full ingress or executor of a peer, or of an older peer.
