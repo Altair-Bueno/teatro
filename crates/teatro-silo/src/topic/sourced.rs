@@ -27,6 +27,7 @@ use crate::delivery::report;
 use crate::flavor::Flavor;
 use crate::flavor::Local;
 use crate::flavor::Shared;
+use crate::handle::Held;
 use crate::host::Boot;
 use crate::host::Host;
 use crate::stored::Stored;
@@ -52,7 +53,7 @@ where
     M: Message,
     S: Silo,
 {
-    report(silo, addressee::<I, M>(), loss, None);
+    report(&Held::of(silo), addressee::<I, M>(), loss, None);
 }
 
 /// The hosts that serve one topic `T` whose items an outside source keeps,

@@ -98,6 +98,8 @@ use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::DeadlineReceiver;
@@ -147,7 +149,7 @@ impl<S: Silo, F> Ingress<S, F> {
     /// The ingress of the hosts that `served` and `reached` name, and what the
     /// silo advertises of them.
     fn open(
-        silo: &'static S,
+        silo: &Held<S>,
         served: Vec<Served<S>>,
         reached: Vec<(Fingerprint, Reached<S>)>,
     ) -> (Vec<Advert<S>>, Self) {
@@ -233,13 +235,13 @@ where
             (config.lease, config.renew_every, config.ingress_requests);
         // What the directory says of a grain reaches its activator in a
         // task, which only the silo's spawner runs.
-        let spawns = |silo: &'static S| {
-            Route::<SpawnApi<<F as Flavor>::Boxed<()>>>::host(silo)
+        let spawns = |silo: &Held<S>| {
+            <S as Route<SpawnApi<<F as Flavor>::Boxed<()>>>>::host(silo)
                 .mailbox(silo, &())
                 .is_some()
         };
         boot.join(spawns, move |silo, hooks| {
-            warn_of_short_timeout(silo, renew_every);
+            warn_of_short_timeout::<S>(silo, renew_every);
             let Hooks {
                 reached,
                 fences,
@@ -255,21 +257,21 @@ where
                 limit,
             );
             let ingress = F::task(Running {
-                silo,
                 desk: Desk {
                     ingress,
                     flavor: PhantomData::<F>,
                 },
                 requests,
+                silo: silo.waiting(),
             });
             F::spawn(silo.binding(), ingress).map_err(|_task| Refused)?;
             let renewing = F::task(Renewing {
-                silo,
                 membership,
                 fences,
                 alarms: (alarms, outlasting),
                 withdrawn,
                 left: (left, windows),
+                silo: silo.waiting(),
             });
             F::spawn(silo.binding(), renewing).map_err(|_task| Refused)
         });
@@ -335,19 +337,19 @@ where
 
 /// The task of the silo's ingress grain.
 pub(crate) struct Running<F: Flavor, S: Silo> {
-    silo: &'static S,
     desk: Desk<F, S>,
     requests: Requests<S>,
+    silo: Waiting<S>,
 }
 
 /// The task that renews the silo's lease.
 pub(crate) struct Renewing<F, S: Silo> {
-    silo: &'static S,
     membership: Membership<F, S>,
     fences: Vec<Fence<S>>,
     alarms: (Finished<S>, Finished<S>),
     withdrawn: Stop<S>,
     left: (Stop<S>, DeadlineReceiver<S>),
+    silo: Waiting<S>,
 }
 
 impl<F, S> Job<F> for Running<F, S>
@@ -359,11 +361,14 @@ where
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            silo,
             desk,
             requests,
+            silo,
         } = self;
-        fatal("the ingress", desk.run(silo, requests))
+        fatal("the ingress", async move {
+            let Some(silo) = &silo.hold() else { return };
+            desk.run(silo, requests).await;
+        })
     }
 }
 
@@ -372,17 +377,17 @@ impl<F: Joins<S>, S: Silo> Job<F> for Renewing<F, S> {
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            silo,
             membership,
             fences,
             alarms,
             withdrawn,
             left,
+            silo,
         } = self;
-        fatal(
-            "the lease renewal",
-            membership.run(silo, fences, alarms, withdrawn, left),
-        )
+        fatal("the lease renewal", async move {
+            let Some(silo) = &silo.hold() else { return };
+            membership.run(silo, fences, alarms, withdrawn, left).await;
+        })
     }
 }
 
@@ -439,18 +444,18 @@ where
         boot.on_drain(move |_| steer::<S>(withdraw.clone()));
         let landed_retire = retire.clone();
         boot.on_replied(move |silo, until: Option<Duration>| {
-            let replied = replied(silo, retire.clone(), until);
-            async move { Drained::cut(!replied.await) }
+            let (silo, retire) = (silo.clone(), retire.clone());
+            async move { Drained::cut(!replied(&silo, retire, until).await) }
         });
         boot.on_landed(move |silo, until: Option<Duration>| {
-            let retire = landed_retire.clone();
+            let (silo, retire) = (silo.clone(), landed_retire.clone());
             // Looked at here and not after the wait for replies, as the notice
             // that a call sent on failed may be lost until now. A drain that
             // does not get this far is cut short anyway.
             let (told, mut lost) = ChannelsOf::<S>::channel(Capacity::ONE);
             let _ingress_gone = ChannelsOf::<S>::try_send(&announce, told);
             async move {
-                let landed = Self::landed(silo, retire, until).await;
+                let landed = Self::landed(&silo, retire, until).await;
                 let cut_short = !landed || ChannelsOf::<S>::try_recv(&mut lost).is_some();
                 Drained::cut(cut_short)
             }
@@ -478,7 +483,7 @@ where
     /// silo's drains wait for the frame through `passage`.
     async fn receive(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
@@ -571,7 +576,7 @@ where
     /// [`receive`](Self::receive) does. The silo's drains wait for it through
     /// `held`.
     async fn unserved(
-        silo: &'static S,
+        silo: &Held<S>,
         (header, origin): (Header, PeerOf<S>),
         continuation: Option<Continuation<BufferOf<S>>>,
         error: CallError,
@@ -622,7 +627,7 @@ where
     /// through `held`.
     async fn keep(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         keeping: &mut Keeping<S>,
         retry: Retry<BufferOf<S>, PeerOf<S>>,
         call: CallId<PeerOf<S>>,
@@ -657,7 +662,7 @@ where
             let patient = rests.saturating_add(silo.config().response_timeout);
             until.map_or(patient, |until| until.min(patient))
         } else {
-            let until = delivery::until(silo, until);
+            let until = delivery::until::<S>(silo, until);
             frame.id.map_or(until, |sent| sent.until.min(until))
         };
         let back = GivenBack {
@@ -703,7 +708,7 @@ where
     /// that a one-way message names for its outcome hears that there is none.
     async fn allow(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         keeping: &mut Keeping<S>,
         word: Allow<PeerOf<S>>,
     ) -> Option<F::Boxed<()>> {
@@ -798,7 +803,7 @@ where
     /// once its turn here ends. The replies that found no task wait
     /// for room at their links [beside] all of this, and hold up
     /// none of it.
-    async fn run(self, silo: &'static S, mut requests: Requests<S>) {
+    async fn run(self, silo: &Held<S>, mut requests: Requests<S>) {
         let mut responding = FuturesUnordered::<F::Boxed<()>>::new();
         while let Some((envelope, passage)) = beside(
             &mut responding,
@@ -884,7 +889,7 @@ where
 
     /// File `answer` with the silo's calls grain, for the caller
     /// awaiting it.
-    async fn file(silo: &'static S, answer: Answer<BufferOf<S>>) {
+    async fn file(silo: &Held<S>, answer: Answer<BufferOf<S>>) {
         let calls = crate::cluster::calls::<S>;
         let _calls_gone = Delivery::<F>::to_pinned(silo, calls, (), answer, None, |key, answer| {
             Envelope::internal(key, answer.into())
@@ -899,7 +904,7 @@ where
     /// happened, which it did not when the calls grain gave no answer. A
     /// request that comes back takes to the air again, so it asks until
     /// nothing more did.
-    async fn landed(silo: &'static S, retire: Stopper<S>, until: Option<Duration>) -> bool {
+    async fn landed(silo: &Held<S>, retire: Stopper<S>, until: Option<Duration>) -> bool {
         let left = until.map_or(silo.config().response_timeout, |until| {
             until.saturating_sub(silo.binding().now())
         });
@@ -921,7 +926,7 @@ where
     /// How many requests came back to the ingress so far, once nothing
     /// that has a place on its way now is; `None` when the calls grain is gone
     /// or does not answer.
-    async fn sounded(silo: &'static S) -> Option<usize> {
+    async fn sounded(silo: &Held<S>) -> Option<usize> {
         let (told, mut tells) = ChannelsOf::<S>::channel(Capacity::ONE);
         let asked = Delivery::<F>::to_pinned(
             silo,
@@ -939,8 +944,8 @@ where
 /// Wait until every request the silo's ingress took in by now
 /// was handed on, and its reply left, for the response timeout
 /// and until `until` at most; whether they all did.
-async fn replied<S: Silo>(silo: &'static S, retire: Stopper<S>, until: Option<Duration>) -> bool {
-    let until = delivery::until(silo, until);
+async fn replied<S: Silo>(silo: &Held<S>, retire: Stopper<S>, until: Option<Duration>) -> bool {
+    let until = delivery::until::<S>(silo, until);
     let lapsed = pin!(silo.binding().sleep_until(until));
     matches!(
         select(pin!(steer::<S>(retire)), lapsed).await,

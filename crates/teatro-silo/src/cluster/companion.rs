@@ -27,6 +27,7 @@ use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedSilo;
 use crate::flavor::Spawns;
+use crate::handle::Held;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Done;
@@ -119,9 +120,9 @@ impl<S: Silo> Companion<S, Shared> for () {
 
 /// The silo a [`Companion`] runs beside.
 pub struct Accompanied<S: Silo> {
-    silo: &'static S,
     fencer: Fencer<S>,
     stop: Finished<S>,
+    silo: Held<S>,
 }
 
 impl<S: Silo> fmt::Debug for Accompanied<S> {
@@ -133,8 +134,8 @@ impl<S: Silo> fmt::Debug for Accompanied<S> {
 impl<S: Silo> Accompanied<S> {
     /// Sends messages to the silo's grains, and hands it frames of its peers.
     #[must_use]
-    pub const fn client(&self) -> Client<S> {
-        Client::new(self.silo)
+    pub fn client(&self) -> Client<S> {
+        Client::of(&self.silo)
     }
 
     /// Fences the silo once the task learns that its lease ended.
@@ -165,12 +166,12 @@ impl<S: Silo> Accompanied<S> {
     #[doc(hidden)]
     #[must_use]
     pub const fn silo(&self) -> &'static S {
-        self.silo
+        self.silo.leaked()
     }
 }
 
 /// Starts one companion, and tells where a drain asks it to end.
-pub(crate) type Escort<S> = Box<dyn FnOnce(&'static S, Fencer<S>) -> Result<Stopper<S>, Refused>>;
+pub(crate) type Escort<S> = Box<dyn FnOnce(&Held<S>, Fencer<S>) -> Result<Stopper<S>, Refused>>;
 
 /// What [`shared::accompany`](crate::shared::accompany) and
 /// [`local::accompany`](crate::local::accompany) ask of a task: the one bound
@@ -192,10 +193,14 @@ where
 {
     fn accompany(self, boot: &mut Boot<S>) {
         self.prepare(boot);
-        boot.accompany(Box::new(move |silo, fencer| {
+        boot.accompany(Box::new(move |silo: &Held<S>, fencer| {
             let (stopper, asked) = ChannelsOf::<S>::channel(Capacity::Unbounded);
             let (running, stop) = ChannelsOf::<S>::channel(Capacity::ONE);
-            let task = self.run(Accompanied { silo, fencer, stop });
+            let task = self.run(Accompanied {
+                fencer,
+                stop,
+                silo: silo.clone(),
+            });
             let job = Accompanying {
                 name: type_name::<C>(),
                 task,
@@ -297,7 +302,7 @@ fn ended_with(_: &'static str, ended: CompanionResult, _: bool) {
 /// Ask the companions behind `companions` to end, and wait until all did: until
 /// the end of the drain's window, or for a response timeout when it has none.
 pub(crate) async fn part<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     companions: Vec<Stopper<S>>,
     until: Option<Duration>,
 ) -> Drained {
@@ -365,7 +370,8 @@ mod tests {
         let (stopper, mut asked) = ChannelsOf::<Node>::channel(Capacity::ONE);
         let (first, _) = ChannelsOf::<Node>::channel(Capacity::ONE);
         assert!(ChannelsOf::<Node>::try_send(&stopper, first).is_ok());
-        let mut drain = pin!(part(node(), [stopper].into(), None));
+        let silo = Held::of(node());
+        let mut drain = pin!(part(&silo, [stopper].into(), None));
         assert!(drain.as_mut().now_or_never().is_none(), "nobody was asked");
 
         assert!(ChannelsOf::<Node>::try_recv(&mut asked).is_some());

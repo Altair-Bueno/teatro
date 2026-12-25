@@ -30,12 +30,16 @@ impl<S: Silo> Deref for Held<S> {
 
 impl<S: Silo> Held<S> {
     /// The handle of a silo that came in as a `&'static S`.
-    pub(crate) const fn of(silo: &'static S) -> Self {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn of(silo: &'static S) -> Self {
         Self(silo)
     }
 
     /// The silo, for what still takes a `&'static S`.
-    pub(crate) const fn leaked(&self) -> &'static S {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn leaked(&self) -> &'static S {
         self.0
     }
 

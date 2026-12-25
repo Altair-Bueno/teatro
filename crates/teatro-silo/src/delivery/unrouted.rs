@@ -29,7 +29,7 @@ use crate::cluster::Network;
 use crate::cluster::PeerOf;
 use crate::cluster::Sort;
 use crate::cluster::found;
-use crate::context::Awaiting;
+use crate::context::Called;
 use crate::context::deadline_of;
 use crate::delivery::Delivery;
 use crate::delivery::leave::Leaving;
@@ -44,6 +44,7 @@ use crate::delivery::times::wait_out;
 use crate::delivery::turn::Turn;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
+use crate::handle::Held;
 use crate::held_back::HeldBack;
 use crate::held_back::Unrouted;
 use crate::host::ChannelsOf;
@@ -71,11 +72,11 @@ impl<F> Delivery<F> {
     /// knows no silo for the grain any more, or does not answer.
     /// One that may have run is not sent again.
     pub(crate) async fn call_unrouted<S, M>(
-        silo: &'static S,
+        silo: &Held<S>,
         (interface, version): (Fingerprint, u16),
         key: BufferOf<S>,
         payload: BufferOf<S>,
-    ) -> Result<Awaiting<S, ()>, Loss>
+    ) -> Result<Called<S, ()>, Loss>
     where
         S: Silo,
         M: Message,
@@ -117,7 +118,7 @@ impl<F> Delivery<F> {
                         Self::step_aside(silo, turn).await;
                     }
                     let Err(why) = entered else {
-                        return Ok(Awaiting::called(silo, receiver, ends));
+                        return Ok(Called::spanned(receiver, ends));
                     };
                     let stopped =
                         |network: &Network<S>| ChannelsOf::<S>::room(&network.aside).is_none();
@@ -149,7 +150,7 @@ impl<F> Delivery<F> {
                 turn.take(),
             );
             match alloc::boxed::Box::pin(sending).await {
-                Offered::Sent => return Ok(Awaiting::called(silo, receiver, ends)),
+                Offered::Sent => return Ok(Called::spanned(receiver, ends)),
                 Offered::Look((), unsent, granted) => {
                     sink = unsent;
                     turn = Some(granted);
@@ -158,7 +159,7 @@ impl<F> Delivery<F> {
                 Offered::Failed((), _, loss) => return Err(loss),
                 Offered::Unconfirmed((), sink) => {
                     sink.fail(CallError::NoReply);
-                    return Ok(Awaiting::called(silo, receiver, ends));
+                    return Ok(Called::spanned(receiver, ends));
                 }
             }
         }
@@ -167,7 +168,7 @@ impl<F> Delivery<F> {
     /// Where the directory says the grain `key` of the interface and
     /// version given lives, if it answers until `ends`.
     pub(crate) async fn located<S>(
-        silo: &'static S,
+        silo: &Held<S>,
         (interface, version): (Fingerprint, u16),
         key: BufferOf<S>,
         ends: Duration,
@@ -189,7 +190,7 @@ impl<F> Delivery<F> {
         )
         .await
         .ok()?;
-        Awaiting::ending(silo, receiver, ends).reply().await.ok()
+        Called::ending(receiver, ends).reply(silo).await.ok()
     }
 
     /// Hand a call, already encoded, to the ingress of this silo,
@@ -199,7 +200,7 @@ impl<F> Delivery<F> {
     /// nowhere if the grain did not take it. Without word of that until
     /// `ends`, it may have. `to` is as for [`transmit_encoded`](Self::transmit_encoded).
     async fn enter<S>(
-        silo: &'static S,
+        silo: &Held<S>,
         me: PeerOf<S>,
         (interface, version, message): (Fingerprint, u16, Fingerprint),
         (key, payload): (BufferOf<S>, BufferOf<S>),
@@ -229,7 +230,7 @@ impl<F> Delivery<F> {
                 waits: Some(ends.saturating_sub(now)),
                 leave: None,
                 hops: 0,
-                trace: crate::cluster::sender(silo),
+                trace: crate::cluster::sender::<S>(silo),
             },
             key: to.key,
             payload,
@@ -280,7 +281,7 @@ impl<F> Delivery<F> {
     /// it as `loss`. So it does at once when the ingress takes nothing any
     /// more, as the silo stopped.
     pub(crate) async fn retry<S>(
-        silo: &'static S,
+        silo: &Held<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         (wait, at_once): (Duration, bool),
@@ -314,7 +315,7 @@ impl<F> Delivery<F> {
     /// the link to that silo if it is another one, and a drain waits
     /// for that.
     pub(crate) async fn unanswered<S>(
-        silo: &'static S,
+        silo: &Held<S>,
         origin: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
     ) where

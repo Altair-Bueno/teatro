@@ -10,6 +10,7 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 pub use awaiting::Awaiting;
+pub(crate) use awaiting::Called;
 pub use awaiting::Pending;
 pub(crate) use awaiting::ask;
 use derive_where::derive_where;
@@ -44,6 +45,7 @@ use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::Encoded;
 use crate::cluster::Replies;
+use crate::handle::Held;
 use crate::host::Reply;
 use crate::host::Sink;
 
@@ -54,9 +56,10 @@ use crate::host::Sink;
 /// [wants](Wanted) is dropped.
 pub struct Responder<S: Silo, I: GrainInterface> {
     reply: Option<Reply>,
-    wire: Option<&'static S>,
     wanted: Wanted,
     interface: PhantomData<fn() -> I>,
+    /// The silo, whose codec encodes a reply bound for another one.
+    wire: Option<Held<S>>,
 }
 
 impl<S: Silo, I: GrainInterface> fmt::Debug for Responder<S, I> {
@@ -71,12 +74,12 @@ impl<S: Silo, I: GrainInterface> fmt::Debug for Responder<S, I> {
 
 impl<S: Silo, I: GrainInterface> Responder<S, I> {
     /// A responder for the request whose outcome goes to `sink`.
-    pub(crate) fn of(silo: &'static S, sink: &Sink<S>) -> Self {
+    pub(crate) fn of(silo: &Held<S>, sink: &Sink<S>) -> Self {
         Self {
             reply: None,
-            wire: sink.is_wire().then_some(silo),
             wanted: sink.wanted(),
             interface: PhantomData,
+            wire: sink.is_wire().then(|| silo.clone()),
         }
     }
 
@@ -104,7 +107,7 @@ where
         if self.wanted == Wanted::Acknowledgement {
             return;
         }
-        self.reply = match self.wire.map(|silo| (silo, silo.network())) {
+        self.reply = match self.wire.as_ref().map(|silo| (silo, silo.network())) {
             None => Some(Reply(Box::new(reply))),
             Some((_, None)) => None,
             Some((silo, Some(network))) => <I::Placement as Replies<S, I, M>>::reply(
@@ -122,10 +125,10 @@ where
 /// It offers every capability and messaging trait for which `S` routes the
 /// target interface.
 pub struct Cx<S: Silo, I: GrainInterface> {
-    silo: &'static S,
     id: GrainId<I>,
     deadline: Option<Duration>,
     persistence: Persistence,
+    silo: Held<S>,
 }
 
 impl<S: Silo, I: GrainInterface> fmt::Debug for Cx<S, I> {
@@ -139,13 +142,28 @@ impl<S: Silo, I: GrainInterface> fmt::Debug for Cx<S, I> {
 }
 
 impl<S: Silo, I: GrainInterface> Cx<S, I> {
-    pub(crate) const fn new(silo: &'static S, id: GrainId<I>, deadline: Option<Duration>) -> Self {
+    pub(crate) const fn new(silo: Held<S>, id: GrainId<I>, deadline: Option<Duration>) -> Self {
         Self {
-            silo,
             id,
             deadline,
             persistence: Persistence::Save,
+            silo,
         }
+    }
+
+    /// The context that an activation keeps in `kept`, ready for a turn of the
+    /// grain `id`: only the first turn clones the handle of the `silo`.
+    pub(crate) fn turn<'a>(
+        kept: &'a mut Option<Self>,
+        silo: &Held<S>,
+        id: GrainId<I>,
+        deadline: Option<Duration>,
+    ) -> &'a mut Self {
+        let silo = match kept.take() {
+            Some(before) => before.silo,
+            None => silo.clone(),
+        };
+        kept.insert(Self::new(silo, id, deadline))
     }
 
     pub(crate) const fn persistence(&self) -> Persistence {
@@ -173,8 +191,20 @@ impl<S: Silo, I: GrainInterface> Cx<S, I> {
 
     /// The silo running the turn.
     #[must_use]
-    pub const fn silo(&self) -> &'static S {
-        self.silo
+    pub fn silo(&self) -> &S {
+        &self.silo
+    }
+
+    /// The silo running the turn, for what borrows nothing of the context, as
+    /// while the turn sends through it.
+    #[must_use]
+    pub const fn share_silo(&self) -> &'static S {
+        self.silo.leaked()
+    }
+
+    /// The handle of the silo running the turn.
+    pub(crate) const fn held(&self) -> &Held<S> {
+        &self.silo
     }
 }
 
@@ -203,9 +233,11 @@ impl<S: Silo + Clock, I: GrainInterface> Clock for Cx<S, I> {
 /// Code outside any grain calling into the silo, such as an HTTP handler or
 /// a test. It implements the messaging traits but not
 /// [`Activation`](teatro::Activation).
-#[derive_where(Clone, Copy)]
+///
+/// Lend it where you can, and clone it for a task that outlives it.
+#[derive_where(Clone)]
 pub struct Client<S: Silo> {
-    silo: &'static S,
+    silo: Held<S>,
 }
 
 impl<S: Silo> fmt::Debug for Client<S> {
@@ -218,14 +250,20 @@ impl<S: Silo> Client<S> {
     /// A client of `silo`.
     #[must_use]
     pub const fn new(silo: &'static S) -> Self {
-        Self { silo }
+        Self {
+            silo: Held::of(silo),
+        }
+    }
+
+    /// A client of the silo that `silo` holds.
+    pub(crate) fn of(silo: &Held<S>) -> Self {
+        Self { silo: silo.clone() }
     }
 
     /// The grain `key` of the interface `J`, to call it from outside any
     /// grain.
     ///
-    /// The reference has a method for each message, and owns a copy of the
-    /// client:
+    /// The reference has a method for each message, and borrows the client:
     ///
     /// ```
     /// # use teatro::messaging::{CallError, Caller};
@@ -236,9 +274,9 @@ impl<S: Silo> Client<S> {
     ///     fn dim(percent: u8);
     /// }
     ///
-    /// async fn dim_desk<S: Route<LampApi>>(client: Client<S>) -> Result<(), CallError>
+    /// async fn dim_desk<S: Route<LampApi>>(client: &Client<S>) -> Result<(), CallError>
     /// where
-    ///     Client<S>: Caller<LampApi, Dim>,
+    ///     for<'a> &'a Client<S>: Caller<LampApi, Dim>,
     /// {
     ///     client.grain::<LampApi>("desk").dim(20).await
     /// }
@@ -260,13 +298,14 @@ impl<S: Silo> Client<S> {
     /// #[teatro::interface(name = "doc.fan", version = 1, key = String, placement = Anywhere)]
     /// trait FanApi {}
     ///
-    /// fn fan<S: Route<LampApi>>(client: Client<S>) {
+    /// fn fan<S: Route<LampApi>>(client: &Client<S>) {
     ///     let _ = client.grain::<FanApi>("desk");
     /// }
     /// ```
     ///
     /// A call borrows its reference, so a future made in one statement with it
-    /// can't leave the statement. To spawn the call, make the reference inside:
+    /// can't leave the statement. To spawn the call, clone the client and make
+    /// the reference inside:
     /// `async move { client.grain::<LampApi>("desk").dim(20).await }`. That
     /// future is `Send` where the type of the silo is named and it is a shared
     /// one, so it can be spawned on an executor of several threads. Code
@@ -275,15 +314,16 @@ impl<S: Silo> Client<S> {
     /// [`request_blocking`](Self::request_blocking) there. On a local silo, spawn
     /// it with something like tokio's `spawn_local`.
     #[must_use = "a reference sends nothing by itself"]
-    pub fn grain<J: Referable>(&self, key: impl Into<J::Key>) -> J::Ref<Self>
+    pub fn grain<J: Referable>(&self, key: impl Into<J::Key>) -> J::Ref<&Self>
     where
         S: Route<J>,
     {
-        J::refer(Reference::new(GrainId::new(key.into()), *self))
+        J::refer(Reference::new(GrainId::new(key.into()), self))
     }
 
-    pub(crate) const fn silo(self) -> &'static S {
-        self.silo
+    /// The handle of its silo.
+    pub(crate) const fn held(&self) -> &Held<S> {
+        &self.silo
     }
 }
 

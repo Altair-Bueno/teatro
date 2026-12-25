@@ -16,6 +16,7 @@ use crate::backlog::Glance;
 use crate::binding::Binding as _;
 use crate::binding::Silo;
 use crate::config::DrainConfig;
+use crate::handle::Held;
 use crate::host::Ask;
 use crate::host::Asker;
 use crate::host::Awaited;
@@ -106,13 +107,14 @@ pub(super) struct Waits<S: Silo> {
 /// A started silo, which [`drain`](Self::drain) empties and
 /// [`stop`](Self::stop) ends.
 pub struct Running<S: Silo> {
-    pub(super) silo: &'static S,
     pub(super) drains: Vec<DrainHook<S>>,
     pub(super) retiring: Vec<Retire<S>>,
     pub(super) waits: Waits<S>,
     pub(super) fences: Vec<Fence<S>>,
     /// Where the tasks beside the silo hear that they are to end.
     pub(super) companions: Vec<Stopper<S>>,
+    // Last, so that the silo outlives what the rest tells it as it goes.
+    pub(super) silo: Held<S>,
 }
 
 /// How a [drain](Running::drain) ended: what stopping the process now would
@@ -194,8 +196,8 @@ impl<S: Silo> fmt::Debug for Running<S> {
 impl<S: Silo> Running<S> {
     /// A client of the silo, to call its grains with.
     #[must_use]
-    pub const fn client(&self) -> crate::silo::Client<S> {
-        crate::silo::Client::new(self.silo)
+    pub fn client(&self) -> crate::silo::Client<S> {
+        crate::silo::Client::of(&self.silo)
     }
 
     /// The silo itself, for what serves it from outside, such as a server that
@@ -217,7 +219,7 @@ impl<S: Silo> Running<S> {
     ///
     /// See [what a drain does](crate::lifecycle#what-a-drain-does).
     pub fn drain(&self, config: DrainConfig) -> impl Future<Output = Drained> + use<'_, S> {
-        let silo = self.silo;
+        let silo = &self.silo;
         let began = silo.binding().now();
         let until = config.window.map(|window| began.saturating_add(window));
         let retiring = self.retiring.clone();
@@ -337,7 +339,7 @@ impl<S: Silo> Running<S> {
     ///
     /// See [stopping a silo](crate::lifecycle#stopping-a-silo).
     pub async fn stop(self, config: DrainConfig) -> Drained {
-        let silo = self.silo;
+        let silo = &self.silo;
         let began = silo.binding().now();
         let drained = self.drain(config).await;
         let grains = self.waits.activators.iter().chain(&self.waits.pinned);
@@ -365,8 +367,8 @@ impl<S: Silo> Running<S> {
     #[must_use]
     pub fn fencer(&self) -> Fencer<S> {
         Fencer {
-            silo: self.silo,
             fences: self.fences.clone(),
+            silo: self.silo.clone(),
         }
     }
 }
@@ -374,7 +376,7 @@ impl<S: Silo> Running<S> {
 /// Retire the activations of every interface by `until`, if given, for the
 /// `last` time before the lease ends or not.
 async fn retire<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     retiring: &[Retire<S>],
     until: Option<Duration>,
     last: bool,
@@ -396,7 +398,7 @@ async fn retire<S: Silo>(
 /// So nothing is claimed as the lease ends, nor does an activation run that the
 /// membership did not hear of.
 async fn wake_and_retire<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     retiring: &[Retire<S>],
     (activators, pinned): (&[Asker<S>], &[Asker<S>]),
     firsts: &mut [Glance<S>],
@@ -439,7 +441,7 @@ async fn wake_and_retire<S: Silo>(
 /// Whether an outcome woke an activation since the activators last told, as
 /// `firsts` has it.
 async fn any_woke<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     activators: &[Asker<S>],
     firsts: &mut [Glance<S>],
 ) -> bool {
@@ -451,8 +453,8 @@ async fn any_woke<S: Silo>(
 /// Fences a started silo, from [`Running::fencer`].
 #[derive_where(Clone)]
 pub struct Fencer<S: Silo> {
-    silo: &'static S,
     fences: Vec<Fence<S>>,
+    silo: Held<S>,
 }
 
 impl<S: Silo> fmt::Debug for Fencer<S> {
@@ -487,7 +489,7 @@ impl<S: Silo> Fencer<S> {
         #[cfg(feature = "tracing")]
         tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: its lease ended");
         for fence in &self.fences {
-            fence(self.silo, Standing::Fenced(lapse));
+            fence(&self.silo, Standing::Fenced(lapse));
         }
     }
 }

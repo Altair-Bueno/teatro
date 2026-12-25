@@ -105,7 +105,8 @@
 //!     // Serves the other silos from here on, until it drained.
 //!     let running = node.start(binding)?;
 //!
-//!     let mut lamp = running.client().grain::<LampApi>(1_u8);
+//!     let client = running.client();
+//!     let mut lamp = client.grain::<LampApi>(1_u8);
 //!     lamp.switch(true).await?;
 //!
 //!     // Stay a member for a while, so that the other silo can join.

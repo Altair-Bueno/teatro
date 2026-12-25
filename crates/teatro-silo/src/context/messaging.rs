@@ -44,8 +44,8 @@ use crate::flavor::Makes;
 use crate::flavor::TaskOf;
 
 macro_rules! messaging {
-    ($ty:ident [$($param:ident),*], $deadline:expr) => {
-        impl<S, $($param,)* J, M> Messenger<J, M> for $ty<S, $($param),*>
+    ([$($ty:tt)*] [$($param:ident),*], $deadline:expr) => {
+        impl<S, $($param,)* J, M> Messenger<J, M> for $($ty)*
         where
             S: Route<J>,
             $($param: GrainInterface,)*
@@ -57,11 +57,11 @@ macro_rules! messaging {
                 to: &GrainId<J>,
                 msg: M,
             ) -> impl Future<Output = Result<(), Undelivered<M>>> {
-                Delivery::<Local>::send::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg)
+                Delivery::<Local>::send::<S, J, M>(&self.silo, $deadline(&*self), to.key().clone(), msg)
             }
         }
 
-        impl<S, $($param,)* J, M> Caller<J, M> for $ty<S, $($param),*>
+        impl<S, $($param,)* J, M> Caller<J, M> for $($ty)*
         where
             S: Route<J>,
             $($param: GrainInterface,)*
@@ -75,12 +75,22 @@ macro_rules! messaging {
                 to: &GrainId<J>,
                 msg: M,
             ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>> {
-                let called = Delivery::<Local>::call::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg);
-                async move { called.await.map(Awaiting::reply) }
+                let silo = &self.silo;
+                let called = Delivery::<Local>::call::<S, J, M>(silo, $deadline(&*self), to.key().clone(), msg);
+                async move { Ok(Awaiting::on(silo.clone(), called.await?).reply()) }
+            }
+
+            fn ask(
+                &mut self,
+                to: &GrainId<J>,
+                msg: M,
+            ) -> impl Future<Output = Result<M::Reply, CallError>> {
+                let silo = &self.silo;
+                ask(silo, Delivery::<Local>::call::<S, J, M>(silo, $deadline(&*self), to.key().clone(), msg))
             }
         }
 
-        impl<S, $($param,)* J, M, K, R> CallInto<J, M, K, R> for $ty<S, $($param),*>
+        impl<S, $($param,)* J, M, K, R> CallInto<J, M, K, R> for $($ty)*
         where
             S: Route<J> + Route<K> + Route<SpawnApi<TaskOf<S>>>,
             S::Flavor: Makes<Bringing<S, K>>,
@@ -103,11 +113,11 @@ macro_rules! messaging {
                     context,
                     EncodeReply::replied::<J>(),
                 );
-                Delivery::<Local>::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
+                Delivery::<Local>::call_then::<S, J, M>(&self.silo, $deadline(&*self), to.key().clone(), msg, then)
             }
         }
 
-        impl<S, $($param,)*> Blocking for $ty<S, $($param),*>
+        impl<S, $($param,)*> Blocking for $($ty)*
         where
             S: Route<BlockingApi>,
             $($param: GrainInterface,)*
@@ -117,15 +127,16 @@ macro_rules! messaging {
                 T: Send + 'static,
                 W: FnOnce() -> T + Send + 'static,
             {
-                let worked = Delivery::<Local>::block::<S>(self.silo, $deadline(&*self), Work::new(work));
+                let worked = Delivery::<Local>::block::<S>(&self.silo, $deadline(&*self), Work::new(work));
                 async move { worked.await?.downcast().map_err(|_mismatch| CallError::NoReply) }
             }
         }
     };
 }
 
-messaging!(Cx[I], |cx: &Self| cx.deadline);
-messaging!(Client [], |_: &Self| None);
+messaging!([Cx<S, I>] [I], |cx: &Self| cx.deadline);
+messaging!([Client<S>] [], |_: &Self| None);
+messaging!([&Client<S>] [], |_: &Self| None);
 
 impl<S, I, C, M> OnSilo<C, M> for Cx<S, I>
 where
@@ -139,12 +150,11 @@ where
         key: &C::Key,
         msg: M,
     ) -> impl Future<Output = Result<M::Reply, CallError>> {
-        ask(Delivery::<Local>::call::<S, C, M>(
-            self.silo,
-            self.deadline,
-            key.clone(),
-            msg,
-        ))
+        let silo = &self.silo;
+        ask(
+            silo,
+            Delivery::<Local>::call::<S, C, M>(silo, self.deadline, key.clone(), msg),
+        )
     }
 }
 
@@ -157,11 +167,10 @@ where
     M: Message<Reply: Send>,
 {
     fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, CallError>> {
-        ask(Delivery::<Local>::call::<S, C, M>(
-            self.silo,
-            self.deadline,
-            self.id.key().clone(),
-            msg,
-        ))
+        let silo = &self.silo;
+        ask(
+            silo,
+            Delivery::<Local>::call::<S, C, M>(silo, self.deadline, self.id.key().clone(), msg),
+        )
     }
 }

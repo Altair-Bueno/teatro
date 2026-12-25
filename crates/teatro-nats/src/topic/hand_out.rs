@@ -39,6 +39,7 @@ use teatro::runtime::Decode;
 use teatro::system::Topic;
 use teatro_silo::Flavor;
 use teatro_silo::HandedOut;
+use teatro_silo::Held;
 use teatro_silo::Local;
 use teatro_silo::Shared;
 use teatro_silo::SharedSilo;
@@ -165,6 +166,7 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
         let Self {
             serving, consumers, ..
         } = self;
+        let silo = &Held::of(silo);
         let shutdown = shutdown.shared();
         let mut types: Vec<_> = consumers
             .into_iter()
@@ -206,7 +208,7 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
 /// resolves, and end once all that were begun are over.
 async fn serve_type<T, S, F, C, D>(
     serving: &Serving<C>,
-    silo: &'static S,
+    silo: &Held<S>,
     hand_out: HandOutTo<T, S, F>,
     subscribers: SubscriberType,
     consumer: Consumer<pull::Config>,
@@ -432,7 +434,7 @@ async fn asked(
 /// with `hand_out`, and tell the servers how it goes until it is over.
 async fn work<T, S, F, C>(
     serving: &Serving<C>,
-    silo: &'static S,
+    silo: &Held<S>,
     hand_out: HandOutTo<T, S, F>,
     subscribers: &str,
     message: Message,
@@ -455,7 +457,7 @@ async fn work<T, S, F, C>(
     let hand_out = || hand_out(silo, key.clone(), decoded);
     #[cfg(feature = "tracing")]
     let hand_out =
-        || trace::item(silo, T::NAMESPACE, &key, message.headers.as_ref()).in_scope(hand_out);
+        || trace::item::<S>(silo, T::NAMESPACE, &key, message.headers.as_ref()).in_scope(hand_out);
     let mut working = Working {
         serving,
         subscribers,

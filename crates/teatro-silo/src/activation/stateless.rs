@@ -37,6 +37,8 @@ use crate::flavor::Local;
 use crate::flavor::MakesOn;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Done;
@@ -59,9 +61,9 @@ impl<S: Silo> Drop for Ending<S> {
 
 /// The task of one activation of a stateless grain `G`.
 struct OneTurn<G: Grain, S: Route<Of<G>>> {
-    silo: &'static S,
-    inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
+    unread: Unread<Of<G>, S, Mail<Of<G>, S>>,
     ending: Ending<S>,
+    silo: Waiting<S>,
 }
 
 impl<F, G, S> Job<F> for OneTurn<G, S>
@@ -74,15 +76,14 @@ where
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            silo,
-            inbox,
+            unread,
             ending,
+            silo,
         } = self;
-        let unread = Unread::new(silo, inbox);
-        fatal(
-            Of::<G>::NAME,
-            run_stateless::<F, G, S>(silo, unread, ending),
-        )
+        fatal(Of::<G>::NAME, async move {
+            let Some(silo) = silo.hold() else { return };
+            run_stateless::<F, G, S>(&silo, unread, ending).await;
+        })
     }
 }
 
@@ -95,14 +96,14 @@ pub struct StatelessJob<G: Grain, S: Route<Of<G>>>(#[derive_where(skip)] OneTurn
 
 impl<G: Grain, S: Route<Of<G>>> StatelessJob<G, S> {
     pub(crate) fn new(
-        silo: &'static S,
+        silo: &Held<S>,
         inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
         lineage: Lineage<S>,
     ) -> Self {
         Self(OneTurn {
-            silo,
-            inbox,
+            unread: Unread::new(silo, inbox),
             ending: Ending(lineage.done),
+            silo: silo.waiting(),
         })
     }
 
@@ -134,7 +135,7 @@ where
 /// through `ending`, unless somebody awaits its reply: who waits on this silo
 /// learns of a loss, and the drain waits for replies to other silos already.
 async fn run_stateless<F, G, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     mut unread: Unread<Of<G>, S, Mail<Of<G>, S>>,
     ending: Ending<S>,
 ) where
@@ -156,7 +157,7 @@ async fn run_stateless<F, G, S>(
     }
     let grain = fatal_call(Of::<G>::NAME, G::default);
     in_span(silo, envelope, |envelope| {
-        Turns::<F, G, S>::query(silo, &grain, envelope)
+        Turns::<F, G, S>::query(silo, None, &grain, envelope)
     })
     .await;
 }

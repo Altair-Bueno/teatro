@@ -6,13 +6,15 @@ use teatro::GrainInterface;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::delivery::refuse;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Inbox;
 
 /// Refuse `envelope`, whose turn never began. An attempt goes unanswered, as
 /// whoever keeps its messages tries again.
-pub(crate) fn forgo<I: GrainInterface, S: Silo, R>(silo: &'static S, envelope: Envelope<I, S, R>) {
+pub(crate) fn forgo<I: GrainInterface, S: Silo, R>(silo: &Held<S>, envelope: Envelope<I, S, R>) {
     if !envelope.is_attempt() {
         refuse(silo, envelope);
     }
@@ -22,7 +24,7 @@ pub(crate) fn forgo<I: GrainInterface, S: Silo, R>(silo: &'static S, envelope: E
 /// has room for, and did not send yet, is not among that: it stays in the
 /// channel, unheard of, for as long as any sender of it lives.
 pub(crate) fn forgo_all<I: GrainInterface, S: Silo, R: 'static>(
-    silo: &'static S,
+    silo: &Held<S>,
     inbox: &mut Inbox<I, S, R>,
 ) {
     ChannelsOf::<S>::close(inbox);
@@ -40,32 +42,40 @@ pub(crate) fn forgo_all<I: GrainInterface, S: Silo, R: 'static>(
 /// then drops what came late, whose caller hears
 /// [`NoReply`](teatro::CallError::NoReply).
 pub(crate) struct Unread<I: GrainInterface, S: Silo, R: 'static> {
-    silo: &'static S,
+    silo: Waiting<S>,
     pub(crate) inbox: Inbox<I, S, R>,
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> Unread<I, S, R> {
-    pub(crate) const fn new(silo: &'static S, inbox: Inbox<I, S, R>) -> Self {
-        Self { silo, inbox }
+    pub(crate) fn new(silo: &Held<S>, inbox: Inbox<I, S, R>) -> Self {
+        Self {
+            silo: silo.waiting(),
+            inbox,
+        }
     }
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> Drop for Unread<I, S, R> {
     fn drop(&mut self) {
-        forgo_all(self.silo, &mut self.inbox);
+        // Without the silo the channel drops them, whose callers hear
+        // `NoReply`, and nobody is told of the one-way ones.
+        if let Some(silo) = self.silo.hold() {
+            forgo_all(&silo, &mut self.inbox);
+        }
     }
 }
 
 /// A request that was taken from its inbox, and waits for its turn or to be
-/// handed on. It is refused when this is dropped.
-pub(crate) struct Unrun<I: GrainInterface, S: Silo, R> {
-    silo: &'static S,
+/// handed on. It is refused when this is dropped. It borrows the silo of the
+/// running task that holds it.
+pub(crate) struct Unrun<'a, I: GrainInterface, S: Silo, R> {
+    silo: &'a Held<S>,
     /// `None` once it was [taken](Self::take).
     envelope: Option<Envelope<I, S, R>>,
 }
 
-impl<I: GrainInterface, S: Silo, R> Unrun<I, S, R> {
-    pub(crate) const fn new(silo: &'static S, envelope: Envelope<I, S, R>) -> Self {
+impl<'a, I: GrainInterface, S: Silo, R> Unrun<'a, I, S, R> {
+    pub(crate) const fn new(silo: &'a Held<S>, envelope: Envelope<I, S, R>) -> Self {
         Self {
             silo,
             envelope: Some(envelope),
@@ -93,7 +103,7 @@ impl<I: GrainInterface, S: Silo, R> Unrun<I, S, R> {
     }
 }
 
-impl<I: GrainInterface, S: Silo, R> Drop for Unrun<I, S, R> {
+impl<I: GrainInterface, S: Silo, R> Drop for Unrun<'_, I, S, R> {
     fn drop(&mut self) {
         if let Some(envelope) = self.envelope.take() {
             forgo(self.silo, envelope);

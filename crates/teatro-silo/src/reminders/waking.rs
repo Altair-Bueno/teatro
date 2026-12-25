@@ -19,6 +19,7 @@ use super::Waking;
 use super::firing::table_now;
 use crate::binding::Binding as _;
 use crate::binding::Route;
+use crate::binding::Silo;
 use crate::clock;
 use crate::clock::ClockApi;
 use crate::clock::ClockFull;
@@ -39,6 +40,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+use crate::handle::Held;
 use crate::host::Mail;
 
 /// An interface whose grains silo `S` can tell that they are [`Due`].
@@ -53,7 +55,7 @@ impl<S: Route<J>, J> Woken<S> for J where
 }
 
 /// A flavour whose clock on silo `S` wakes the grains of `J`.
-pub(super) trait Wakes<S: 'static, J: GrainInterface>: ClockFlavor {
+pub(super) trait Wakes<S: Silo, J: GrainInterface>: ClockFlavor {
     /// `waking`, for the clock to keep.
     fn wake(waking: Waking<S, J>) -> Box<Self::Wake>;
 }
@@ -78,26 +80,24 @@ where
     }
 }
 
-impl<S, J: GrainInterface> Waking<S, J> {
-    /// Tell the grain that it is due, and wait until it answered: `false` when
-    /// it did not.
-    async fn answered<F>(&self) -> bool
-    where
-        F: Reaches<J, S, Mail<J, S>> + Crosses<S>,
-        S: Route<J>,
-        J: Woken<S>,
-    {
-        let answer = Delivery::<F>::call::<S, J, Due>(self.silo, None, self.key.clone(), Due);
-        ask(answer).await.is_ok()
-    }
+/// Tell the grain `key` that it is due, and wait until it answered: `false`
+/// when it did not.
+async fn answered<F, S, J>(silo: &Held<S>, key: &J::Key) -> bool
+where
+    F: Reaches<J, S, Mail<J, S>> + Crosses<S>,
+    S: Route<J>,
+    J: Woken<S>,
+{
+    let answer = Delivery::<F>::call::<S, J, Due>(silo, None, key.clone(), Due);
+    ask(silo, answer).await.is_ok()
 }
 
 /// Tells a grain, as its silo drains, that it is due once some silo hosts it,
 /// unless its reminders end with this silo.
-struct Telling<S: 'static, J: GrainInterface>(Waking<S, J>);
+struct Telling<S: Silo, J: GrainInterface>(Waking<S, J>);
 
 /// Tells a grain that it is due, and the clock when the grain did not answer.
-struct Nudging<S: 'static, J: GrainInterface> {
+struct Nudging<S: Silo, J: GrainInterface> {
     waking: Waking<S, J>,
     retry: Duration,
 }
@@ -111,17 +111,20 @@ where
     type Output = clock::Told;
 
     async fn run(self) -> clock::Told {
-        let Self(waking) = self;
+        let Self(Waking { key, silo }) = self;
+        let Some(silo) = silo.hold() else {
+            return clock::Told::Missed;
+        };
         // No other silo has the grain's table then, wherever it lives next.
-        if !Route::<J>::host(waking.silo).store_outlives_silo() {
+        if !<S as Route<J>>::host(&silo).store_outlives_silo() {
             return clock::Told::Lost;
         }
-        match Delivery::<F>::await_host::<J, S>(waking.silo, waking.key.clone()).await {
+        match Delivery::<F>::await_host::<J, S>(&silo, key.clone()).await {
             Whereabouts::Somewhere => {}
             Whereabouts::Doubtful => return clock::Told::Missed,
             Whereabouts::Nowhere => return clock::Told::Nowhere,
         }
-        if waking.answered::<F>().await {
+        if answered::<F, S, J>(&silo, &key).await {
             clock::Told::Answered
         } else {
             clock::Told::Missed
@@ -139,8 +142,11 @@ where
 
     async fn run(self) {
         let Self { waking, retry } = self;
-        if !waking.answered::<F>().await {
-            clock::missed::<F, S>(waking.silo, F::wake(waking), retry).await;
+        let Some(silo) = waking.silo.hold() else {
+            return;
+        };
+        if !answered::<F, S, J>(&silo, &waking.key).await {
+            clock::missed::<F, S>(&silo, F::wake(waking), retry).await;
         }
     }
 }
@@ -203,7 +209,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Reminders<I, Q> {
     /// earliest deadline.
     pub(super) async fn tell_clock<F, S>(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: &I::Key,
     ) -> Result<(), NotArmed>
     where
@@ -225,11 +231,11 @@ impl<I: GrainInterface, Q: Clone + 'static> Reminders<I, Q> {
             Told::Nothing | Told::Unknown => None,
         };
         let wake = F::wake(Waking {
-            silo,
             key: key.clone(),
+            silo: silo.waiting(),
         });
         let asked = Delivery::<F>::call::<S, ClockApi<F>, _>(silo, None, (), WakeAt { at, wake });
-        match ask(asked).await {
+        match ask(silo, asked).await {
             Ok(Ok(())) => {
                 self.told = wanted;
                 Ok(())

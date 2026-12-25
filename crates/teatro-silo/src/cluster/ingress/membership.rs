@@ -35,9 +35,10 @@ use crate::cluster::BufferOf;
 use crate::cluster::Eligibility;
 use crate::cluster::PeerOf;
 use crate::cluster::directory;
-use crate::context::Awaiting;
+use crate::context::Called;
 use crate::delivery;
 use crate::delivery::Delivery;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::DeadlineReceiver;
 use crate::host::Done;
@@ -220,7 +221,7 @@ impl Fencing {
 /// most, if given. No span records it: most are advertisements, renewed for as
 /// long as the silo runs.
 pub(super) async fn ask_directory<F, S, M>(
-    silo: &'static S,
+    silo: &Held<S>,
     msg: M,
     by: Option<Duration>,
 ) -> Option<M::Reply>
@@ -236,9 +237,9 @@ where
     })
     .await
     .ok()?;
-    let until = delivery::until(silo, by);
-    Awaiting::<S, M::Reply>::ending(silo, receiver, until)
-        .reply()
+    let until = delivery::until::<S>(silo, by);
+    Called::<S, M::Reply>::ending(receiver, until)
+        .reply(silo)
         .await
         .ok()
 }
@@ -320,7 +321,7 @@ enum Phase<S: Silo> {
 
 /// Tell every activator of the silo's virtual grains how the
 /// silo's lease stands.
-fn fence<S: Silo>(silo: &'static S, fences: &[Fence<S>], standing: Standing) {
+fn fence<S: Silo>(silo: &Held<S>, fences: &[Fence<S>], standing: Standing) {
     for fence in fences {
         fence(silo, standing);
     }
@@ -341,7 +342,7 @@ fn heard<S: Silo>(alarms: &mut Finished<S>) -> bool {
 /// superseded, the silo stays as it is: of several fences, the
 /// earliest lapse counts.
 fn judge<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     fences: &[Fence<S>],
     renewal: Renewal,
     fencing: &mut Fencing,
@@ -382,7 +383,7 @@ fn judge<S: Silo>(
 
 /// Tell the silo's membership when the silo was fenced, from
 /// wherever the fence came.
-pub(super) fn alarmed<S: Silo>(silo: &'static S, standing: Standing) {
+pub(super) fn alarmed<S: Silo>(silo: &Held<S>, standing: Standing) {
     if let (Standing::Fenced(_), Some(network)) = (standing, silo.network()) {
         let _membership_gone = ChannelsOf::<S>::try_send(&network.alarm, ());
     }
@@ -404,7 +405,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
 
     /// Renew the silo's lease for `lease`, and hand back which
     /// lease the directory answered that the silo holds, if it did.
-    async fn renew(silo: &'static S, lease: Duration) -> Renewed {
+    async fn renew(silo: &Held<S>, lease: Duration) -> Renewed {
         ask_directory::<F, _, _>(silo, Renew { lease }, None).await
     }
 
@@ -412,7 +413,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
     /// the silo may host at once, and wait until the directory answered
     /// or did not.
     async fn advertise(
-        silo: &'static S,
+        silo: &Held<S>,
         (interface, version, eligibility, sharing): Advert<S>,
         hosting: Hosting,
     ) {
@@ -437,7 +438,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
 
     /// [`advertise`](Self::advertise), telling which of the silo's
     /// advertisements it was.
-    async fn advertised(silo: &'static S, at: usize, advert: Advert<S>, hosting: Hosting) -> usize {
+    async fn advertised(silo: &Held<S>, at: usize, advert: Advert<S>, hosting: Hosting) -> usize {
         Self::advertise(silo, advert, hosting).await;
         at
     }
@@ -448,7 +449,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
     /// answered, or until `until`, the end of its window, once
     /// the first request went unanswered; the silo keeps asking
     /// meanwhile.
-    async fn end(&self, silo: &'static S, done: Done<S>, until: Option<Duration>) {
+    async fn end(&self, silo: &Held<S>, done: Done<S>, until: Option<Duration>) {
         let started = silo.binding().now();
         let mut done = Some(done);
         while ask_directory::<F, _, _>(silo, Leave, None).await.is_none()
@@ -479,7 +480,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
     /// that misses goes with the lease.
     async fn outlast(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         fences: &[Fence<S>],
         done: Done<S>,
         confirmed: Duration,
@@ -516,7 +517,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
 
     /// Fence the silo, whose lease was last confirmed at
     /// `confirmed` and not for a whole lease since.
-    fn expire(&self, silo: &'static S, fences: &[Fence<S>], confirmed: Duration) {
+    fn expire(&self, silo: &Held<S>, fences: &[Fence<S>], confirmed: Duration) {
         #[cfg(feature = "tracing")]
         tracing::warn!(
             target: crate::trace::CLUSTER,
@@ -536,7 +537,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
     /// renews a lease left to lapse only makes it last longer.
     pub(super) async fn run(
         self,
-        silo: &'static S,
+        silo: &Held<S>,
         fences: Vec<Fence<S>>,
         (mut alarms, mut outlasting): (Finished<S>, Finished<S>),
         mut withdrawn: Stop<S>,
@@ -594,7 +595,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
     /// confirmed.
     async fn attend(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         fences: &[Fence<S>],
         alarms: &mut Finished<S>,
         withdrawn: &mut Stop<S>,

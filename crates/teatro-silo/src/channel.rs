@@ -276,6 +276,7 @@ use crate::context::downcast;
 use crate::delivery;
 use crate::delivery::Delivery;
 use crate::flavor::Local;
+use crate::handle::Held;
 use crate::host::Drained;
 use crate::host::Host;
 use crate::host::Mailbox;
@@ -347,11 +348,11 @@ impl<I, S: Silo> fmt::Debug for Through<'_, I, S> {
 /// Have `channel` tell of what it keeps, as [`Watch`] says; `None` when its
 /// mailbox had no room by `until`, nor for the response timeout.
 async fn watch<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     channel: Mailbox<ChannelApi<S>, S>,
     until: Option<Duration>,
 ) -> Option<ReplyReceiver<S>> {
-    let until = delivery::until(silo, until);
+    let until = delivery::until::<S>(silo, until);
     Delivery::<Local>::ask(silo, channel, until, |told| Watch { told }).await
 }
 
@@ -360,7 +361,7 @@ async fn watch<S: Silo>(
 /// of a drain's window, it takes at most half of the time until then: an entry
 /// that is held would otherwise leave the drain none for what comes after.
 async fn settle<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     channel: Mailbox<ChannelApi<S>, S>,
     until: Option<Duration>,
 ) -> Drained {
@@ -384,7 +385,7 @@ async fn settle<S: Silo>(
 /// say so within the response timeout, or did not read all of its log yet.
 /// Not counted are entries still waiting to be stored, whose sender did not
 /// hear `Ok` yet.
-async fn kept<S: Silo>(silo: &'static S, channel: Mailbox<ChannelApi<S>, S>) -> Drained {
+async fn kept<S: Silo>(silo: &Held<S>, channel: Mailbox<ChannelApi<S>, S>) -> Drained {
     let unknown = Kept {
         entries: 0,
         all: false,
@@ -409,7 +410,7 @@ async fn kept<S: Silo>(silo: &'static S, channel: Mailbox<ChannelApi<S>, S>) -> 
 /// too large for a frame or expires at `deadline` and no clock tells when that
 /// is.
 pub(crate) fn unsettled<S, J, M>(
-    silo: &'static S,
+    silo: &Held<S>,
     deadline: Option<Duration>,
     key: &J::Key,
     msg: &M,

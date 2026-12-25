@@ -20,6 +20,7 @@ use crate::cluster::CodecOf;
 use crate::cluster::FrameSize;
 use crate::cluster::encode;
 use crate::config::Deferral;
+use crate::handle::Held;
 use crate::host::Asker;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -29,7 +30,7 @@ use crate::host::Mailbox;
 use crate::host::StandingSender;
 
 /// Whether the silo may host the grain `key`, as its placement decides.
-pub(crate) type Allows<I, S> = fn(&'static S, &<I as GrainInterface>::Key) -> bool;
+pub(crate) type Allows<I, S> = fn(&Held<S>, &<I as GrainInterface>::Key) -> bool;
 
 /// Which grains of `I` the silo may host, as their placement decides.
 #[derive_where(Clone, Copy)]
@@ -42,7 +43,7 @@ pub(crate) struct Places<I: GrainInterface, S: Silo> {
 
 /// Builds the task of an activation of the grain `key` reading `inbox`.
 pub(crate) type Activate<I, S, F, Q> =
-    fn(&'static S, <I as GrainInterface>::Key, Inbox<I, S, Q>, Lineage<S>) -> F;
+    fn(&Held<S>, <I as GrainInterface>::Key, Inbox<I, S, Q>, Lineage<S>) -> F;
 
 /// The [lanes](GrainInterface::LANE) of pinned grains, beside their mailboxes.
 #[derive_where(Clone; I::Key)]
@@ -309,7 +310,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
     /// reaches them. Keys are encoded by `codec` in at most `size.limit` bytes.
     pub(crate) fn eligible(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         codec: &CodecOf<S>,
         size: FrameSize,
     ) -> Vec<Eligible<BufferOf<S>>>
@@ -331,7 +332,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
     }
 
     /// Whether the grain `key` may live here, rather than only be reached.
-    pub(crate) fn may_host(&self, silo: &'static S, key: &I::Key) -> bool {
+    pub(crate) fn may_host(&self, silo: &Held<S>, key: &I::Key) -> bool {
         match &self.hosting {
             Hosting::Nothing => false,
             Hosting::Pinned { keys, any, .. } => any.is_some() || keys.contains_key(key),
@@ -341,7 +342,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
 
     /// Whether the grain `key` runs on this silo whatever becomes of its
     /// drains, as pinned, pooled and stateless grains do.
-    pub(crate) fn keeps(&self, silo: &'static S, key: &I::Key) -> bool {
+    pub(crate) fn keeps(&self, silo: &Held<S>, key: &I::Key) -> bool {
         let keeps = match &self.hosting {
             Hosting::Nothing => false,
             Hosting::Pinned { .. } => true,
@@ -360,7 +361,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
 
     /// Where a request for the grain `key` goes, as decided without
     /// waiting.
-    pub(crate) fn target(&self, silo: &'static S, key: &I::Key) -> Target<'_, I, S, R> {
+    pub(crate) fn target(&self, silo: &Held<S>, key: &I::Key) -> Target<'_, I, S, R> {
         match &self.hosting {
             Hosting::Nothing => Target::Refused,
             Hosting::Pinned {
@@ -390,7 +391,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
     /// no pinned grain serves the key, or its mailbox is full or closed.
     pub(crate) fn try_deliver<T>(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         value: T,
         wrap: impl FnOnce(I::Key, T) -> Envelope<I, S>,
@@ -399,7 +400,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
     }
 
     /// The mailbox of the pinned grain `key`.
-    pub(crate) fn mailbox(&self, silo: &'static S, key: &I::Key) -> Option<&Mailbox<I, S, R>> {
+    pub(crate) fn mailbox(&self, silo: &Held<S>, key: &I::Key) -> Option<&Mailbox<I, S, R>> {
         match self.target(silo, key) {
             Target::Refused | Target::Activator(_) => None,
             Target::Grain(mailbox) => Some(mailbox),
@@ -413,7 +414,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
     /// binding bounds that too.
     pub(crate) fn try_deliver_beside<T>(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         value: T,
         wrap: impl FnOnce(I::Key, T) -> Envelope<I, S>,

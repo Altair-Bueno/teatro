@@ -27,6 +27,7 @@ use crate::flavor::Crosses;
 use crate::flavor::Local;
 use crate::flavor::Shared;
 use crate::flavor::SharedSilo;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Receipt;
@@ -79,7 +80,7 @@ pub enum Declined {
 
 /// The instant a frame with `header` received now on `silo` stops being
 /// worth delivering.
-fn deadline_of_frame<S: Silo>(silo: &S, header: &Header) -> Option<Duration> {
+fn deadline_of_frame<S: Silo>(silo: &Held<S>, header: &Header) -> Option<Duration> {
     header
         .ttl
         .map(|ttl| silo.binding().now().saturating_add(ttl))
@@ -123,7 +124,7 @@ fn verdict(told: Result<Reply, CallError>) -> Option<Result<(), Declined>> {
 /// [`taken`], for a link that waits for the reply to a `call` on `words` too.
 /// A reply that comes first says that the silo took the call.
 pub(crate) async fn taken_or_answered<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     mut words: ReceiptReceiver<S>,
     call: bool,
 ) -> Result<Answering<S>, Declined> {
@@ -140,7 +141,11 @@ pub(crate) async fn taken_or_answered<S: Silo>(
             None => return Err(Declined::Unknown),
         }
     };
-    Ok(Answering { silo, reply, words })
+    Ok(Answering {
+        reply,
+        words,
+        silo: silo.clone(),
+    })
 }
 
 /// A frame the silo took, for a link whose transport has an answer that can
@@ -151,10 +156,10 @@ pub(crate) async fn taken_or_answered<S: Silo>(
 #[derive_where(skip_inner)]
 #[must_use = "the reply to a call is sent in a frame of its own once this is dropped"]
 pub struct Answering<S: Silo> {
-    silo: &'static S,
     /// The reply, when it came before the silo said that it took the call.
     reply: Option<Replying<S>>,
     words: ReceiptReceiver<S>,
+    silo: Held<S>,
 }
 
 impl<S: Silo> Answering<S> {
@@ -169,16 +174,16 @@ impl<S: Silo> Answering<S> {
     /// so `within` has to end well before the peer gives up on the answer.
     pub async fn reply(self, within: Duration) -> Option<Replying<S>> {
         let Self {
-            silo,
             reply,
             mut words,
+            silo,
         } = self;
         if reply.is_some() {
             return reply;
         }
         let until = silo.binding().now().saturating_add(within);
         loop {
-            if let Receipt::Reply(reply) = recv_until(silo, &mut words, until).await? {
+            if let Receipt::Reply(reply) = recv_until::<S, _>(&silo, &mut words, until).await? {
                 return Some(reply);
             }
         }
@@ -188,17 +193,17 @@ impl<S: Silo> Answering<S> {
 /// Queue `frame`, which a link read from `from`, for the silo's ingress, as
 /// [`Delivery::admit`] does. `waiter` hears whether the silo took it.
 fn admitted<F, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     from: PeerOf<S>,
     mut frame: Frame<BufferOf<S>, PeerOf<S>>,
     waiter: Waiter<S>,
-) -> impl Future<Output = bool> + use<F, S>
+) -> impl Future<Output = bool> + use<'_, F, S>
 where
     S: Silo,
     F: Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>,
 {
     frame.id = None;
-    let until = delivery::until(silo, deadline_of_frame(silo, &frame.header));
+    let until = delivery::until::<S>(silo, deadline_of_frame(silo, &frame.header));
     Delivery::<F>::admit(silo, from, frame, waiter, until)
 }
 
@@ -257,14 +262,14 @@ macro_rules! links_side {
                 &self,
                 from: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
-            ) -> impl Future<Output = Result<(), Declined>> $($send)* + use<S>
+            ) -> impl Future<Output = Result<(), Declined>> $($send)* + use<'_, S>
             where
                 $($bounds)*
             {
                 let call = matches!(frame.header.kind, Kind::Call(_));
                 let (sender, receipt) = receipt_for_drop_and_decline::<S>();
                 let waiter = Waiter::Receipt(sender);
-                let queued = admitted::<$kind, S>(self.silo, from, frame, waiter);
+                let queued = admitted::<$kind, S>(&self.silo, from, frame, waiter);
                 async move {
                     if !queued.await {
                         return Err(Declined::Busy);
@@ -297,11 +302,11 @@ macro_rules! links_side {
                 &self,
                 from: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
-            ) -> impl Future<Output = Result<Answering<S>, Declined>> $($send)* + use<S>
+            ) -> impl Future<Output = Result<Answering<S>, Declined>> $($send)* + use<'_, S>
             where
                 $($bounds)*
             {
-                let silo = self.silo;
+                let silo = &self.silo;
                 let call = matches!(frame.header.kind, Kind::Call(_));
                 let (sender, words) = ChannelsOf::<S>::channel(WORDS_AND_REPLY);
                 let waiter = Waiter::Answer(sender);
@@ -336,11 +341,11 @@ macro_rules! links_side {
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 fate: teatro::system::Fate,
                 elapsed: Duration,
-            ) -> impl Future<Output = ()> $($send)* + use<S>
+            ) -> impl Future<Output = ()> $($send)* + use<'_, S>
             where
                 $($bounds)*
             {
-                settled::<$kind, S>(self.silo, Carrier::Peer(to), frame, fate, elapsed)
+                settled::<$kind, S>(&self.silo, Carrier::Peer(to), frame, fate, elapsed)
             }
 
             /// [`settle`](Self::settle) `frame`, which a link that finds grains
@@ -372,11 +377,11 @@ macro_rules! links_side {
                 by: Option<PeerOf<S>>,
                 fate: teatro::system::Fate,
                 elapsed: Duration,
-            ) -> impl Future<Output = ()> $($send)* + use<S>
+            ) -> impl Future<Output = ()> $($send)* + use<'_, S>
             where
                 $($bounds)*
             {
-                settled::<$kind, S>(self.silo, Carrier::Name(by), frame, fate, elapsed)
+                settled::<$kind, S>(&self.silo, Carrier::Name(by), frame, fate, elapsed)
             }
 
             /// [`settle`](Self::settle) the one-way `request` that the peer `to`
@@ -403,27 +408,26 @@ macro_rules! links_side {
                 to: PeerOf<S>,
                 request: Frame<BufferOf<S>, PeerOf<S>>,
                 outcome: Frame<BufferOf<S>, PeerOf<S>>,
-            ) -> impl Future<Output = ()> $($send)* + use<S>
+            ) -> impl Future<Output = ()> $($send)* + use<'_, S>
             where
                 $($bounds)*
             {
-                let client = Client::new(self.silo);
                 let header = outcome.header;
                 let reply = matches!(header.kind, Kind::Reply(_) | Kind::NoReply(..));
-                let turn = (!reply).then(|| turn_of_frame(client.silo, &request)).flatten();
+                let turn = (!reply).then(|| turn_of_frame(&self.silo, &request)).flatten();
                 async move {
                     if reply {
                         let arrived = teatro::system::Fate::Arrived;
-                        client.$settle(to.clone(), request, arrived, Duration::ZERO).await;
-                        if client.$receive(to.clone(), outcome).await.is_err() {
+                        self.$settle(to.clone(), request, arrived, Duration::ZERO).await;
+                        if self.$receive(to.clone(), outcome).await.is_err() {
                             let what = (delivery::Need::Needed, teatro::system::Loss::Refused);
-                            crate::cluster::lose(client.silo, header, Some(to), what, None);
+                            crate::cluster::lose(&self.silo, header, Some(to), what, None);
                         }
                         return;
                     }
-                    let place = Delivery::<$kind>::turn(client.silo, to.clone(), turn.is_some()).await;
+                    let place = Delivery::<$kind>::turn(&self.silo, to.clone(), turn.is_some()).await;
                     drop(turn);
-                    let received = client.$receive(to.clone(), outcome.clone()).await;
+                    let received = self.$receive(to.clone(), outcome.clone()).await;
                     let fate = match received {
                         Ok(()) => return drop(place),
                         Err(Declined::Fenced(lapse_in)) => teatro::system::Fate::Fenced(lapse_in),
@@ -433,7 +437,7 @@ macro_rules! links_side {
                     };
                     let _given_back_as_it_settles = place.hand();
                     // No time passed since the outcome got here.
-                    client.$settle(to, outcome, fate, Duration::ZERO).await;
+                    self.$settle(to, outcome, fate, Duration::ZERO).await;
                 }
             }
         }
@@ -451,19 +455,19 @@ enum Carrier<P> {
 /// What [`Client::settle`] and [`Client::settle_addressed`] do, and their local
 /// forms, as a future of flavour `F`.
 fn settled<F, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     carrier: Carrier<PeerOf<S>>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     fate: teatro::system::Fate,
     elapsed: Duration,
-) -> impl Future<Output = ()> + use<F, S>
+) -> impl Future<Output = ()> + use<'_, F, S>
 where
     S: Silo,
     F: Crosses<S> + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>,
 {
     let mut frame = frame;
     let turn = turn_of_frame(silo, &frame);
-    let rider = crate::cluster::boards(silo, &frame).filter(|_| turn.is_none());
+    let rider = crate::cluster::boards::<S>(silo, &frame).filter(|_| turn.is_none());
     let boarded = rider.map(|rider| {
         let toward = match &carrier {
             Carrier::Peer(to) => Toward::Peer(to.clone()),
@@ -566,7 +570,7 @@ links_side!(
 /// The turn of what is in `frame`, which a link has, if it was offered to a
 /// full grain.
 fn turn_of_frame<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     frame: &Frame<BufferOf<S>, PeerOf<S>>,
 ) -> Option<delivery::Turn<S>> {
     let me = || silo.network().map(|network| &network.me);
@@ -579,6 +583,6 @@ impl<S: Silo> Client<S> {
     /// [`Silo::undelivered`] hears of it.
     pub fn undelivered(&self, undeliverable: &Undeliverable<PeerOf<S>>) {
         let need = delivery::Need::Needed;
-        crate::cluster::undelivered(self.silo, need, undeliverable, None);
+        crate::cluster::undelivered(&self.silo, need, undeliverable, None);
     }
 }

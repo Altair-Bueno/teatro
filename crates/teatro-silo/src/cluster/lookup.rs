@@ -7,6 +7,7 @@ use teatro::system::Sharing;
 use crate::binding::Binding as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
+use crate::handle::Held;
 use crate::seed::Domain;
 
 /// What a [`Locate`](teatro::system::Locate) answers when no silo holds the
@@ -78,7 +79,7 @@ pub(crate) enum Found<P> {
 /// left: the first of these is left out first. `number` and `key` tell this
 /// lookup from others at the same moment.
 pub(crate) fn found<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     located: Located<PeerOf<S>>,
     (number, key): (u64, &[u8]),
     avoided: &[&PeerOf<S>],

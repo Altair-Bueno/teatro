@@ -20,7 +20,7 @@ use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::cluster::Loss;
 use crate::config::SiloConfig;
-use crate::context::Awaiting;
+use crate::context::Called;
 use crate::delivery::Delivery as Sending;
 use crate::delivery::report;
 use crate::flavor::Carries;
@@ -29,6 +29,7 @@ use crate::flavor::Job;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedSilo;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Done;
 use crate::host::Envelope;
@@ -51,8 +52,11 @@ pub(super) fn addressee<J: GrainInterface, M: Message>() -> Addressee {
 
 /// Wait for the reply to an attempt to deliver an item: [`Loss::Lost`] when
 /// none came, as the grain may have taken it.
-pub(super) async fn confirmed<S: Silo, R: 'static>(asked: Awaiting<S, R>) -> Result<(), Loss> {
-    match asked.reply().await {
+pub(super) async fn confirmed<S: Silo, R: 'static>(
+    silo: &Held<S>,
+    asked: Called<S, R>,
+) -> Result<(), Loss> {
+    match asked.reply(silo).await {
         Ok(_reply) => Ok(()),
         Err(CallError::Refused(Refusal::Full)) => Err(Loss::Full),
         Err(CallError::Refused(Refusal::Other)) => Err(Loss::Refused),
@@ -101,7 +105,7 @@ pub(super) trait Starts<S: Silo>: Flavor {
     /// `ends` is dropped once it ended. Hands `task` back when there is no
     /// room.
     fn spawn(
-        silo: &'static S,
+        silo: &Held<S>,
         timeout: Option<Duration>,
         task: Self::Boxed<bool>,
         ends: Option<Done<S>>,
@@ -109,11 +113,7 @@ pub(super) trait Starts<S: Silo>: Flavor {
 
     /// Hand `task`, which passes an item on to the grain of `to`, to the
     /// silo's spawner, and report the item lost to it when there is no room.
-    fn pass_on(
-        silo: &'static S,
-        to: Addressee,
-        task: Self::Boxed<bool>,
-    ) -> impl Future<Output = ()> {
+    fn pass_on(silo: &Held<S>, to: Addressee, task: Self::Boxed<bool>) -> impl Future<Output = ()> {
         let spawned = Self::spawn(silo, silo.config().spawn_timeout, task, None);
         async move {
             if spawned.await.is_err() {
@@ -166,12 +166,12 @@ where
     S: Route<SpawnApi<F::Boxed<()>>>,
 {
     fn spawn(
-        silo: &'static S,
+        silo: &Held<S>,
         timeout: Option<Duration>,
         task: F::Boxed<bool>,
         ends: Option<Done<S>>,
     ) -> impl Future<Output = Result<(), F::Boxed<bool>>> {
-        let spawner = Route::<SpawnApi<F::Boxed<()>>>::host(silo)
+        let spawner = <S as Route<SpawnApi<F::Boxed<()>>>>::host(silo)
             .mailbox(silo, &())
             .cloned();
         async move {
@@ -196,7 +196,7 @@ where
 
 /// Offer an item to the grain of `to` with `offer` until it is taken or the
 /// silo's delivery attempts run out, then give it up. Whether it was taken.
-pub(super) async fn insist<S, W>(silo: &'static S, to: Addressee, offer: impl FnMut() -> W) -> bool
+pub(super) async fn insist<S, W>(silo: &Held<S>, to: Addressee, offer: impl FnMut() -> W) -> bool
 where
     S: Silo,
     W: Future<Output = Result<(), Loss>>,

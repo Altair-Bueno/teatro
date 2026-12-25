@@ -27,6 +27,8 @@ use crate::binding::SpawnLocal;
 use crate::context::Cx;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -45,7 +47,7 @@ pub struct Refused;
 /// Have the silo's binding run the task `start` makes, once the silo is shared.
 pub(crate) fn spawn_at_boot<F, S>(
     boot: &mut Boot<S>,
-    start: impl FnOnce(&'static S) -> F::Boxed<()> + 'static,
+    start: impl FnOnce(&Held<S>) -> F::Boxed<()> + 'static,
 ) where
     F: Spawns<S::Binding>,
     S: Silo,
@@ -118,7 +120,7 @@ where
 /// task never ran, which an outcome tells only if it was to bring the
 /// [reply](Wanted::Reply).
 pub(crate) struct Underway<S: Silo> {
-    silo: &'static S,
+    silo: Waiting<S>,
     held: Hold<S>,
     wanted: Wanted,
     left: bool,
@@ -130,10 +132,10 @@ pub(crate) struct GaveUp(pub(crate) Duration);
 impl<S: Silo> Underway<S> {
     /// What a task holds, and where the grain that starts it reads that it
     /// ended.
-    pub(crate) fn new(silo: &'static S, wanted: Wanted) -> (Self, Released<S>) {
+    pub(crate) fn new(silo: &Held<S>, wanted: Wanted) -> (Self, Released<S>) {
         let (held, ended) = ChannelsOf::<S>::channel(Capacity::ONE);
         let underway = Self {
-            silo,
+            silo: silo.waiting(),
             held,
             wanted,
             left: false,
@@ -158,8 +160,11 @@ impl<S: Silo> Drop for Underway<S> {
     fn drop(&mut self) {
         let told = if self.left || self.wanted == Wanted::Acknowledgement {
             Reply(Box::new(()))
+        } else if let Some(silo) = self.silo.hold() {
+            Reply(Box::new(GaveUp(silo.binding().now())))
         } else {
-            Reply(Box::new(GaveUp(self.silo.binding().now())))
+            // The grain that started the task is gone with its silo.
+            return;
         };
         let _spawner_gone = ChannelsOf::<S>::try_send(&self.held, Ok(told));
     }
@@ -171,7 +176,7 @@ impl<S: Silo> Drop for Underway<S> {
 /// Hands `value` back when the spawner's mailbox has no room, and then nothing
 /// is built, nor counted.
 pub(crate) fn try_spawn_carrying<S, F, T>(
-    silo: &'static S,
+    silo: &Held<S>,
     wanted: Wanted,
     value: T,
     build: impl FnOnce(T, Underway<S>) -> F,
@@ -180,7 +185,7 @@ where
     S: Route<SpawnApi<F>>,
     F: Future<Output = ()> + 'static,
 {
-    let host = Route::<SpawnApi<F>>::host(silo);
+    let host = <S as Route<SpawnApi<F>>>::host(silo);
     host.try_deliver(silo, (), value, |(), value| {
         carrying(silo, wanted, value, build)
     })
@@ -191,7 +196,7 @@ where
 /// `value` back when neither takes it, as when the silo hosts no spawner or
 /// the binding bounds the lane too.
 pub(crate) fn try_spawn_carrying_beside<S, F, T>(
-    silo: &'static S,
+    silo: &Held<S>,
     wanted: Wanted,
     value: T,
     build: impl FnOnce(T, Underway<S>) -> F,
@@ -200,7 +205,7 @@ where
     S: Route<SpawnApi<F>>,
     F: Future<Output = ()> + 'static,
 {
-    let host = Route::<SpawnApi<F>>::host(silo);
+    let host = <S as Route<SpawnApi<F>>>::host(silo);
     host.try_deliver_beside(silo, (), value, |(), value| {
         carrying(silo, wanted, value, build)
     })
@@ -209,7 +214,7 @@ where
 /// Asks the spawner to run the task `build` makes of `value`, and tells it
 /// when that ended.
 fn carrying<S, F, T>(
-    silo: &'static S,
+    silo: &Held<S>,
     wanted: Wanted,
     value: T,
     build: impl FnOnce(T, Underway<S>) -> F,
@@ -222,7 +227,7 @@ where
     Envelope::internal((), Run(build(value, underway)).into()).outlasted_by(ended)
 }
 
-pub(crate) fn spawn_detached<S, F>(silo: &'static S, task: F) -> bool
+pub(crate) fn spawn_detached<S, F>(silo: &Held<S>, task: F) -> bool
 where
     S: Route<SpawnApi<F>>,
     F: Future<Output = ()> + 'static,
@@ -232,7 +237,7 @@ where
 
 /// [`spawn_detached`], handing `task` back when the spawner did not take
 /// it.
-pub(crate) fn try_spawn_detached<S, F>(silo: &'static S, task: F) -> Result<(), F>
+pub(crate) fn try_spawn_detached<S, F>(silo: &Held<S>, task: F) -> Result<(), F>
 where
     S: Route<SpawnApi<F>>,
     F: Future<Output = ()> + 'static,
@@ -243,7 +248,7 @@ where
 /// Have the silo's spawner run the task `build` makes of `value`. Hands
 /// `value` back when the spawner has no room, and then nothing is built.
 pub(crate) fn try_spawn_with<S, F, T>(
-    silo: &'static S,
+    silo: &Held<S>,
     value: T,
     build: impl FnOnce(T) -> F,
 ) -> Result<(), T>
@@ -251,7 +256,7 @@ where
     S: Route<SpawnApi<F>>,
     F: Future<Output = ()> + 'static,
 {
-    Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), value, |key, value| {
+    <S as Route<SpawnApi<F>>>::host(silo).try_deliver(silo, (), value, |key, value| {
         Envelope::internal(key, Run(build(value)).into())
     })
 }

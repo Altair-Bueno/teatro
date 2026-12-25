@@ -61,24 +61,14 @@ where
     S: SharedRoute<J>,
     J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
 {
-    fn ask(
-        &'static self,
-        to: GrainId<J>,
-        msg: M,
-    ) -> impl Future<Output = Result<M::Reply, CallError>> + Send {
-        let called = Client::new(self).request(&to, msg);
-        async move {
-            let awaiting = called.await.map_err(|undelivered| undelivered.error())?;
-            awaiting.reply().await
-        }
+    async fn ask(&'static self, to: GrainId<J>, msg: M) -> Result<M::Reply, CallError> {
+        let called = Client::new(self).request(&to, msg).await;
+        let awaiting = called.map_err(|undelivered| undelivered.error())?;
+        awaiting.reply().await
     }
 
-    fn tell(
-        &'static self,
-        to: GrainId<J>,
-        msg: M,
-    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send {
-        Client::new(self).post(&to, msg)
+    async fn tell(&'static self, to: GrainId<J>, msg: M) -> Result<(), Undelivered<M>> {
+        Client::new(self).post(&to, msg).await
     }
 }
 

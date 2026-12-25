@@ -52,6 +52,7 @@ use crate::cluster::ingress::requests::tests::frame;
 use crate::context::Answering;
 use crate::context::WORDS_AND_REPLY;
 use crate::context::taken_or_answered;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Inbox;
@@ -146,8 +147,8 @@ enum Filler {
     Read,
 }
 
-enum Link {
-    Arriving(Pin<Box<dyn Future<Output = Result<Answering<Node>, Declined>>>>),
+enum Link<'a> {
+    Arriving(Pin<Box<dyn Future<Output = Result<Answering<Node>, Declined>> + 'a>>),
     Took(Answering<Node>),
     Waiting(Pin<Box<dyn Future<Output = Option<Replying<Node>>>>>),
     Has(Replying<Node>),
@@ -172,7 +173,7 @@ fn replied(outcome: &Result<Reply, CallError>) -> Frame<Vec<u8>, u8> {
 impl Proceed<Node> for Returned {
     fn proceed(
         self: Box<Self>,
-        silo: &'static Node,
+        silo: &Held<Node>,
         outcome: Result<Reply, CallError>,
         owed: Owed<Node>,
     ) {
@@ -181,7 +182,7 @@ impl Proceed<Node> for Returned {
 
     fn answer(
         self: Box<Self>,
-        silo: &'static Node,
+        silo: &Held<Node>,
         outcome: Result<Reply, CallError>,
         owed: Owed<Node>,
         answer: ReceiptSender<Node>,
@@ -190,18 +191,18 @@ impl Proceed<Node> for Returned {
         Replying::offer(&answer, silo, framed, owed, respond::<Node>);
     }
 
-    fn continuation(&self, _: &'static Node) -> Option<Continuation<Vec<u8>>> {
+    fn continuation(&self, _: &Held<Node>) -> Option<Continuation<Vec<u8>>> {
         None
     }
 }
 
 struct World<'a> {
-    silo: &'static Node,
+    silo: &'a Held<Node>,
     aside: &'a mut Aside,
     receipt: Option<Sink<Node>>,
     /// Where the grain's reply goes.
     sink: Option<Sink<Node>>,
-    link: Link,
+    link: Link<'a>,
     released: Released<Node>,
     place: Place,
     well: bool,
@@ -219,7 +220,7 @@ struct World<'a> {
 }
 
 impl<'a> World<'a> {
-    fn new(silo: &'static Node, aside: &'a mut Aside) -> Self {
+    fn new(silo: &'a Held<Node>, aside: &'a mut Aside) -> Self {
         while Wires::try_recv(aside).is_some() {}
         let (sender, words) = Wires::channel(WORDS_AND_REPLY);
         let (held, released) = Wires::channel(Capacity::ONE);
@@ -563,7 +564,7 @@ impl<'a> World<'a> {
 /// what is left once all went on. From a state `seen` before, an order goes on
 /// as from there.
 fn explore(
-    silo: &'static Node,
+    silo: &Held<Node>,
     aside: &mut Aside,
     seen: &mut HashMap<String, u64>,
     events: &mut Vec<Event>,
@@ -596,7 +597,7 @@ fn explore(
 fn a_reply_leaves_once_or_drains_hear_that_it_was_lost() {
     let (silo, mut aside) = node_with_aside(NOW);
     let mut seen = HashMap::new();
-    let orders = explore(silo, &mut aside, &mut seen, &mut Vec::new());
+    let orders = explore(&Held::of(silo), &mut aside, &mut seen, &mut Vec::new());
     let orders = orders.unwrap_or_else(|wrong| panic!("{wrong}"));
     std::eprintln!("{orders} orders through {} states", seen.len());
 }
@@ -615,7 +616,8 @@ fn a_reply_leaves_once_or_drains_hear_that_it_was_lost() {
 ])]
 fn a_reply_handed_back_leaves_once_in_a_frame(#[case] events: &[Event]) {
     let (silo, mut aside) = node_with_aside(NOW);
-    let mut world = World::new(silo, &mut aside);
+    let silo = Held::of(silo);
+    let mut world = World::new(&silo, &mut aside);
     for event in events {
         world.step(*event);
     }
@@ -648,7 +650,8 @@ fn a_call_gives_its_turn_back_before_its_reply_has_room() {
     let mut call = frame(Kind::Call(CALL));
     call.header.leave = Some(Duration::from_secs(1));
     let reply = frame(Kind::Reply(CALL));
-    let mut settling = Box::pin(Client::new(silo).settle_answered_local(PEER, call, reply));
+    let client = &Client::new(silo);
+    let mut settling = Box::pin(client.settle_answered_local(PEER, call, reply));
     let mut cx = Context::from_waker(Waker::noop());
     assert_eq!(settling.as_mut().poll(&mut cx), Poll::Pending);
     let own = CallId {

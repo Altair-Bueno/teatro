@@ -44,6 +44,7 @@ use crate::delivery::turn::Lent;
 use crate::delivery::turn::Turn;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Sink;
@@ -132,7 +133,7 @@ impl<F> Delivery<F> {
     /// it. A one-way message without an id gets one, and keeps the
     /// instant at which it is given up while it waits for its grain.
     pub(crate) async fn hand<S>(
-        silo: &'static S,
+        silo: &Held<S>,
         peer: PeerOf<S>,
         mut frame: Frame<BufferOf<S>, PeerOf<S>>,
         until: Duration,
@@ -145,7 +146,7 @@ impl<F> Delivery<F> {
     {
         let stamped = silo.binding().now();
         let ends = ends.unwrap_or_else(|| stamped.saturating_add(silo.config().response_timeout));
-        let rider = boards(silo, &frame).filter(|_| turn.is_none());
+        let rider = boards::<S>(silo, &frame).filter(|_| turn.is_none());
         let place = match rider {
             None => None,
             Some(rider @ (Rider::Outcome | Rider::SentOn)) => {
@@ -186,7 +187,7 @@ impl<F> Delivery<F> {
     /// [`hand`](Self::hand), for a frame that holds a place, if it boards, and whose
     /// header says what was left of its times at `stamped`, on any [`Way`].
     async fn depart<S, W>(
-        silo: &'static S,
+        silo: &Held<S>,
         way: W,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         stamped: Duration,
@@ -300,7 +301,7 @@ impl<S: Silo> Terms<S> {
     }
 
     /// Those of a message sent now that no caller awaits.
-    pub(super) fn one_way(silo: &S, deadline: Option<Duration>) -> Self {
+    pub(super) fn one_way(silo: &Held<S>, deadline: Option<Duration>) -> Self {
         Self {
             deadline,
             ends: None,
@@ -342,7 +343,7 @@ impl<F> Delivery<F> {
     /// message for a place if it has no turn. A call registers where
     /// its reply goes before its frame leaves.
     pub(super) async fn transmit<S, J, M, W>(
-        silo: &'static S,
+        silo: &Held<S>,
         way: W,
         key: J::Key,
         msg: M,
@@ -390,7 +391,7 @@ impl<F> Delivery<F> {
         reason = "every argument is part of the message and none belongs with another"
     )]
     pub(super) async fn transmit_encoded<S, W>(
-        silo: &'static S,
+        silo: &Held<S>,
         way: W,
         (interface, version, message): (Fingerprint, u16, Fingerprint),
         mut key: BufferOf<S>,
@@ -404,7 +405,7 @@ impl<F> Delivery<F> {
         W: Way<S>,
         F: Crosses<S> + Carries<Envelope<W::Link, S>, ChannelsOf<S>>,
     {
-        let continuation = match (sink.continues(), sink.continuation()) {
+        let continuation = match (sink.continues(), sink.continuation(silo)) {
             (false, _) => None,
             (true, Some(continuation)) => Some(continuation),
             (true, None) => return Offered::Failed((), sink, Loss::Undecodable),
@@ -470,7 +471,7 @@ impl<F> Delivery<F> {
                 waits: ends.map(|ends| ends.saturating_sub(now)),
                 leave: turn.as_ref().map(|turn| turn.ends.saturating_sub(now)),
                 hops: 0,
-                trace: crate::cluster::sender(silo),
+                trace: crate::cluster::sender::<S>(silo),
             },
             key,
             payload,

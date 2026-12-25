@@ -58,6 +58,8 @@ use crate::flavor::MakesOn;
 use crate::flavor::Reaches;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Ask;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
@@ -151,7 +153,7 @@ impl<S: Silo> Retiring<S> {
 /// fenced, and once the fence's deadline passed, comes
 /// [`Next::Fenced`].
 async fn next_request<I, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     inbox: &mut Inbox<I, S, Mail<I, S>>,
     closed: &mut bool,
     flush_at: Option<Duration>,
@@ -163,7 +165,7 @@ where
     S: Route<I>,
 {
     loop {
-        let idle = Route::<I>::host(silo).idle().filter(|_| !*closed);
+        let idle = <S as Route<I>>::host(silo).idle().filter(|_| !*closed);
         let flush_in = flush_at.map(|at| at.saturating_sub(silo.binding().now()));
         let (wait, flushing) = match (flush_in, idle) {
             (Some(flush), Some(idle)) if idle < flush => (Some(idle), false),
@@ -209,19 +211,19 @@ where
 type Asked<G, S> = Envelope<Of<G>, S, Mail<Of<G>, S>>;
 
 /// One that did not run yet, and is refused when it is dropped.
-type Waiting<G, S> = Unrun<Of<G>, S, Mail<Of<G>, S>>;
+type Unserved<'a, G, S> = Unrun<'a, Of<G>, S, Mail<Of<G>, S>>;
 
 /// What the task of an activation works on, in one place that its steps
 /// borrow.
-struct Live<F, G: Grain, S: Route<Of<G>>> {
-    silo: &'static S,
+struct Live<'a, F, G: Grain, S: Route<Of<G>>> {
+    silo: &'a Held<S>,
     /// The grain and its tag, once loaded: `None` again when a store refused
     /// it, and the activation must end.
     kept: Option<(G, Option<ETag>)>,
     /// What the grain asked to handle before any other request.
     first: Option<Asked<G, S>>,
     /// The write that ended a batch of reads.
-    held: Option<Waiting<G, S>>,
+    held: Option<Unserved<'a, G, S>>,
     unread: Unread<Of<G>, S, Mail<Of<G>, S>>,
     /// Whether its inbox takes no more.
     closed: bool,
@@ -230,10 +232,12 @@ struct Live<F, G: Grain, S: Route<Of<G>>> {
     served: bool,
     retiring: Retiring<S>,
     fence: Fencing<S>,
+    /// The context of its turns.
+    cx: Option<Cx<S, Of<G>>>,
     flavor: PhantomData<F>,
 }
 
-impl<F, G, S> Live<F, G, S>
+impl<F, G, S> Live<'_, F, G, S>
 where
     F: Runs<G, S, Mailbox = Mail<Of<G>, S>> + Reaches<StoreApi<G>, S, Mail<StoreApi<G>, S>>,
     G: Virtual,
@@ -295,7 +299,7 @@ where
                 });
                 let attempting = StoredTurns::<F, G, S>::attempt_turn(
                     silo,
-                    id,
+                    &mut self.cx,
                     kept,
                     &mut self.unsaved,
                     ending,
@@ -320,6 +324,7 @@ where
                 };
                 let write = Turns::<F, G, S>::read_batch::<Mail<Of<G>, S>, _>(
                     silo,
+                    &mut self.cx,
                     grain,
                     ((), envelope),
                     &mut source,
@@ -328,15 +333,13 @@ where
                 self.held = write.map(|((), envelope)| Unrun::new(silo, envelope));
                 continue;
             }
-            let Some((grain, tag)) = self.kept.take() else {
-                break;
-            };
+            let Some(kept) = self.kept.take() else { break };
             let turn = in_span(silo, envelope, |envelope| {
                 StoredTurns::<F, G, S>::write_turn(
                     silo,
+                    &mut self.cx,
                     id,
-                    grain,
-                    tag,
+                    kept,
                     &mut self.unsaved,
                     &mut self.fence,
                     envelope,
@@ -362,10 +365,10 @@ where
 
 /// The task of one activation of a virtual grain `G`.
 struct Activation<G: Grain, S: Route<Of<G>>> {
-    silo: &'static S,
     key: Key<G>,
-    inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
+    unread: Unread<Of<G>, S, Mail<Of<G>, S>>,
     lineage: Lineage<S>,
+    silo: Waiting<S>,
 }
 
 impl<F, G, S> Job<F> for Activation<G, S>
@@ -383,10 +386,10 @@ where
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            silo,
             key,
-            inbox,
+            unread,
             lineage,
+            silo,
         } = self;
         let Lineage {
             after,
@@ -395,24 +398,27 @@ where
             stop,
             fence,
         } = lineage;
-        let mut live = Live::<F, G, S> {
-            silo,
-            kept: None,
-            first: None,
-            held: None,
-            unread: Unread::new(silo, inbox),
-            closed: false,
-            unsaved: Unsaved::default(),
-            served: false,
-            retiring: Retiring {
-                stop,
-                listening: true,
-                held: None,
-            },
-            fence: Fencing::new(fence),
-            flavor: PhantomData,
-        };
         fatal(Of::<G>::NAME, async move {
+            let Some(silo) = silo.hold() else { return };
+            let silo = &silo;
+            let mut live = Live::<F, G, S> {
+                silo,
+                kept: None,
+                first: None,
+                held: None,
+                unread,
+                closed: false,
+                unsaved: Unsaved::default(),
+                served: false,
+                retiring: Retiring {
+                    stop,
+                    listening: true,
+                    held: None,
+                },
+                fence: Fencing::new(fence),
+                cx: None,
+                flavor: PhantomData,
+            };
             follow::<S>(after).await;
             let id = GrainId::<Of<G>>::new(key.clone());
             live.kept = Storage::<F, G, S>::load(silo, &id).await;
@@ -460,16 +466,16 @@ pub struct VirtualJob<G: Grain, S: Route<Of<G>>>(#[derive_where(skip)] Activatio
 
 impl<G: Grain, S: Route<Of<G>>> VirtualJob<G, S> {
     pub(crate) fn new(
-        silo: &'static S,
+        silo: &Held<S>,
         key: Key<G>,
         inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
         lineage: Lineage<S>,
     ) -> Self {
         Self(Activation {
-            silo,
             key,
-            inbox,
+            unread: Unread::new(silo, inbox),
             lineage,
+            silo: silo.waiting(),
         })
     }
 
@@ -547,13 +553,13 @@ where
 /// Refuse to start a silo that sends to `G` through a persistent channel when
 /// `G` keeps nothing of what it settled.
 fn settles<G, S>(
-    silo: &'static S,
+    silo: &Held<S>,
 ) -> Result<Option<crate::channel::Routed<S>>, crate::host::NotStarted>
 where
     G: Virtual,
     S: Route<Of<G>>,
 {
-    let routed = Route::<Of<G>>::channel(silo).is_some();
+    let routed = <S as Route<Of<G>>>::channel(silo).is_some();
     if routed && fatal_call(Of::<G>::NAME, || G::default().settled().is_none()) {
         return Err(crate::host::NotStarted::Unsettled {
             interface: Of::<G>::NAME,
@@ -625,7 +631,10 @@ where
 {
     boot.route(settles::<G, S>);
     let host = activated::<F, Of<G>, S>(boot, activate, Mode::PerKey, &config);
-    boot.on_retire(|silo, until, last| Box::pin(Ending::<F, Of<G>, S>::drain(silo, until, last)));
+    boot.on_retire(|silo, until, last| {
+        let silo = silo.clone();
+        Box::pin(async move { Ending::<F, Of<G>, S>::drain(&silo, until, last).await })
+    });
     host
 }
 

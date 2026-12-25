@@ -934,7 +934,7 @@ where
     boot.on_drain(move |silo| {
         let drained: Vec<_> = reports
             .iter()
-            .map(|(key, reports)| drain::<S, B>(silo, *key, reports, config.plug_timeout))
+            .map(|(key, reports)| drain::<S, B>(silo.leaked(), *key, reports, config.plug_timeout))
             .collect();
         async move {
             join_all(drained).await;
@@ -1040,7 +1040,7 @@ pub(crate) async fn within<S: Silo, F: Future>(
 /// The turns of a shard, on silo `S`.
 struct Turn<'a, S: Border<B>, B: 'static> {
     shard: &'a mut Sessions<S, B>,
-    silo: &'static S,
+    cx: &'a Cx<S, SessionsApi<ChannelsOf<S>, B>>,
     key: u16,
     now: Duration,
 }
@@ -1053,7 +1053,7 @@ where
     <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
 {
     fn spawn(&self, task: SendTask) -> bool {
-        self.silo.binding().spawn(task).is_ok()
+        self.cx.silo().binding().spawn(task).is_ok()
     }
 
     /// Spawn `asking`, which asks a plug and reports the answer, until the
@@ -1077,7 +1077,7 @@ where
 
     fn reporter(&self) -> Reporter<S, B> {
         Reporter {
-            silo: self.silo,
+            silo: self.cx.share_silo(),
             shard: GrainId::new(self.key),
             reports: self.shard.reports.clone(),
         }
@@ -1307,7 +1307,7 @@ where
         credentials: Credentials,
     ) -> Option<(u64, <ChannelsOf<S> as Channels>::Sender<Infallible>)> {
         let ticket = self.shard.mint();
-        let (silo, reporter, session) = (self.silo, self.reporter(), session.clone());
+        let (silo, reporter, session) = (self.cx.share_silo(), self.reporter(), session.clone());
         let timeout = self.shard.config.plug_timeout;
         let max = self.shard.config.max_identity_len;
         let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
@@ -1709,7 +1709,7 @@ where
         ticket: u64,
         question: Decide,
     ) {
-        let (silo, reporter) = (self.silo, self.reporter());
+        let (silo, reporter) = (self.cx.share_silo(), self.reporter());
         let config = self.shard.config;
         let timeout = if question.context.interactive {
             config.person_timeout
@@ -1802,7 +1802,7 @@ where
             call,
             answer,
         }));
-        let (silo, exports) = (self.silo, Arc::clone(&self.shard.exports));
+        let (silo, exports) = (self.cx.share_silo(), Arc::clone(&self.shard.exports));
         let _refused_task_settles = self.spawn(Box::pin(async move {
             // Not in the shard's turn: a codec that panics there would end
             // the process.
@@ -1845,12 +1845,11 @@ macro_rules! handle {
                     $msg: $message$(<$k<S>>)?,
                     cx: &mut Cx<S, SessionsApi<ChannelsOf<S>, B>>,
                 ) -> impl Future<Output = Result<(), Infallible>> {
-                    let silo = cx.silo();
                     let mut $turn = Turn {
                         shard: self,
-                        silo,
+                        cx,
                         key: *cx.id().key(),
-                        now: silo.binding().now(),
+                        now: cx.silo().binding().now(),
                     };
                     $turn.absorb();
                     $body

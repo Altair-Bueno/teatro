@@ -67,6 +67,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+use crate::handle::Held;
 use crate::host::Continue;
 use crate::host::Implemented;
 use crate::host::Mail;
@@ -145,8 +146,8 @@ where
         timing: Timing,
         request: Request<Q>,
     ) -> Result<(), NotArmed> {
-        let silo = cx.silo();
-        let outlives_silo = Route::<Api<I, Q>>::host(silo).store_outlives_silo();
+        let silo = cx.held();
+        let outlives_silo = <S as Route<Api<I, Q>>>::host(silo).store_outlives_silo();
         let Some(now) = table_now::<S, I, Q>(silo) else {
             undated::<I>();
             cx.persist(Persistence::Skip);
@@ -183,7 +184,7 @@ where
 
     /// Send a firing to the grain `key`, its outcome coming back to the
     /// grain's reminder grain as [`Fired`]; `false` when it did not leave.
-    async fn send(silo: &'static S, key: &I::Key, sending: Sending<Implemented<I, S>>) -> bool {
+    async fn send(silo: &Held<S>, key: &I::Key, sending: Sending<Implemented<I, S>>) -> bool {
         let Sending {
             firing,
             request,
@@ -198,7 +199,7 @@ where
 
     /// Tell the silo of the one-shot reminder `reminder` of the grain `key`,
     /// given up: as refused only if none of its firings can have run.
-    fn give_up(silo: &'static S, key: &I::Key, reminder: Entry<Q>) {
+    fn give_up(silo: &Held<S>, key: &I::Key, reminder: Entry<Q>) {
         let message = match reminder.request {
             Request::Typed(request) => {
                 let mail = Implemented::<I, S>::from(request);
@@ -252,7 +253,7 @@ where
             payload,
         } = arm;
         let request = Request::Encoded(Fingerprint::from(message), payload);
-        if request.of::<S, I>(cx.silo()).is_none() {
+        if request.of::<S, I>(cx.held()).is_none() {
             cx.persist(Persistence::Skip);
             return Ok(Err(NotArmed));
         }
@@ -267,7 +268,7 @@ where
     ) -> Result<(), NoReply> {
         let removed = reminders.table.remove(name).is_some();
         let key = cx.id().key().clone();
-        let _kept_for_its_deadline = reminders.tell_clock::<F, S>(cx.silo(), &key).await;
+        let _kept_for_its_deadline = reminders.tell_clock::<F, S>(cx.held(), &key).await;
         cx.persist(reminders.persistence(removed.into()));
         Ok(())
     }
@@ -276,7 +277,7 @@ where
         reminders: &mut Reminders<I, Q>,
         cx: &mut Cx<S, Api<I, Q>>,
     ) -> Result<(), NoReply> {
-        let silo = cx.silo();
+        let silo = cx.held();
         let key = cx.id().key().clone();
         let clock = silo.binding().now();
         let Some(now) = table_now::<S, I, Q>(silo) else {
@@ -288,7 +289,7 @@ where
             undated::<I>();
             return Err(NoReply);
         };
-        let outlives_silo = Route::<Api<I, Q>>::host(silo).store_outlives_silo();
+        let outlives_silo = <S as Route<Api<I, Q>>>::host(silo).store_outlives_silo();
         let Fire {
             firings,
             given_up,
@@ -327,9 +328,9 @@ where
         fired: Fired,
         cx: &mut Cx<S, Api<I, Q>>,
     ) -> Result<(), NoReply> {
-        let change = reminders.fired(fired, table_now::<S, I, Q>(cx.silo()));
+        let change = reminders.fired(fired, table_now::<S, I, Q>(cx.held()));
         let key = cx.id().key().clone();
-        let _kept_for_its_deadline = reminders.tell_clock::<F, S>(cx.silo(), &key).await;
+        let _kept_for_its_deadline = reminders.tell_clock::<F, S>(cx.held(), &key).await;
         cx.persist(reminders.persistence(change));
         Ok(())
     }

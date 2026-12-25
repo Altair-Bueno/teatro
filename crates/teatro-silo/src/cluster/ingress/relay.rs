@@ -63,6 +63,8 @@ use crate::flavor::Job;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -147,7 +149,7 @@ pub(super) fn answer_frame<S: Silo>(
 /// [`fenced_retry`](crate::ClusterConfig::fenced_retry) at
 /// least; why the frame is given up when `deadline` came first.
 pub(super) async fn rest<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     attempt: Attempt,
     deadline: Option<Duration>,
 ) -> Result<(), Loss> {
@@ -165,10 +167,10 @@ pub(super) async fn rest<S: Silo>(
 /// What hands `frame` to the link to `peer`, or to the silo's own ingress when
 /// `peer` is this silo, telling `receipt` whether that took it.
 pub(super) struct Sending<S: Silo> {
-    silo: &'static S,
     peer: PeerOf<S>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     receipt: Sink<S>,
+    silo: Waiting<S>,
 }
 
 impl<F: Admits<S>, S: Silo> Job<F> for Sending<S> {
@@ -176,12 +178,13 @@ impl<F: Admits<S>, S: Silo> Job<F> for Sending<S> {
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            silo,
             peer,
             frame,
             receipt,
+            silo,
         } = self;
         async move {
+            let Some(silo) = &silo.hold() else { return };
             if silo.network().is_some_and(|network| network.me == peer) {
                 let _ingress_has_it = Delivery::<F>::reroute(silo, frame, receipt).await;
                 return;
@@ -197,7 +200,6 @@ impl<F: Admits<S>, S: Silo> Job<F> for Sending<S> {
 
 /// What [sends on](Relay::relayed) `frame`.
 pub(super) struct Relaying<S: Silo> {
-    silo: &'static S,
     from: PeerOf<S>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     receipt: Sink<S>,
@@ -205,6 +207,7 @@ pub(super) struct Relaying<S: Silo> {
     learns: Option<Relocate<S>>,
     times: Times,
     held: Hold<S>,
+    silo: Waiting<S>,
 }
 
 impl<F: Joins<S>, S: Silo> Job<F> for Relaying<S> {
@@ -212,7 +215,6 @@ impl<F: Joins<S>, S: Silo> Job<F> for Relaying<S> {
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            silo,
             from,
             frame,
             receipt,
@@ -220,9 +222,13 @@ impl<F: Joins<S>, S: Silo> Job<F> for Relaying<S> {
             learns,
             times,
             held,
+            silo,
         } = self;
         let going = (attempt, times, learns);
-        Relay::<F, S>::relayed(silo, from, frame, receipt, going, held)
+        async move {
+            let Some(silo) = &silo.hold() else { return };
+            Relay::<F, S>::relayed(silo, from, frame, receipt, going, held).await;
+        }
     }
 }
 
@@ -261,7 +267,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// they say. What is offered comes with its `turn`, which is left
     /// there when it did not leave.
     async fn transmit(
-        silo: &'static S,
+        silo: &Held<S>,
         peer: PeerOf<S>,
         mut frame: Frame<BufferOf<S>, PeerOf<S>>,
         times: Times,
@@ -269,7 +275,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     ) -> Handed {
         let now = silo.binding().now();
         times.stamp(now, &mut frame.header);
-        let until = delivery::until(silo, times.waits_until());
+        let until = delivery::until::<S>(silo, times.waits_until());
         let confirmed_by = confirmed_by(now, times.gives_up, times.ends);
         Delivery::<F>::hand(silo, peer, frame, until, confirmed_by, turn).await
     }
@@ -278,7 +284,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// hold the grain `at`; when its link never confirmed taking the
     /// frame, the silo forgets that.
     pub(super) async fn transmit_to<I>(
-        silo: &'static S,
+        silo: &Held<S>,
         (holder, at): (PeerOf<S>, I::Key),
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         times: Times,
@@ -302,7 +308,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// without leave to wait. Fails with why it did not go when `holder`, known
     /// to hold the grain `at`, did not take it.
     pub(super) async fn forward<I>(
-        silo: &'static S,
+        silo: &Held<S>,
         origin: PeerOf<S>,
         (holder, at): (PeerOf<S>, I::Key),
         mut frame: Frame<BufferOf<S>, PeerOf<S>>,
@@ -352,16 +358,16 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// ingress when `peer` is this silo, telling `receipt` whether that took
     /// it.
     pub(super) fn send_frame(
-        silo: &'static S,
+        silo: &Held<S>,
         peer: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
     ) -> F::Boxed<()> {
         F::task(Sending {
-            silo,
             peer,
             frame,
             receipt,
+            silo: silo.waiting(),
         })
     }
 
@@ -369,7 +375,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// however long the task waits for room before it runs. When this silo
     /// retries it, `learns` hears where the directory says its grain is.
     pub(super) fn relay(
-        silo: &'static S,
+        silo: &Held<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
@@ -382,7 +388,6 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         let origin = frame.peer.as_ref().unwrap_or(&from);
         let times = attempt.times(silo, &frame.header, origin);
         F::task(Relaying {
-            silo,
             from,
             frame,
             receipt,
@@ -390,6 +395,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
             learns,
             times,
             held,
+            silo: silo.waiting(),
         })
     }
 
@@ -413,7 +419,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         ),
     ))]
     async fn relayed(
-        silo: &'static S,
+        silo: &Held<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
@@ -485,7 +491,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// tells whoever waits, or else this silo [does](Self::abandon). What was
     /// offered gives its turn back.
     pub(super) async fn overdue(
-        silo: &'static S,
+        silo: &Held<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         (attempt, times): (Attempt, Times),
@@ -518,7 +524,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// `continuation` names, that no reply comes and whether the call may
     /// have run, which drains wait for through `held`.
     async fn abandon(
-        silo: &'static S,
+        silo: &Held<S>,
         header: Header,
         origin: PeerOf<S>,
         continuation: Option<Continuation<BufferOf<S>>>,
@@ -553,7 +559,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// the directory's answer.
     /// A retried frame waits first, as its attempt says.
     async fn relay_to(
-        silo: &'static S,
+        silo: &Held<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         (attempt, times, learns): (Attempt, Times, Option<Relocate<S>>),
@@ -563,7 +569,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
             return relayed.map_err(|(loss, _)| loss);
         }
         rest(silo, attempt, times.leaves_by()).await?;
-        let until = delivery::until(silo, times.leaves_by());
+        let until = delivery::until::<S>(silo, times.leaves_by());
         let mut kept = attempt.held_back();
         loop {
             let relayed = Self::relay_once(
@@ -600,7 +606,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// why it did not leave, and whether it is worth trying again later:
     /// then the `turn` of what is offered is still there.
     async fn relay_once(
-        silo: &'static S,
+        silo: &Held<S>,
         from: PeerOf<S>,
         mut frame: Frame<BufferOf<S>, PeerOf<S>>,
         times: Times,
@@ -692,7 +698,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// that takes nothing any more, as the silo stopped, keeps nothing either:
     /// then it is [lost](lose_returned).
     pub(super) async fn keep_again(
-        silo: &'static S,
+        silo: &Held<S>,
         mut retry: Retry<BufferOf<S>, PeerOf<S>>,
         times: Times,
         held: Hold<S>,

@@ -54,7 +54,7 @@ use crate::channel::settle;
 use crate::cluster::Awaits;
 use crate::cluster::Sends;
 use crate::config::ReplayConfig;
-use crate::context::Awaiting;
+use crate::context::Called;
 use crate::context::downcast;
 use crate::crash::fatal;
 use crate::delivery::Delivery;
@@ -69,6 +69,8 @@ use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::flavor::SharedSilo;
 use crate::flavor::Spawns;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -86,7 +88,7 @@ use crate::spawner::Refused;
 /// Hands an attempt to the grain with the encoded key given, from a task of
 /// its own, which answers with a [`Progress`](teatro::system::Progress) or
 /// drops its end; `false` when the spawner had no room for the task.
-pub(crate) type Carry<S> = fn(&'static S, Vec<u8>, Attempt<Vec<u8>>, ReplySender<S>) -> bool;
+pub(crate) type Carry<S> = fn(&Held<S>, Vec<u8>, Attempt<Vec<u8>>, ReplySender<S>) -> bool;
 
 /// An interface whose one-way messages a silo sends through its channel.
 pub(crate) struct Routed<S: Silo> {
@@ -99,10 +101,10 @@ pub(crate) struct Routed<S: Silo> {
 /// How a host has the attempts of its interface reach their grains, asked as
 /// the silo starts: `None` when the silo sends to them without a channel, or
 /// when another host of the interface tells.
-pub(crate) type Routing<S> = fn(&'static S) -> Result<Option<Routed<S>>, NotStarted>;
+pub(crate) type Routing<S> = fn(&Held<S>) -> Result<Option<Routed<S>>, NotStarted>;
 
 /// Wait until `at`, or for ever.
-async fn sleep_until<S: Silo>(silo: &'static S, at: Option<Duration>) {
+async fn sleep_until<S: Silo>(silo: &Held<S>, at: Option<Duration>) {
     match at {
         Some(at) => silo.binding().sleep_until(at).await,
         None => pending().await,
@@ -120,7 +122,7 @@ type Placing<F> = <F as Flavor>::Boxed<Result<Working<F>, Heard>>;
 trait Asks<S: Route<LogApi>>: Flavor {
     /// Ask the log for `msg`, and tell `hear` its answer.
     fn ask<M>(
-        silo: &'static S,
+        silo: &Held<S>,
         msg: M,
         hear: impl FnOnce(Option<M::Reply>) -> Heard + Send + 'static,
     ) -> Placing<Self>
@@ -132,7 +134,7 @@ trait Asks<S: Route<LogApi>>: Flavor {
 
 impl<S: Route<LogApi>> Asks<S> for Local {
     fn ask<M>(
-        silo: &'static S,
+        silo: &Held<S>,
         msg: M,
         hear: impl FnOnce(Option<M::Reply>) -> Heard + Send + 'static,
     ) -> Placing<Self>
@@ -141,16 +143,20 @@ impl<S: Route<LogApi>> Asks<S> for Local {
             + GrainInterface<Key = (), Placement: Sends<S, LogApi, M> + Awaits<S, LogApi, M>>,
         M: Message<Reply: Send> + Send,
     {
+        let kept = silo.waiting();
         Box::pin(async move {
-            let asked = asked::<Self, S, M, _>(silo, msg, hear).await;
-            asked.map(|(answer, hear)| -> Working<Self> { Box::pin(answering(answer, hear)) })
+            let Some(silo) = kept.hold() else {
+                return Err(hear(None));
+            };
+            let asked = asked::<Self, S, M, _>(&silo, msg, hear).await;
+            asked.map(|(answer, hear)| -> Working<Self> { Box::pin(answering(kept, answer, hear)) })
         })
     }
 }
 
 impl<S: SharedRoute<LogApi>> Asks<S> for Shared {
     fn ask<M>(
-        silo: &'static S,
+        silo: &Held<S>,
         msg: M,
         hear: impl FnOnce(Option<M::Reply>) -> Heard + Send + 'static,
     ) -> Placing<Self>
@@ -159,9 +165,13 @@ impl<S: SharedRoute<LogApi>> Asks<S> for Shared {
             + GrainInterface<Key = (), Placement: Sends<S, LogApi, M> + Awaits<S, LogApi, M>>,
         M: Message<Reply: Send> + Send,
     {
+        let kept = silo.waiting();
         Box::pin(async move {
-            let asked = asked::<Self, S, M, _>(silo, msg, hear).await;
-            asked.map(|(answer, hear)| -> Working<Self> { Box::pin(answering(answer, hear)) })
+            let Some(silo) = kept.hold() else {
+                return Err(hear(None));
+            };
+            let asked = asked::<Self, S, M, _>(&silo, msg, hear).await;
+            asked.map(|(answer, hear)| -> Working<Self> { Box::pin(answering(kept, answer, hear)) })
         })
     }
 }
@@ -169,10 +179,10 @@ impl<S: SharedRoute<LogApi>> Asks<S> for Shared {
 /// Hand `msg` to the log: what answers it, with `hear` to tell, or what `hear`
 /// makes of no answer for a request the log never took.
 async fn asked<F, S, M, H>(
-    silo: &'static S,
+    silo: &Held<S>,
     msg: M,
     hear: H,
-) -> Result<(Awaiting<S, M::Reply>, H), Heard>
+) -> Result<(Called<S, M::Reply>, H), Heard>
 where
     F: Reaches<LogApi, S, Mail<LogApi, S>> + Crosses<S>,
     S: Route<LogApi>,
@@ -189,10 +199,14 @@ where
 
 /// Tell `hear` the answer of the log.
 async fn answering<S: Silo, R: Send + 'static>(
-    answer: Awaiting<S, R>,
+    silo: Waiting<S>,
+    answer: Called<S, R>,
     hear: impl FnOnce(Option<R>) -> Heard,
 ) -> Heard {
-    hear(answer.reply().await.ok())
+    let Some(silo) = silo.hold() else {
+        return hear(None);
+    };
+    hear(answer.reply(&silo).await.ok())
 }
 
 /// What an attempt that was not handed to a grain came to.
@@ -208,11 +222,11 @@ impl<F> Job<F> for Known {
 
 /// What the grain made of an attempt, once it says, or once `timeout` passed.
 struct Awaited<S: Silo> {
-    silo: &'static S,
     ticket: Ticket,
     sent: Vec<(u64, Fingerprint)>,
     answered: ReplyReceiver<S>,
     timeout: Duration,
+    silo: Waiting<S>,
 }
 
 impl<F, S: Silo> Job<F> for Awaited<S> {
@@ -220,14 +234,17 @@ impl<F, S: Silo> Job<F> for Awaited<S> {
 
     fn run(self) -> impl Future<Output = Heard> + 'static {
         let Self {
-            silo,
             ticket,
             sent,
             mut answered,
             timeout,
+            silo,
         } = self;
         async move {
-            let answer = recv_within::<S, _>(silo, &mut answered, timeout).await;
+            let Some(silo) = silo.hold() else {
+                return Heard::Attempted(ticket, sent, None);
+            };
+            let answer = recv_within::<S, _>(&silo, &mut answered, timeout).await;
             let progress = answer.and_then(Result::ok);
             let progress = progress.and_then(|it| downcast::<Progress>(it).ok());
             Heard::Attempted(ticket, sent, progress)
@@ -249,7 +266,6 @@ impl<S: SharedSilo> Makes<Awaited<S>, Heard> for Shared {
 
 /// What the runner has under way.
 struct Work<F: Flavor, S: Silo> {
-    silo: &'static S,
     routed: Vec<Routed<S>>,
     /// The requests the log did not get yet, oldest first. Only the first is
     /// on its way into the log's mailbox, so the log hears them in the order
@@ -258,6 +274,7 @@ struct Work<F: Flavor, S: Silo> {
     unsent: VecDeque<Placing<F>>,
     /// What waits for an answer.
     working: FuturesUnordered<Working<F>>,
+    silo: Held<S>,
 }
 
 impl<F, S> Work<F, S>
@@ -265,17 +282,17 @@ where
     S: Route<LogApi>,
     F: Asks<S> + Makes<Known, Heard> + Makes<Awaited<S>, Heard>,
 {
-    fn new(silo: &'static S, routed: Vec<Routed<S>>) -> Self {
+    fn new(silo: Held<S>, routed: Vec<Routed<S>>) -> Self {
         Self {
-            silo,
             routed,
             unsent: VecDeque::new(),
             working: FuturesUnordered::new(),
+            silo,
         }
     }
 
     fn attempt(&self, ticket: Ticket, attempt: Attempt<Vec<u8>>) -> Working<F> {
-        let silo = self.silo;
+        let silo = &self.silo;
         let sent = attempt
             .entries
             .iter()
@@ -294,16 +311,16 @@ where
             return F::task(Known(Heard::Attempted(ticket, sent, None)));
         }
         F::task(Awaited {
-            silo,
             ticket,
             sent,
             answered,
             timeout,
+            silo: silo.waiting(),
         })
     }
 
     fn take(&mut self, order: Order) {
-        let silo = self.silo;
+        let silo = &self.silo;
         let placing = match order {
             Order::Identify(number) => {
                 F::ask(silo, Identify, move |it| Heard::Identified(number, it))
@@ -352,10 +369,10 @@ where
 /// Does what the grain behind `channel` decides, until it is gone. `poked`
 /// tells when to ask it before anything else happened.
 struct Runner<S: Silo> {
-    silo: &'static S,
     channel: Mailbox<ChannelApi<S>, S>,
     poked: ReplyReceiver<S>,
     routed: Vec<Routed<S>>,
+    silo: Waiting<S>,
 }
 
 impl<F, S> Job<F> for Runner<S>
@@ -370,13 +387,15 @@ where
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            silo,
             channel,
             mut poked,
             routed,
+            silo,
         } = self;
         fatal("the runner of a persistent channel", async move {
-            let mut work = Work::<F, S>::new(silo, routed);
+            let Some(silo) = silo.hold() else { return };
+            let mut work = Work::<F, S>::new(silo.clone(), routed);
+            let silo = &silo;
             let mut heard = Vec::new();
             loop {
                 let (answer, mut todo) = ChannelsOf::<S>::channel(Capacity::ONE);
@@ -439,7 +458,7 @@ fn hosted<F, S>(
     boot: &mut Boot<S>,
     config: ReplayConfig,
     pinned: impl FnOnce(
-        &'static S,
+        &Held<S>,
         &'static str,
         Channel<S>,
         Backlog<ChannelApi<S>, S, <ChannelApi<S> as GrainInterface>::Request>,
@@ -454,11 +473,17 @@ where
     let channel = mailbox.clone();
     boot.on_settled({
         let channel = mailbox.clone();
-        move |silo, until| settle(silo, channel.clone(), until)
+        move |silo, until| {
+            let (silo, channel) = (silo.clone(), channel.clone());
+            async move { settle(&silo, channel, until).await }
+        }
     });
     boot.on_drained({
         let channel = mailbox.clone();
-        move |silo, _| kept(silo, channel.clone())
+        move |silo, _| {
+            let (silo, channel) = (silo.clone(), channel.clone());
+            async move { kept(&silo, channel).await }
+        }
     });
     // Drains ask the channel in turns of its own.
     let asks = boot.last_asks();
@@ -478,10 +503,10 @@ where
         let grain = Channel::new(config, seed, &routed, poke);
         let grain = pinned(silo, ChannelApi::<S>::NAME, grain, backlog);
         let runner = F::task(Runner {
-            silo,
             channel,
             poked,
             routed,
+            silo: silo.waiting(),
         });
         for started in [grain, runner] {
             F::spawn(silo.binding(), started).map_err(|_task| Refused)?;
@@ -561,6 +586,7 @@ mod tests {
     use crate::cluster::Standalone;
     use crate::config::SiloConfig;
     use crate::flavor::Local;
+    use crate::handle::Held;
     use crate::host::Drained;
     use crate::host::Envelope;
     use crate::host::Host;
@@ -629,12 +655,12 @@ mod tests {
     type Request = <LogApi as GrainInterface>::Request;
     type ChannelRequest = <ChannelApi<Probe> as GrainInterface>::Request;
 
-    fn probe(log: Host<LogApi, Probe>) -> &'static Probe {
-        Box::leak(Box::new(Probe {
+    fn probe(log: Host<LogApi, Probe>) -> Held<Probe> {
+        Held::of(Box::leak(Box::new(Probe {
             config: SiloConfig::default(),
             log,
             outbox: Host::nothing(),
-        }))
+        })))
     }
 
     /// The grain learns that the log did not answer an `Append` and then asks
@@ -713,7 +739,7 @@ mod tests {
             }
             let waker = noop_waker();
             let mut cx = Context::from_waker(&waker);
-            let mut drained = pin!(kept(silo, mailbox));
+            let mut drained = pin!(kept(&silo, mailbox));
             let drained = (0..9).find_map(|_| match drained.as_mut().poll(&mut cx) {
                 Poll::Ready(drained) => Some(drained),
                 Poll::Pending => None,

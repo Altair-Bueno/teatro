@@ -14,7 +14,6 @@ use core::task::Poll;
 use core::time::Duration;
 
 use duplicate::duplicate;
-use futures_util::TryFutureExt as _;
 use futures_util::future::Either;
 use teatro::GrainInterface;
 use teatro::Handle;
@@ -72,6 +71,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::Told;
+use crate::handle::Held;
 use crate::host::Activate;
 use crate::host::Ask;
 use crate::host::Asker;
@@ -159,7 +159,8 @@ where
     /// `asking`.
     async fn ask_to_hold(silo: &'static S, asking: Holds<S>) {
         for (stopper, done) in asking {
-            let _ended = Delivery::<F>::offer_for(silo, stopper, None, done, |done| done).await;
+            let _ended =
+                Delivery::<F>::offer_for(&Held::of(silo), stopper, None, done, |done| done).await;
         }
     }
 
@@ -183,7 +184,7 @@ where
         if !turned_away.is_empty() {
             let (asker, at) = (asker.clone(), now());
             let _activator_gone =
-                Delivery::<F>::offer_for(silo, asker, None, at, Ask::GaveUp).await;
+                Delivery::<F>::offer_for(&Held::of(silo), asker, None, at, Ask::GaveUp).await;
             drop(turned_away);
             gave_up = Some(now());
         }
@@ -194,7 +195,7 @@ where
                     continue;
                 }
                 let expendable = envelope.sink.expendable();
-                give_up::<I, S>(silo, envelope, None, Loss::Refused);
+                give_up::<I, S>(&Held::of(silo), envelope, None, Loss::Refused);
                 if !expendable {
                     gave_up = Some(now());
                 }
@@ -202,17 +203,18 @@ where
         }
         if let Some(at) = gave_up {
             let _activator_gone =
-                Delivery::<F>::offer_for(silo, asker, None, at, Ask::GaveUp).await;
+                Delivery::<F>::offer_for(&Held::of(silo), asker, None, at, Ask::GaveUp).await;
         }
     }
 
     /// Hand the activation that `activate` starts from `seed` to the silo's
     /// spawner, or `seed` back when that did not take it.
-    fn spawning(
+    async fn spawning(
         activate: Activate<I, S, F::Boxed<()>, Mail<I, S>>,
         silo: &'static S,
         seed: SeedOf<I, S>,
-    ) -> impl Future<Output = Result<(), SeedOf<I, S>>> + use<F, I, S> {
+    ) -> Result<(), SeedOf<I, S>> {
+        let silo = &Held::of(silo);
         Delivery::<F>::deliver::<SpawnerOf<F>, S, _>(silo, (), seed, None, move |key, seed| {
             let Seed {
                 key: of,
@@ -222,6 +224,7 @@ where
             } = seed;
             Envelope::internal(key, Run(activate(silo, of, inbox, lineage)).into())
         })
+        .await
         .map_err(Refusal::into_value)
     }
 
@@ -300,7 +303,7 @@ where
             Hint::Listen => Listen { interface, key }.into(),
             Hint::Cease => Cease { interface, key }.into(),
         };
-        link.try_deliver(silo, (), request, Envelope::internal)
+        link.try_deliver(&Held::of(silo), (), request, Envelope::internal)
             .is_ok()
     }
 
@@ -456,7 +459,7 @@ duplicate! {
             msg: M,
             cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
         ) -> impl Future<Output = Result<(), Infallible>> {
-            Turns::<flavor, I, S>::handle(self, cx.silo(), msg)
+            Turns::<flavor, I, S>::handle(self, cx.share_silo(), msg)
         }
     }
 }

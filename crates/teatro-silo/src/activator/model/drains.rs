@@ -39,6 +39,7 @@ use super::*;
 use crate::backlog::Backlog;
 use crate::backlog::Glance;
 use crate::backlog::look;
+use crate::handle::Held;
 use crate::host::Ask;
 use crate::host::Asker;
 
@@ -581,7 +582,8 @@ impl Overlap {
         let first = self.drains[at].first.take();
         self.drains[at].phase = Phase::Over;
         let asker = self.asker.clone();
-        let mut looking = Box::pin(look(self.silo, asker, first, began));
+        let held = Held::of(self.silo);
+        let mut looking = Box::pin(look(&held, asker, first, began));
         let drained = loop {
             if let Poll::Ready(drained) = once(looking.as_mut()) {
                 break drained;
@@ -622,7 +624,7 @@ impl Overlap {
                 drain.phase = Phase::Called;
             }
             Event::Sees(at) => {
-                let Poll::Ready(first) = once(Glance::at(self.silo, &self.asker)) else {
+                let Poll::Ready(first) = once(Glance::at(&Held::of(self.silo), &self.asker)) else {
                     unreachable!("there is room to ask");
                 };
                 let drain = &mut self.drains[at];

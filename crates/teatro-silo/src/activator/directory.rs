@@ -50,6 +50,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::Told;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
@@ -134,7 +135,7 @@ where
 {
     let (sender, answer) = ChannelsOf::<S>::channel(Capacity::ONE);
     let _answered_on_drop = Delivery::<F>::to_pinned(
-        silo,
+        &Held::of(silo),
         cluster::directory::<S>,
         (),
         (msg, Sink::awaiting(sender)),
@@ -176,7 +177,7 @@ where
             by,
         } = self;
         let reply = match by {
-            Some(by) => recv_until(silo, &mut answer, by).await,
+            Some(by) => recv_until(&Held::of(silo), &mut answer, by).await,
             None => ChannelsOf::<S>::recv(&mut answer).await,
         };
         let settlement = settle(silo, answered(reply));
@@ -188,8 +189,9 @@ where
         let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
             return;
         };
-        let until = until(silo, None);
-        let _activator_gone = Delivery::<F>::offer(silo, activator, until, settled, |settled| {
+        let held = &Held::of(silo);
+        let until = until(held, None);
+        let _activator_gone = Delivery::<F>::offer(held, activator, until, settled, |settled| {
             Envelope::internal((), settled.into())
         })
         .await;
@@ -286,9 +288,10 @@ where
     /// `task` is dropped only when the spawner or the executor is gone.
     async fn spawn_waiting(silo: &'static S, mut task: F::Boxed<()>) {
         loop {
-            let until = until(silo, None);
+            let held = &Held::of(silo);
+            let until = until(held, None);
             let spawning =
-                Delivery::<F>::deliver::<SpawnerOf<F>, S, _>(silo, (), task, None, |key, task| {
+                Delivery::<F>::deliver::<SpawnerOf<F>, S, _>(held, (), task, None, |key, task| {
                     Envelope::internal(key, Run(task).into())
                 });
             match spawning.await {
@@ -354,11 +357,15 @@ where
             key,
             number: claim,
         };
-        let _directory_gone =
-            Delivery::<F>::to_pinned(silo, cluster::directory::<S>, (), msg, None, |key, msg| {
-                Envelope::message(key, msg, Sink::nobody(), None)
-            })
-            .await;
+        let _directory_gone = Delivery::<F>::to_pinned(
+            &Held::of(silo),
+            cluster::directory::<S>,
+            (),
+            msg,
+            None,
+            |key, msg| Envelope::message(key, msg, Sink::nobody(), None),
+        )
+        .await;
     }
 
     /// Tell the directory this silo no longer holds `key`, encoded as

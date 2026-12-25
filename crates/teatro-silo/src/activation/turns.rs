@@ -23,6 +23,7 @@ use teatro::NoReply;
 use teatro::Persistence;
 use teatro::runtime::Access;
 
+use crate::activation::Key;
 use crate::activation::Of;
 use crate::activation::fence::Fenced;
 use crate::activation::fence::Source;
@@ -33,6 +34,7 @@ use crate::context::Responder;
 use crate::crash::fatal;
 use crate::delivery::refuse;
 use crate::flavor::Runs;
+use crate::handle::Held;
 use crate::host::Envelope;
 use crate::host::Reply;
 use crate::host::Sink;
@@ -52,13 +54,22 @@ where
     G: Grain,
     S: Silo,
 {
-    pub(super) async fn query(silo: &'static S, grain: &G, envelope: Turn<F, G, S>) {
+    /// The read turn of `envelope` on `grain`, in the context `cx`, or in one
+    /// of its own while another read has that.
+    pub(super) async fn query(
+        silo: &Held<S>,
+        cx: Option<&mut Option<Cx<S, Of<G>>>>,
+        grain: &G,
+        envelope: Turn<F, G, S>,
+    ) {
         let deadline = envelope.deadline();
-        let mut cx = Cx::new(silo, GrainId::new(envelope.key), deadline);
+        let mut own = None;
+        let cx = cx.unwrap_or(&mut own);
+        let cx = Cx::turn(cx, silo, GrainId::new(envelope.key), deadline);
         let mut responder = Responder::of(silo, &envelope.sink);
         let handled = fatal(
             Of::<G>::NAME,
-            F::query(grain, envelope.request, &mut cx, &mut responder),
+            F::query(grain, envelope.request, cx, &mut responder),
         )
         .await;
         #[cfg(feature = "tracing")]
@@ -77,7 +88,8 @@ where
     /// as a write turn running then does: each one's request went to the
     /// grain and cannot be handed on.
     pub(super) async fn read_batch<R, W>(
-        silo: &'static S,
+        silo: &Held<S>,
+        cx: &mut Option<Cx<S, Of<G>>>,
         grain: &G,
         (ticket, first): (W::Ticket, Turn<F, G, S>),
         source: &mut W,
@@ -90,7 +102,12 @@ where
         let lone = pin!(
             ticketed(
                 ticket,
-                in_span(silo, first, |first| Self::query(silo, grain, first))
+                in_span(silo, first, |first| Self::query(
+                    silo,
+                    Some(cx),
+                    grain,
+                    first
+                ))
             )
             .fuse()
         );
@@ -128,7 +145,7 @@ where
                         return Some((ticket, waiting.take()));
                     } else {
                         let read = in_span(silo, envelope, |envelope| {
-                            Self::query(silo, grain, envelope)
+                            Self::query(silo, None, grain, envelope)
                         });
                         running.push(ticketed(ticket, read));
                     }
@@ -144,20 +161,21 @@ where
     /// The write turn of `request` on `grain`, whose outcome is for `sink`:
     /// the future does not borrow it, and so stays smaller.
     pub(super) fn handle<'a>(
-        silo: &'static S,
+        silo: &Held<S>,
+        cx: &'a mut Option<Cx<S, Of<G>>>,
         grain: &'a mut G,
-        id: GrainId<Of<G>>,
+        key: Key<G>,
         request: F::Mailbox,
         deadline: Option<Duration>,
         sink: &Sink<S>,
     ) -> impl Future<Output = (Result<Persistence, NoReply>, Result<Reply, CallError>)> + use<'a, F, G, S>
     {
-        let mut cx = Cx::new(silo, id, deadline);
+        let cx = Cx::turn(cx, silo, GrainId::new(key), deadline);
         let mut responder = Responder::of(silo, sink);
         async move {
             let handled = fatal(
                 Of::<G>::NAME,
-                F::dispatch(grain, request, &mut cx, &mut responder),
+                F::dispatch(grain, request, cx, &mut responder),
             )
             .await;
             #[cfg(feature = "tracing")]
@@ -171,13 +189,17 @@ where
 
     /// Run the write turn of `envelope` on `grain`, which is never saved,
     /// and answer its sender; whether the handler succeeded.
-    pub(super) async fn unstored(silo: &'static S, grain: &mut G, envelope: Turn<F, G, S>) -> bool {
+    pub(super) async fn unstored(
+        silo: &Held<S>,
+        cx: &mut Option<Cx<S, Of<G>>>,
+        grain: &mut G,
+        envelope: Turn<F, G, S>,
+    ) -> bool {
         let deadline = envelope.deadline();
         let Envelope {
             key, request, sink, ..
         } = envelope;
-        let (handled, reply) =
-            Self::handle(silo, grain, GrainId::new(key), request, deadline, &sink).await;
+        let (handled, reply) = Self::handle(silo, cx, grain, key, request, deadline, &sink).await;
         sink.complete(reply);
         handled.is_ok()
     }

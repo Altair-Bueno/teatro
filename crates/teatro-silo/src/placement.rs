@@ -16,38 +16,35 @@ use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::cluster::FrameSize;
+use crate::handle::Held;
 
 /// A [`Placement`](teatro::Placement) the engine can evaluate on silo `S`
 /// for grains of interface `I`, before it activates one.
 pub trait Placed<S: Silo, I: GrainInterface> {
     /// Whether `silo` may host the grain `key`.
-    fn allows(silo: &'static S, key: &I::Key) -> bool;
+    fn allows(silo: &Held<S>, key: &I::Key) -> bool;
 
     /// Which grains of `I` `silo` advertises it may host, with keys encoded
     /// by `codec` in at most `size.limit` bytes.
-    fn eligible(
-        silo: &'static S,
-        codec: &CodecOf<S>,
-        size: FrameSize,
-    ) -> Vec<Eligible<BufferOf<S>>>;
+    fn eligible(silo: &Held<S>, codec: &CodecOf<S>, size: FrameSize) -> Vec<Eligible<BufferOf<S>>>;
 }
 
 impl<S: Silo, I: GrainInterface> Placed<S, I> for Anywhere {
-    fn allows(_: &'static S, _: &I::Key) -> bool {
+    fn allows(_: &Held<S>, _: &I::Key) -> bool {
         true
     }
 
-    fn eligible(_: &'static S, _: &CodecOf<S>, _: FrameSize) -> Vec<Eligible<BufferOf<S>>> {
+    fn eligible(_: &Held<S>, _: &CodecOf<S>, _: FrameSize) -> Vec<Eligible<BufferOf<S>>> {
         vec![Eligible::AnyKey]
     }
 }
 
 impl<S: Silo, I: GrainInterface> Placed<S, I> for Worker {
-    fn allows(_: &'static S, _: &I::Key) -> bool {
+    fn allows(_: &Held<S>, _: &I::Key) -> bool {
         true
     }
 
-    fn eligible(_: &'static S, _: &CodecOf<S>, _: FrameSize) -> Vec<Eligible<BufferOf<S>>> {
+    fn eligible(_: &Held<S>, _: &CodecOf<S>, _: FrameSize) -> Vec<Eligible<BufferOf<S>>> {
         vec![Eligible::AnyKey]
     }
 }
@@ -60,16 +57,12 @@ where
     C::Key: Hash,
     CodecOf<S>: Encode<C::Key>,
 {
-    fn allows(silo: &'static S, key: &I::Key) -> bool {
-        Route::<C>::host(silo).may_host(silo, key)
+    fn allows(silo: &Held<S>, key: &I::Key) -> bool {
+        <S as Route<C>>::host(silo).may_host(silo, key)
     }
 
-    fn eligible(
-        silo: &'static S,
-        codec: &CodecOf<S>,
-        size: FrameSize,
-    ) -> Vec<Eligible<BufferOf<S>>> {
-        Route::<C>::host(silo).eligible(silo, codec, size)
+    fn eligible(silo: &Held<S>, codec: &CodecOf<S>, size: FrameSize) -> Vec<Eligible<BufferOf<S>>> {
+        <S as Route<C>>::host(silo).eligible(silo, codec, size)
     }
 }
 
@@ -81,15 +74,11 @@ where
     J::Key: Hash,
     CodecOf<S>: Encode<J::Key>,
 {
-    fn allows(silo: &'static S, key: &I::Key) -> bool {
-        Route::<J>::host(silo).may_host(silo, key)
+    fn allows(silo: &Held<S>, key: &I::Key) -> bool {
+        <S as Route<J>>::host(silo).may_host(silo, key)
     }
 
-    fn eligible(
-        silo: &'static S,
-        codec: &CodecOf<S>,
-        size: FrameSize,
-    ) -> Vec<Eligible<BufferOf<S>>> {
-        Route::<J>::host(silo).eligible(silo, codec, size)
+    fn eligible(silo: &Held<S>, codec: &CodecOf<S>, size: FrameSize) -> Vec<Eligible<BufferOf<S>>> {
+        <S as Route<J>>::host(silo).eligible(silo, codec, size)
     }
 }

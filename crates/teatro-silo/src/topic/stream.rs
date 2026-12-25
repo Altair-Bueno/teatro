@@ -127,7 +127,7 @@ where
     Anywhere: Sends<S, StreamApi<T>, Publish<T>>,
 {
     async fn query(&self, request: Publish<T>, cx: &mut Cx<S, TopicApi<T>>) -> Result<(), NoReply> {
-        let (silo, deadline, stream) = (cx.silo(), cx.deadline(), cx.id().key().clone());
+        let (silo, deadline, stream) = (cx.held(), cx.deadline(), cx.id().key().clone());
         let sent =
             Delivery::<S::Flavor>::send::<S, StreamApi<T>, _>(silo, deadline, stream, request);
         sent.await.map_err(|_undelivered| NoReply)
@@ -157,11 +157,11 @@ where
         Enlist(subscribers): Enlist,
         cx: &mut Cx<S, StreamApi<T>>,
     ) -> Result<(), NoReply> {
-        let (silo, deadline, stream) = (cx.silo(), cx.deadline(), cx.id().key().clone());
+        let (silo, deadline, stream) = (cx.held(), cx.deadline(), cx.id().key().clone());
         let reaches = Reaches(subscribers);
         let asked =
             Delivery::<S::Flavor>::call::<S, FanoutApi<T>, _>(silo, deadline, stream, reaches);
-        if !ask(asked).await? {
+        if !ask(silo, asked).await? {
             return Err(NoReply);
         }
         self.enlist(subscribers);
@@ -194,12 +194,12 @@ where
         if self.types.is_empty() {
             return Ok(());
         }
-        let (silo, deadline, stream) = (cx.silo(), cx.deadline(), cx.id().key().clone());
+        let (silo, deadline, stream) = (cx.held(), cx.deadline(), cx.id().key().clone());
         let types = self.types.clone();
         let spread = Spread { item, types };
         let asked =
             Delivery::<S::Flavor>::call::<S, FanoutApi<T>, _>(silo, deadline, stream, spread);
-        let _fanout_gone = ask(asked).await;
+        let _fanout_gone = ask(silo, asked).await;
         Ok(())
     }
 }

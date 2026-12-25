@@ -12,7 +12,7 @@ use teatro::system::IngressApiRequest;
 
 use super::alarm::Alarm;
 use super::receipts::decline;
-use super::requests::Held;
+use super::requests::Entry;
 use crate::Declined;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
@@ -20,6 +20,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::delivery;
 use crate::delivery::Times;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Hold;
 use crate::host::Released;
@@ -76,7 +77,7 @@ impl<S: Silo> Places<S> {
 
 /// A request set aside, whose sender did not hear that the silo took it.
 struct Aside<S: Silo> {
-    held: Held<S>,
+    held: Entry<S>,
     times: Times,
     /// When it is declined, unless its leave ended before.
     ends: Duration,
@@ -131,7 +132,7 @@ impl<S: Silo> Line<S> {
     }
 
     /// Those set aside, which wait no longer.
-    pub(super) fn give_back(&mut self) -> impl Iterator<Item = Held<S>> {
+    pub(super) fn give_back(&mut self) -> impl Iterator<Item = Entry<S>> {
         mem::take(&mut self.aside)
             .into_iter()
             .map(|aside| aside.held)
@@ -151,11 +152,11 @@ impl<S: Silo> Line<S> {
 
     /// Set `held` aside, a request with `times`. It waits no longer than one
     /// that found no room in the ingress's mailbox.
-    pub(super) fn set_aside(&mut self, silo: &'static S, held: Held<S>, times: Times) {
+    pub(super) fn set_aside(&mut self, silo: &Held<S>, held: Entry<S>, times: Times) {
         let ends = held
             .0
             .deadline()
-            .unwrap_or_else(|| delivery::until(silo, times.deadline));
+            .unwrap_or_else(|| delivery::until::<S>(silo, times.deadline));
         let aside = Aside { held, times, ends };
         self.alarm.advance(silo, aside.first_end());
         self.aside.push_back(aside);
@@ -168,10 +169,10 @@ impl<S: Silo> Line<S> {
     /// its grain ends then too.
     pub(super) fn poll_next(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         shut: bool,
         cx: &mut Context<'_>,
-    ) -> Option<Held<S>> {
+    ) -> Option<Entry<S>> {
         if self.aside.is_empty() {
             return None;
         }
@@ -197,7 +198,7 @@ impl<S: Silo> Line<S> {
     }
 
     /// Decline those that are over, and ring again for the first of the others.
-    fn decline_over(&mut self, silo: &'static S) {
+    fn decline_over(&mut self, silo: &Held<S>) {
         let now = silo.binding().now();
         for aside in mem::take(&mut self.aside) {
             if let Some(why) = aside.over(now) {

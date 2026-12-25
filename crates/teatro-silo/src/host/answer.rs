@@ -11,6 +11,8 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::PeerOf;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Owed;
 use crate::host::ReceiptSender;
@@ -51,7 +53,7 @@ impl<S: Silo> Waiter<S> {
 }
 
 /// How a silo sends a reply to a peer in a frame of its own.
-pub(crate) type SendBack<S> = fn(&'static S, PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>, Owed<S>);
+pub(crate) type SendBack<S> = fn(&Held<S>, PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>, Owed<S>);
 
 /// The reply to a call, for a link to put into its answer to the peer that made
 /// the call. The silo's drains wait for it until the link says that it
@@ -68,17 +70,17 @@ impl<S: Silo> Replying<S> {
     /// [sends](Self::sent) it.
     pub(crate) fn offer(
         answer: &ReceiptSender<S>,
-        silo: &'static S,
+        silo: &Held<S>,
         (peer, frame): (PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>),
         owed: Owed<S>,
         back: SendBack<S>,
     ) {
         let returned = Returned {
-            silo,
             peer,
             frame,
             owed: Some(owed),
             back,
+            silo: silo.waiting(),
         };
         let reply = Receipt::Reply(Self(Box::new(returned)));
         let _leaves_by_itself_when_refused = ChannelsOf::<S>::try_send(answer, reply);
@@ -106,17 +108,22 @@ impl<S: Silo> Replying<S> {
 
 /// A reply that a link may send in its answer, and what sends it otherwise.
 struct Returned<S: Silo> {
-    silo: &'static S,
     peer: PeerOf<S>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     /// What the silo's drains wait for, until the reply was sent.
     owed: Option<Owed<S>>,
     back: SendBack<S>,
+    silo: Waiting<S>,
 }
 
 impl<S: Silo> Drop for Returned<S> {
     fn drop(&mut self) {
         let Some(owed) = self.owed.take() else {
+            return;
+        };
+        // Without the silo the reply is lost. A caller that nothing else tells
+        // hears so once its response timeout passed.
+        let Some(silo) = self.silo.hold() else {
             return;
         };
         let empty = BufferOf::<S>::from(Vec::new());
@@ -125,6 +132,6 @@ impl<S: Silo> Drop for Returned<S> {
             payload,
             ..self.frame.clone()
         };
-        (self.back)(self.silo, self.peer.clone(), frame, owed);
+        (self.back)(&silo, self.peer.clone(), frame, owed);
     }
 }

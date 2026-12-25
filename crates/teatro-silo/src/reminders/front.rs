@@ -48,7 +48,7 @@ use crate::cluster::CodecOf;
 use crate::cluster::encode_mail;
 use crate::config::HostConfig;
 use crate::config::RemindersConfig;
-use crate::context::Awaiting;
+use crate::context::Called;
 use crate::context::Cx;
 use crate::context::ask;
 use crate::delivery::Delivery;
@@ -59,6 +59,7 @@ use crate::flavor::Local;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+use crate::handle::Held;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -243,7 +244,7 @@ where
     /// Start the reminder `arm` on the reminder grain of the grain `key`: as
     /// it is on this silo, or encoded for the silo that holds the reminder
     /// grain, and wait until that grain kept it.
-    async fn arm(silo: &'static S, key: I::Key, arm: Arm<Q>) -> Result<(), NoReply> {
+    async fn arm(silo: &Held<S>, key: I::Key, arm: Arm<Q>) -> Result<(), NoReply> {
         let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
         let forwarded = Delivery::<F>::deliver_told::<RemindersApi<I, Q>, S, _>(
             silo,
@@ -255,8 +256,8 @@ where
         .await;
         let (key, arm) = match forwarded {
             Ok(()) => {
-                let kept = Awaiting::<S, Result<(), NotArmed>>::new(silo, receiver);
-                return kept.reply().await?.map_err(|NotArmed| NoReply);
+                let kept = Called::<S, Result<(), NotArmed>>::new(silo, receiver);
+                return kept.reply(silo).await?.map_err(|NotArmed| NoReply);
             }
             Err(
                 Refusal::Refused(_)
@@ -270,31 +271,29 @@ where
         let encoded = encoded::<S, I, Q>(silo, arm).ok_or(NoReply)?;
         let kept =
             Delivery::<F>::call::<S, RemindersApi<I, Q>, ArmEncoded>(silo, None, key, encoded);
-        ask(kept).await?.map_err(|NotArmed| NoReply)
+        ask(silo, kept).await?.map_err(|NotArmed| NoReply)
     }
 
     /// Start the reminder that `cx` names as `start` says.
-    fn start(
+    fn start<'a>(
         front: &ReminderFront<I, Q>,
         start: Start<I, Q>,
-        cx: &Cx<S, SetReminderApi<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + use<F, S, I, Q> {
+        cx: &'a Cx<S, SetReminderApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + use<'a, F, S, I, Q> {
         let (target, name) = cx.id().key().clone();
-        Self::arm(cx.silo(), target.key().clone(), front.arm(name, start))
+        Self::arm(cx.held(), target.key().clone(), front.arm(name, start))
     }
 
     /// Stop the reminder that `cx` names.
-    fn stop(
-        cx: &Cx<S, SetReminderApi<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + use<F, S, I, Q> {
-        let (target, name) = cx.id().key().clone();
+    fn stop(cx: &Cx<S, SetReminderApi<I, Q>>) -> impl Future<Output = Result<(), NoReply>> {
+        let (silo, (target, name)) = (cx.held(), cx.id().key().clone());
         let called = Delivery::<F>::call::<S, RemindersApi<I, Q>, Disarm>(
-            cx.silo(),
+            silo,
             None,
             target.key().clone(),
             Disarm { name },
         );
-        async move { Ok(ask(called).await?) }
+        async move { Ok(ask(silo, called).await?) }
     }
 }
 

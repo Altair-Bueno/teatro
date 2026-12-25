@@ -231,12 +231,12 @@ where
         Transmit(frame): Transmit<Bytes, Peer>,
         cx: &mut Cx<S, LinkApi<Bytes, Peer>>,
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> {
-        let silo = cx.silo();
         let to = cx.id().key().clone();
-        let wait = silo.config().response_timeout;
+        let wait = cx.silo().config().response_timeout;
         let sent = self.pack(&to, frame, wait).and_then(|shipment| {
             let departure = sealed::Departure { to, shipment };
-            let departed = <<S as Silo>::Flavor as sealed::Departs<S>>::depart(silo, departure);
+            let departed =
+                <<S as Silo>::Flavor as sealed::Departs<S>>::depart(cx.share_silo(), departure);
             departed.then_some(()).ok_or(Refused)
         });
         ready(Ok(sent))

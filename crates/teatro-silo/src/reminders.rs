@@ -30,10 +30,10 @@ use teatro::system::Schedule;
 #[cfg(doc)]
 use teatro::system::SetReminderApi;
 
-#[cfg(doc)]
 use crate::binding::Silo;
 use crate::config::FiringConfig;
 use crate::config::Pacing;
+use crate::handle::Waiting;
 #[cfg(doc)]
 use crate::host::Host;
 
@@ -280,7 +280,7 @@ enum Change {
 /// How the silo's clock tells the reminder grain of interface `J` and key
 /// `key` that it is due.
 #[derive_where(Clone)]
-struct Waking<S: 'static, J: GrainInterface> {
-    silo: &'static S,
+struct Waking<S: Silo, J: GrainInterface> {
     key: J::Key,
+    silo: Waiting<S>,
 }

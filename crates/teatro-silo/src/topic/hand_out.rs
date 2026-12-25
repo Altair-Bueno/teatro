@@ -34,6 +34,8 @@ use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Mail;
 
 /// The message asking who the subscribers of one type are.
@@ -71,7 +73,7 @@ pub enum HandedOut {
 /// hold must be `Send` too. There is nothing to implement.
 pub trait HandsOut<T: Topic, S: Silo, F: Flavor> {
     /// The future handing `item` of `stream` out to its subscribers.
-    fn hand_out(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<HandedOut>;
+    fn hand_out(silo: &Held<S>, stream: T::Key, item: T::Item) -> F::Boxed<HandedOut>;
 }
 
 impl<F, S, T, J, R> HandsOut<T, S, F> for Subscribers<T, J, R>
@@ -82,11 +84,20 @@ where
     J: Receives<R>,
     R: Delivery<T>,
 {
-    fn hand_out(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<HandedOut> {
-        F::task(HandingOut {
+    fn hand_out(silo: &Held<S>, stream: T::Key, item: T::Item) -> F::Boxed<HandedOut> {
+        let subscribers = GrainId::new(stream);
+        #[cfg(feature = "tracing")]
+        let span = crate::trace::detached::<SubscribersApi<T, J, R>, S>(
             silo,
-            subscribers: GrainId::new(stream),
+            subscribers.key(),
+            <R as Message>::NAME,
+        );
+        F::task(HandingOut {
+            subscribers,
             item,
+            #[cfg(feature = "tracing")]
+            span,
+            silo: silo.waiting(),
         })
     }
 }
@@ -94,9 +105,11 @@ where
 /// The future asking `subscribers`, the grain of a stream for one type of
 /// subscriber, who they are, and then offering each of them `item`.
 struct HandingOut<S: Silo, T: Topic, J: Receives<R>, R: Delivery<T>> {
-    silo: &'static S,
     subscribers: GrainId<SubscribersApi<T, J, R>>,
     item: T::Item,
+    #[cfg(feature = "tracing")]
+    span: tracing::Span,
+    silo: Waiting<S>,
 }
 
 impl<F, S, T, J, R> Job<F> for HandingOut<S, T, J, R>
@@ -114,39 +127,39 @@ where
 
     fn run(self) -> impl Future<Output = HandedOut> + 'static {
         let Self {
-            silo,
             subscribers,
             item,
-        } = self;
-        #[cfg(feature = "tracing")]
-        let span = crate::trace::detached::<SubscribersApi<T, J, R>, S>(
+            #[cfg(feature = "tracing")]
+            span,
             silo,
-            subscribers.key(),
-            <R as Message>::NAME,
-        );
-        let asking = async move {
-            let deadline = Some(until(silo, None));
-            let key = subscribers.key().clone();
-            let asked = Sending::<F>::attempt::<S, SubscribersApi<T, J, R>, _>(
-                silo,
-                deadline,
-                key,
-                Roster::default(),
-            );
-            asked.await.ok()?.reply().await.ok()
-        };
-        #[cfg(feature = "tracing")]
-        let asking = tracing::Instrument::instrument(asking, span.clone());
+        } = self;
         async move {
+            let Some(silo) = silo.hold() else {
+                return HandedOut::Again;
+            };
+            let silo = &silo;
+            let asking = async move {
+                let deadline = Some(until::<S>(silo, None));
+                let key = subscribers.key().clone();
+                let asked = Sending::<F>::attempt::<S, SubscribersApi<T, J, R>, _>(
+                    silo,
+                    deadline,
+                    key,
+                    Roster::default(),
+                );
+                asked.await.ok()?.reply(silo).await.ok()
+            };
+            #[cfg(feature = "tracing")]
+            let asking = tracing::Instrument::instrument(asking, span.clone());
             let Some(subscribers) = asking.await else {
                 return HandedOut::Again;
             };
             let delivering = Delivering {
-                silo,
                 subscribers,
                 item,
                 #[cfg(feature = "tracing")]
                 span,
+                silo: silo.waiting(),
             };
             let _taken_or_reported = Job::<F>::run(delivering).await;
             HandedOut::Done
@@ -174,6 +187,7 @@ pub(super) mod shared {
     use super::Future;
     use super::HandedOut;
     use super::HandsOut;
+    use super::Held;
     use super::Receives;
     use super::Shared;
     use super::Silo;
@@ -217,7 +231,7 @@ pub(super) mod shared {
         S: Silo,
         Subscribers<T, J, R>: HandsOut<T, S, Shared>,
     {
-        <Subscribers<T, J, R> as HandsOut<T, S, Shared>>::hand_out(silo, stream, item)
+        <Subscribers<T, J, R> as HandsOut<T, S, Shared>>::hand_out(&Held::of(silo), stream, item)
     }
 }
 
@@ -226,6 +240,7 @@ pub(super) mod local {
     use super::Future;
     use super::HandedOut;
     use super::HandsOut;
+    use super::Held;
     use super::Local;
     use super::Receives;
     use super::Silo;
@@ -251,6 +266,6 @@ pub(super) mod local {
         S: Silo,
         Subscribers<T, J, R>: HandsOut<T, S, Local>,
     {
-        <Subscribers<T, J, R> as HandsOut<T, S, Local>>::hand_out(silo, stream, item)
+        <Subscribers<T, J, R> as HandsOut<T, S, Local>>::hand_out(&Held::of(silo), stream, item)
     }
 }

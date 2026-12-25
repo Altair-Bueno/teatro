@@ -1,7 +1,6 @@
 //! Bringing the outcome of a `call_into` to the grain that hears it.
 
 use alloc::boxed::Box;
-use core::future::Future;
 use core::hash::Hash;
 use core::marker::PhantomData;
 
@@ -42,6 +41,8 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Continue;
 use crate::host::Envelope;
@@ -104,11 +105,11 @@ pub(crate) trait Carried<S: Silo, K: GrainInterface>: Send {
     /// The frame that brings the outcome to its grain on another silo, for
     /// this silo's ingress to send on: the reply encoded, or why there is
     /// none; one that cannot be encoded is no reply.
-    fn frame(&self, silo: &'static S) -> Option<Frame<BufferOf<S>, PeerOf<S>>>;
+    fn frame(&self, silo: &Held<S>) -> Option<Frame<BufferOf<S>, PeerOf<S>>>;
 
     /// Tell the silo that it gave the outcome up for `loss`; not an
     /// acknowledgement, which its grain does without.
-    fn lose(&self, silo: &'static S, loss: Loss);
+    fn lose(&self, silo: &Held<S>, loss: Loss);
 }
 
 /// The continuation of a [`CallInto`](teatro::CallInto): the outcome of the call becomes a
@@ -150,26 +151,21 @@ where
     R: Outcome<M, Context: Send>,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
-    fn proceed(
-        mut self: Box<Self>,
-        silo: &'static S,
-        outcome: Result<Reply, CallError>,
-        _: Owed<S>,
-    ) {
+    fn proceed(mut self: Box<Self>, silo: &Held<S>, outcome: Result<Reply, CallError>, _: Owed<S>) {
         self.outcome = outcome.and_then(|reply| Ok(downcast(reply)?));
         let wanted = self.reply.wanted;
         let carry = |outcome, underway| {
             F::task(Bringing {
-                silo,
                 outcome,
                 underway,
+                silo: silo.waiting(),
             })
         };
         let outcome: Box<dyn Carried<S, K>> = self;
         let Err(outcome) = try_spawn_carrying(silo, wanted, outcome, carry) else {
             return;
         };
-        let (host, key) = (Route::<K>::host(silo), outcome.reply_to().clone());
+        let (host, key) = (<S as Route<K>>::host(silo), outcome.reply_to().clone());
         let Err(outcome) = host.try_deliver(silo, key, outcome, |_, outcome| outcome.envelope())
         else {
             return;
@@ -185,7 +181,7 @@ where
 
     /// Where the outcome goes when the call crosses silos: message `R` of
     /// grain `reply_to` of `K`, with the caller's `context`, encoded.
-    fn continuation(&self, silo: &'static S) -> Option<Continuation<BufferOf<S>>> {
+    fn continuation(&self, silo: &Held<S>) -> Option<Continuation<BufferOf<S>>> {
         let network = silo.network()?;
         Some(Continuation {
             interface: Fingerprint::interface::<K>(),
@@ -233,7 +229,7 @@ where
         Envelope::message(reply_to, R::from((context, outcome)), sink, None)
     }
 
-    fn frame(&self, silo: &'static S) -> Option<Frame<BufferOf<S>, PeerOf<S>>> {
+    fn frame(&self, silo: &Held<S>) -> Option<Frame<BufferOf<S>, PeerOf<S>>> {
         let network = silo.network()?;
         let continuation = self.continuation(silo)?;
         let encoded = |reply| (self.reply.encode)(&network.codec, reply, silo.config().into());
@@ -241,7 +237,7 @@ where
             Ok(reply) => encoded(reply).ok_or(CallError::NoReply),
             Err(error) => Err(*error),
         };
-        let trace = crate::cluster::sender(silo);
+        let trace = crate::cluster::sender::<S>(silo);
         Some(crate::cluster::outcome_frame::<S>(
             continuation,
             reply,
@@ -249,7 +245,7 @@ where
         ))
     }
 
-    fn lose(&self, silo: &'static S, loss: Loss) {
+    fn lose(&self, silo: &Held<S>, loss: Loss) {
         if self.reply.wanted == Wanted::Acknowledgement {
             return;
         }
@@ -266,7 +262,7 @@ where
             waits: None,
             leave: None,
             hops: 0,
-            trace: crate::cluster::sender(silo),
+            trace: crate::cluster::sender::<S>(silo),
         };
         let origin = silo.network().map(|network| network.me.clone());
         crate::cluster::lose(silo, header, origin, (Need::Needed, loss), None);
@@ -317,9 +313,9 @@ where
 /// The task bringing `outcome` to its grain of `K` on this silo; or, when that
 /// lives on another silo, sending it there encoded.
 pub(crate) struct Bringing<S: Silo, K: GrainInterface> {
-    silo: &'static S,
     outcome: Box<dyn Carried<S, K>>,
     underway: Underway<S>,
+    silo: Waiting<S>,
 }
 
 impl<F, S, K> Job<F> for Bringing<S, K>
@@ -332,20 +328,22 @@ where
 {
     type Output = ();
 
-    fn run(self) -> impl Future<Output = ()> + 'static {
+    async fn run(self) {
         let Self {
-            silo,
             outcome,
             underway,
+            silo,
         } = self;
+        let Some(silo) = silo.hold() else { return };
+        let silo = &silo;
         let to = outcome.reply_to().clone();
         #[cfg(feature = "tracing")]
         let span = crate::trace::detached::<K, S>(silo, &to, outcome.name());
         let need = need_for(underway.wanted());
-        let sent = Delivery::<F>::deliver_told::<K, S, _>(silo, to, outcome, need, |_, outcome| {
-            outcome.envelope()
-        });
         let sending = async move {
+            let sent = Delivery::<F>::deliver_told::<K, S, _>(silo, to, outcome, need, |_, msg| {
+                msg.envelope()
+            });
             let (outcome, loss) = match sent.await {
                 Ok(()) => return underway.left(),
                 Err(Refusal::Remote(_, _, outcome)) => {
@@ -369,7 +367,7 @@ where
         };
         #[cfg(feature = "tracing")]
         let sending = tracing::Instrument::instrument(sending, span);
-        sending
+        sending.await;
     }
 }
 

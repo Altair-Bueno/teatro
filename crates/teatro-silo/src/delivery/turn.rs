@@ -10,6 +10,8 @@ use crate::cluster::PeerOf;
 use crate::delivery::Delivery;
 use crate::delivery::loss::refused;
 use crate::flavor::Crosses;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::ReplyReceiver;
@@ -19,7 +21,7 @@ use crate::host::ReplyReceiver;
 /// Dropping it gives the turn back, unless what has it was handed to a link,
 /// which does so as it settles that.
 pub(crate) struct Turn<S: Silo> {
-    pub(super) silo: &'static S,
+    silo: Waiting<S>,
     pub(super) call: Option<CallOf<S>>,
     pub(super) ends: Duration,
 }
@@ -29,9 +31,9 @@ type CallOf<S> = teatro::system::CallId<PeerOf<S>>;
 
 impl<S: Silo> Turn<S> {
     /// The turn of `call`, which waits for room until `ends` at most.
-    pub(crate) const fn of(silo: &'static S, call: CallOf<S>, ends: Duration) -> Self {
+    pub(crate) fn of(silo: &Held<S>, call: CallOf<S>, ends: Duration) -> Self {
         Self {
-            silo,
+            silo: silo.waiting(),
             call: Some(call),
             ends,
         }
@@ -46,8 +48,10 @@ impl<S: Silo> Turn<S> {
     /// Nobody will know how the call fared: the turn stays out until its leave
     /// ended. This settles it, as giving it back does.
     pub(crate) fn lose(mut self) {
-        if let Some(call) = self.call.take() {
-            free(self.silo, call, true);
+        if let Some(call) = self.call.take()
+            && let Some(silo) = self.silo.hold()
+        {
+            free(&silo, call, true);
         }
     }
 
@@ -57,10 +61,11 @@ impl<S: Silo> Turn<S> {
     /// for a call until that is given up.
     fn abandon(mut self) {
         if let Some(call) = self.call.take()
-            && let Some(network) = self.silo.network()
+            && let Some(silo) = self.silo.hold()
+            && let Some(network) = silo.network()
         {
             let gone = Abandoned { call };
-            let _calls_busy = network.calls.try_deliver(self.silo, (), gone, |key, msg| {
+            let _calls_busy = network.calls.try_deliver(&silo, (), gone, |key, msg| {
                 Envelope::internal(key, msg.into())
             });
         }
@@ -81,8 +86,10 @@ impl<S: Silo> Turn<S> {
 
 impl<S: Silo> Drop for Turn<S> {
     fn drop(&mut self) {
-        if let Some(call) = self.call.take() {
-            free(self.silo, call, false);
+        if let Some(call) = self.call.take()
+            && let Some(silo) = self.silo.hold()
+        {
+            free(&silo, call, false);
         }
     }
 }
@@ -123,7 +130,7 @@ impl<S: Silo> Drop for Lent<S> {
 /// Give back, without waiting, the turn of `call`, as [`give_back`](crate::delivery::place::give_back) does with
 /// a place, or tell that nobody will know how the call fared if it is `lost`.
 /// Whoever has the turn does so once, and the channel has room for that.
-fn free<S: Silo>(silo: &'static S, call: CallOf<S>, lost: bool) {
+fn free<S: Silo>(silo: &Held<S>, call: CallOf<S>, lost: bool) {
     if silo
         .network()
         .is_some_and(|network| network.landing.free(call, lost))
@@ -135,7 +142,7 @@ fn free<S: Silo>(silo: &'static S, call: CallOf<S>, lost: bool) {
 /// Have the calls grain go on with what came back, and with its queues,
 /// without waiting, unless its mailbox is full, which already holds its next
 /// turn.
-pub(crate) fn nudge<S: Silo>(silo: &'static S) {
+pub(crate) fn nudge<S: Silo>(silo: &Held<S>) {
     let Some(network) = silo.network() else {
         return;
     };
@@ -149,7 +156,7 @@ pub(crate) fn nudge<S: Silo>(silo: &'static S) {
 impl<F> Delivery<F> {
     /// Give back the `turn` of what does not leave on it, and expect the
     /// reply of a call no more, as it comes another way or never.
-    pub(super) async fn step_aside<S>(silo: &'static S, turn: Turn<S>)
+    pub(super) async fn step_aside<S>(silo: &Held<S>, turn: Turn<S>)
     where
         S: Silo,
         F: Crosses<S>,

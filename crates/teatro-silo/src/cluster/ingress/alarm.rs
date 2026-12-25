@@ -8,6 +8,7 @@ use core::time::Duration;
 
 use crate::binding::Binding;
 use crate::binding::Silo;
+use crate::handle::Held;
 
 type SleepOf<S> = <<S as Silo>::Binding as Binding>::Sleep;
 
@@ -21,12 +22,12 @@ impl<S: Silo> Alarm<S> {
     }
 
     /// Ring at `at`, and not when asked before.
-    pub(super) fn set(&mut self, silo: &'static S, at: Duration) {
+    pub(super) fn set(&mut self, silo: &Held<S>, at: Duration) {
         self.0 = Some((at, Box::pin(silo.binding().sleep_until(at))));
     }
 
     /// Ring at `at` too, unless it rings before.
-    pub(super) fn advance(&mut self, silo: &'static S, at: Duration) {
+    pub(super) fn advance(&mut self, silo: &Held<S>, at: Duration) {
         if self.0.as_ref().is_none_or(|(set, _)| at < *set) {
             self.set(silo, at);
         }
@@ -34,7 +35,7 @@ impl<S: Silo> Alarm<S> {
 
     /// Whether it rings now, which it does once, however early the binding's
     /// clock ends a sleep. `cx` is woken when it does later.
-    pub(super) fn poll(&mut self, silo: &'static S, cx: &mut Context<'_>) -> bool {
+    pub(super) fn poll(&mut self, silo: &Held<S>, cx: &mut Context<'_>) -> bool {
         while let Some((at, sleep)) = &mut self.0 {
             let at = *at;
             if silo.binding().now() >= at {

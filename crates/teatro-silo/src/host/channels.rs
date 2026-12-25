@@ -16,6 +16,7 @@ use crate::binding::Channels;
 use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
+use crate::handle::Held;
 use crate::host::Envelope;
 use crate::host::Receipt;
 use crate::host::Reply;
@@ -261,7 +262,7 @@ pub(crate) async fn finished<S: Silo>(mut finished: Finished<S>) {
 }
 
 pub(crate) fn recv_within<'a, S: Silo, T: 'static>(
-    silo: &S,
+    silo: &Held<S>,
     receiver: &'a mut <ChannelsOf<S> as Channels>::Receiver<T>,
     wait: Duration,
 ) -> impl Future<Output = Option<T>> + use<'a, S, T> {
@@ -270,7 +271,7 @@ pub(crate) fn recv_within<'a, S: Silo, T: 'static>(
 
 /// [`recv_within`], until an instant on the binding's clock.
 pub(crate) fn recv_until<'a, S: Silo, T: 'static>(
-    silo: &S,
+    silo: &Held<S>,
     receiver: &'a mut <ChannelsOf<S> as Channels>::Receiver<T>,
     until: Duration,
 ) -> impl Future<Output = Option<T>> + use<'a, S, T> {

@@ -214,7 +214,7 @@ impl Listener {
     /// Kubernetes stops sending it traffic while its grains move away.
     pub fn report_drains<S: Silo>(&self, boot: &mut Boot<S>) {
         let reporter = self.reporter.clone();
-        boot.on_drain(move |_silo: &'static S| {
+        boot.on_drain(move |_silo| {
             let reporter = reporter.clone();
             async move {
                 reporter

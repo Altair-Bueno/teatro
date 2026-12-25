@@ -162,7 +162,7 @@ use hashbrown::HashSet;
 use teatro::Clock;
 use teatro::Dispatch;
 use teatro::Grain;
-use teatro::GrainId;
+use teatro::OnSilo;
 use teatro::Pinned;
 use teatro::Query;
 use teatro_router::authenticate::Attributes;
@@ -177,7 +177,6 @@ use teatro_router::authenticate::Subject;
 use teatro_router::authenticate::Vouched;
 use teatro_router::authorize::AttributesApi;
 use teatro_router::authorize::FindAttributes;
-use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::Route;
 use teatro_silo::Silo;
@@ -287,21 +286,15 @@ where
         msg: Authenticate,
         cx: &mut Cx<S, AuthenticateApi<B>>,
     ) -> Result<Result<Subject, Refused>, Infallible> {
-        let silo = cx.silo();
-        let subject = match self.subject(&msg.credentials, Clock::now(silo).into()) {
+        let subject = match self.subject(&msg.credentials, Clock::now(cx).into()) {
             Ok(subject) => subject,
             Err(refused) => return Ok(Err(refused)),
         };
         let find = FindAttributes {
             identity: subject.identity.clone(),
         };
-        let table = GrainId::<AttributesApi<B>>::new(());
-        let taken = Client::new(silo).deliver_call_local(&table, find).await;
-        let found = match taken.ok() {
-            Some(call) => call.reply().await.ok(),
-            None => None,
-        };
-        Ok(with_attributes(subject, found.flatten()))
+        let found = OnSilo::<AttributesApi<B>, _>::call_on_silo(cx, &(), find).await;
+        Ok(with_attributes(subject, found.ok().flatten()))
     }
 }
 

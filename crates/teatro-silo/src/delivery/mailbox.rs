@@ -22,6 +22,7 @@ use crate::cluster::Reach;
 use crate::delivery::Delivery;
 use crate::delivery::times::until;
 use crate::flavor::Carries;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Sink;
@@ -37,7 +38,7 @@ impl<F> Delivery<F> {
     /// Room in `mailbox` once it has some; `None` when it closed, or
     /// had none until `until`, if given.
     pub(super) fn reserve<'a, S, T>(
-        silo: &'static S,
+        silo: &Held<S>,
         mailbox: &'a SenderOf<S, T>,
         until: Option<Duration>,
     ) -> impl Future<Output = Option<<ChannelsOf<S> as crate::binding::Channels>::Permit<'a, T>>>
@@ -63,7 +64,7 @@ impl<F> Delivery<F> {
     /// `wrap(value)`. Hands `value` back when the mailbox closed or
     /// stayed full.
     pub(crate) async fn offer<S, T, U>(
-        silo: &'static S,
+        silo: &Held<S>,
         mailbox: SenderOf<S, T>,
         until: Duration,
         value: U,
@@ -90,7 +91,7 @@ impl<F> Delivery<F> {
     /// [`offer`](Self::offer), waiting `timeout` from now for room, or without
     /// limit when `timeout` is `None`.
     pub(crate) async fn offer_for<S, T, U>(
-        silo: &'static S,
+        silo: &Held<S>,
         mailbox: SenderOf<S, T>,
         timeout: Option<Duration>,
         value: U,
@@ -122,7 +123,7 @@ impl<F> Delivery<F> {
     /// has no network. The ingress itself never awaits this, as it is
     /// who makes the room.
     pub(crate) async fn aside<S, U>(
-        silo: &'static S,
+        silo: &Held<S>,
         until: Option<Duration>,
         value: U,
         wrap: impl FnOnce(U) -> Incoming<S>,
@@ -151,7 +152,7 @@ impl<F> Delivery<F> {
     /// its grain's mailbox holds it, or the link of the silo holding
     /// the grain took it. Whether the ingress has it.
     pub(crate) async fn reroute<S>(
-        silo: &'static S,
+        silo: &Held<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
     ) -> bool
@@ -177,7 +178,7 @@ impl<F> Delivery<F> {
     ///
     /// [overflow]: crate::cluster::Network
     pub(crate) async fn admit<S>(
-        silo: &'static S,
+        silo: &Held<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Waiter<S>,
@@ -221,7 +222,7 @@ impl<F> Delivery<F> {
     /// `key` that `host` serves, waiting while its mailbox is full
     /// until the response timeout or `deadline`.
     pub(crate) async fn to_pinned<J, S, R, T>(
-        silo: &'static S,
+        silo: &Held<S>,
         host: Reach<J, S, R>,
         key: J::Key,
         value: T,

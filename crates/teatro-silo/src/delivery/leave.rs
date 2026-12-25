@@ -24,6 +24,7 @@ use crate::delivery::place::Place;
 use crate::delivery::times::until;
 use crate::delivery::turn::Turn;
 use crate::flavor::Crosses;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::ReplyReceiver;
@@ -32,8 +33,8 @@ use crate::host::recv_until;
 /// A call, or a one-way message that goes `toward` a peer, that asked the calls
 /// grain to leave. Dropped before it heard that it may, it gives back the turn
 /// or the place it may have been granted meanwhile.
-struct Asking<S: Silo> {
-    silo: &'static S,
+struct Asking<'a, S: Silo> {
+    silo: &'a Held<S>,
     toward: Option<Toward<PeerOf<S>>>,
     granted: ReplyReceiver<S>,
 }
@@ -58,7 +59,7 @@ pub(super) struct Leaving<S: Silo> {
     pub(super) crowded: bool,
 }
 
-impl<S: Silo> Asking<S> {
+impl<S: Silo> Asking<'_, S> {
     /// How it leaves, if `reply` tells that it may.
     fn leaving(&self, reply: crate::host::Reply) -> Option<Leaving<S>> {
         type Granted<S> = crate::cluster::Departure<BufferOf<S>>;
@@ -93,7 +94,7 @@ impl<S: Silo> Asking<S> {
     }
 }
 
-impl<S: Silo> Drop for Asking<S> {
+impl<S: Silo> Drop for Asking<'_, S> {
     fn drop(&mut self) {
         use crate::binding::Channels as _;
         ChannelsOf::<S>::close(&mut self.granted);
@@ -117,7 +118,7 @@ impl<F> Delivery<F> {
     /// `deadline`. [`Refusal::Other`] when it had no place until then,
     /// or the silo awaits as many replies as it may.
     pub(super) async fn expect<S>(
-        silo: &'static S,
+        silo: &Held<S>,
         to: Callee<BufferOf<S>>,
         sort: Sort<S>,
         deadline: Option<Duration>,
@@ -165,7 +166,7 @@ impl<F> Delivery<F> {
     }
 
     /// Expect the reply of the call `id` no more: it did not leave.
-    pub(super) async fn forget<S>(silo: &'static S, id: u64)
+    pub(super) async fn forget<S>(silo: &Held<S>, id: u64)
     where
         S: Silo,
         F: Crosses<S>,

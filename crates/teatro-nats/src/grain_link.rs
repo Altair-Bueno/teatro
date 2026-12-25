@@ -553,10 +553,9 @@ where
         Listen { interface, key }: Listen<Bytes>,
         cx: &mut Cx<S, GrainLinkApi<Bytes, Peer>>,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        let silo = cx.silo();
         self.listen(interface, &key, |listening| {
             <<S as Silo>::Flavor as sealed::Departs<S>>::listen(
-                silo,
+                cx.share_silo(),
                 sealed::Subscription(listening),
             )
         });
@@ -574,11 +573,11 @@ where
         Address(frame): Address<Bytes, Peer>,
         cx: &mut Cx<S, GrainLinkApi<Bytes, Peer>>,
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> {
-        let silo = cx.silo();
-        let wait = silo.config().response_timeout;
+        let wait = cx.silo().config().response_timeout;
         let sent = self.pack(frame, wait).and_then(|shipment| {
             let departure = sealed::Departure(shipment);
-            let departed = <<S as Silo>::Flavor as sealed::Departs<S>>::depart(silo, departure);
+            let departed =
+                <<S as Silo>::Flavor as sealed::Departs<S>>::depart(cx.share_silo(), departure);
             departed.then_some(()).ok_or(Refused)
         });
         ready(Ok(sent))
@@ -650,9 +649,11 @@ where
     shared_bounds
 {
     fn listen(silo: &'static S, sealed::Subscription(listening): sealed::Subscription) -> bool {
-        let serving =
-            listening.run(move |from, frame| Client::new(silo).receive_method(from, frame));
-        let task = Box::pin(fatal("a subscription of the NATS grain link", serving));
+        let task = Box::pin(async move {
+            let client = Client::new(silo);
+            let serving = listening.run(|from, frame| client.receive_method(from, frame));
+            fatal("a subscription of the NATS grain link", serving).await;
+        });
         silo.binding().spawn_method(task).is_ok()
     }
 

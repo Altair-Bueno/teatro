@@ -19,6 +19,7 @@ use teatro_silo::Append;
 use teatro_silo::Flavor;
 use teatro_silo::HandedOut;
 use teatro_silo::HandsOut;
+use teatro_silo::Held;
 use teatro_silo::HostsVirtual;
 use teatro_silo::PinsAll;
 use teatro_silo::Silo;
@@ -90,7 +91,7 @@ where
 /// What hands one item of topic `T` to the subscribers of one type, on a silo
 /// `S` of flavour `F`.
 pub type HandOutTo<T, S, F> =
-    fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) -> <F as Flavor>::Boxed<HandedOut>;
+    fn(&Held<S>, <T as Topic>::Key, <T as Topic>::Item) -> <F as Flavor>::Boxed<HandedOut>;
 
 /// The [`SubscriberTypes`] a silo `S` of flavour `F` can hand items to: each
 /// one must be what [`HandsOut`] says. There is nothing to implement.

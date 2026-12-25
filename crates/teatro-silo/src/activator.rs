@@ -20,6 +20,7 @@ use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::config::Locating;
 use crate::delivery::Need;
+use crate::handle;
 use crate::host::Activate;
 use crate::host::Allows;
 use crate::host::Asker;
@@ -519,7 +520,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Whether this silo may run the grain `key`.
     fn on_silo(&self, silo: &'static S, key: &I::Key) -> bool {
-        self.mode != Mode::Remote && (self.allows)(silo, key)
+        self.mode != Mode::Remote && (self.allows)(&handle::Held::of(silo), key)
     }
 }
 

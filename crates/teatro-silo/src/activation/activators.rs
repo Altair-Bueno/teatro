@@ -50,6 +50,8 @@ use crate::flavor::Job;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Activate;
 use crate::host::Asker;
 use crate::host::Boot;
@@ -83,11 +85,11 @@ pub(crate) type Activating<F, I, S> = Activate<I, S, <F as Flavor>::Boxed<()>, M
 /// decodes it too: a codec that panics there costs the notice, not the silo
 /// its ingress.
 pub(crate) struct Relocation<I: GrainInterface, S: Route<I>> {
-    silo: &'static S,
     activator: Mailbox<Asked<I, S>, S>,
     from: PeerOf<S>,
     key: BufferOf<S>,
     peers: Vec<PeerOf<S>>,
+    silo: Waiting<S>,
 }
 
 impl<F, I, S> Job<F> for Relocation<I, S>
@@ -101,21 +103,22 @@ where
 
     async fn run(self) {
         let Self {
-            silo,
             activator,
             from,
             key,
             peers,
+            silo,
         } = self;
+        let Some(silo) = silo.hold() else { return };
         let decoded = silo
             .network()
             .and_then(|network| network.codec.decode(key.as_ref()).ok());
         let Some(key) = decoded else {
             return;
         };
-        let until = delivery::until(silo, None);
+        let until = delivery::until::<S>(&silo, None);
         let relocated = Relocated::<I, S> { key, peers, from };
-        let _activator_gone = Delivery::<F>::offer(silo, activator, until, relocated, |msg| {
+        let _activator_gone = Delivery::<F>::offer(&silo, activator, until, relocated, |msg| {
             Envelope::internal((), msg.into())
         })
         .await;
@@ -208,7 +211,7 @@ where
             if mode == Mode::Remote && silo.network().is_none() {
                 return Ok(());
             }
-            if Route::<I>::grain_link(silo).is_some() {
+            if <S as Route<I>>::grain_link(silo).is_some() {
                 activator.find_by_name();
             }
             let running = pinned_task::<F, _, S>(silo, I::NAME, activator, backlog);
@@ -230,7 +233,7 @@ where
             Fingerprint::interface::<I>(),
             Reached {
                 relocate: Self::relocate,
-                by_name: |silo| Route::<I>::grain_link(silo).is_some(),
+                by_name: |silo| <S as Route<I>>::grain_link(silo).is_some(),
             },
         );
         (mailbox, (fencing, asker))
@@ -260,21 +263,16 @@ where
 
     /// Have a task of the silo's spawner tell the activator of a
     /// [`Relocation`], without waiting.
-    fn relocate(
-        silo: &'static S,
-        from: PeerOf<S>,
-        key: BufferOf<S>,
-        peers: Vec<PeerOf<S>>,
-    ) -> bool {
-        let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
+    fn relocate(silo: &Held<S>, from: PeerOf<S>, key: BufferOf<S>, peers: Vec<PeerOf<S>>) -> bool {
+        let Some(activator) = <S as Route<I>>::host(silo).activator().cloned() else {
             return false;
         };
         let telling = F::task(Relocation {
-            silo,
             activator,
             from,
             key,
             peers,
+            silo: silo.waiting(),
         });
         spawn_detached(silo, telling)
     }
@@ -282,8 +280,8 @@ where
     /// Tell the activator how the silo's lease stands: it reads it before its
     /// next turn, and is woken for one unless its mailbox already holds the
     /// message that starts it.
-    fn fence(silo: &'static S, standing: Standing) {
-        let host = Route::<I>::host(silo);
+    fn fence(silo: &Held<S>, standing: Standing) {
+        let host = <S as Route<I>>::host(silo);
         let (Some(fencing), Some(activator)) = (host.fencing(), host.activator()) else {
             return;
         };
@@ -292,7 +290,7 @@ where
         let _busy_or_gone = ChannelsOf::<S>::try_send(activator, wake);
     }
 
-    fn never(_: &'static S, _: I::Key, _: Inbox<I, S, Mail<I, S>>, _: Lineage<S>) -> F::Boxed<()> {
+    fn never(_: &Held<S>, _: I::Key, _: Inbox<I, S, Mail<I, S>>, _: Lineage<S>) -> F::Boxed<()> {
         F::task(Never)
     }
 }

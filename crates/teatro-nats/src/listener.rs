@@ -141,8 +141,8 @@ impl NatsListener {
     where
         S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
+        let client = Client::new(silo);
         self.run(shutdown, |from, frame, answering| {
-            let client = Client::new(silo);
             if answering {
                 let taken = client.receive_answering(from, frame);
                 Either::Left(taken.map(|taken| taken.map(Some)))
@@ -164,8 +164,8 @@ impl NatsListener {
     where
         S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
+        let client = Client::new(silo);
         self.run(shutdown, |from, frame, answering| {
-            let client = Client::new(silo);
             if answering {
                 let taken = client.receive_answering_local(from, frame);
                 Either::Left(taken.map(|taken| taken.map(Some)))

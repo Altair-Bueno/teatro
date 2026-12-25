@@ -69,6 +69,8 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::SharedRoute;
 use crate::flavor::Spawns;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -383,13 +385,13 @@ impl<I: GrainInterface, Q: Clone + 'static> Lookout<I, Q> {
 }
 
 /// How the silo's clock tells the [`Lookout`] of `I` to look.
-struct Rouse<S: 'static, I, Q> {
-    silo: &'static S,
+struct Rouse<S: Silo, I, Q> {
+    silo: Waiting<S>,
     requests: PhantomData<fn() -> (I, Q)>,
 }
 
-impl<S: 'static, I, Q> Rouse<S, I, Q> {
-    const fn new(silo: &'static S) -> Self {
+impl<S: Silo, I, Q> Rouse<S, I, Q> {
+    const fn new(silo: Waiting<S>) -> Self {
         Self {
             silo,
             requests: PhantomData,
@@ -398,7 +400,7 @@ impl<S: 'static, I, Q> Rouse<S, I, Q> {
 }
 
 /// Whether `silo` may run a reminder grain of `I` at all.
-fn hosts<S, I, Q>(silo: &'static S) -> bool
+fn hosts<S, I, Q>(silo: &Held<S>) -> bool
 where
     S: Route<Api<I, Q>>,
     I: GrainInterface<Key: Hash>,
@@ -406,7 +408,7 @@ where
     CodecOf<S>: Encode<I::Key>,
 {
     silo.network().is_none_or(|network| {
-        let host = Route::<Api<I, Q>>::host(silo);
+        let host = <S as Route<Api<I, Q>>>::host(silo);
         !host
             .eligible(silo, &network.codec, silo.config().into())
             .is_empty()
@@ -414,7 +416,7 @@ where
 }
 
 /// When a turn that runs now on `silo` runs.
-fn moment<S, I, Q>(silo: &'static S) -> Moment
+fn moment<S, I, Q>(silo: &Held<S>) -> Moment
 where
     S: Route<Api<I, Q>>,
     I: GrainInterface,
@@ -483,7 +485,7 @@ impl<F, S: Route<LookoutApi<I, Q>>, I: GrainInterface, Q: 'static> Tells<S, I, Q
 }
 
 /// A flavour whose clock on silo `S` wakes the [`Lookout`] of `I`.
-trait Rouses<S: 'static, I, Q>: ClockFlavor {
+trait Rouses<S: Silo, I, Q>: ClockFlavor {
     /// `rouse`, for the clock to keep.
     fn wake(rouse: Rouse<S, I, Q>) -> Box<Self::Wake>;
 
@@ -519,7 +521,7 @@ where
 
 /// Ask the silo's [`Lookout`] to look: whether it answered that the silo's
 /// clock wakes it from then on, or that it rests.
-async fn looked<F, S, I, Q>(silo: &'static S) -> bool
+async fn looked<F, S, I, Q>(silo: &Held<S>) -> bool
 where
     F: Tells<S, I, Q>,
     S: Route<LookoutApi<I, Q>>,
@@ -527,29 +529,29 @@ where
     Q: 'static,
 {
     let looking = Delivery::<F>::call::<S, LookoutApi<I, Q>, Look>(silo, None, (), Look);
-    ask(looking).await.is_ok()
+    ask(silo, looking).await.is_ok()
 }
 
 /// Asks the silo's [`Lookout`] to look until it did, waiting between two tries
 /// as `config` says.
-struct Beginning<S: 'static, I, Q> {
+struct Beginning<S: Silo, I, Q> {
     rouse: Rouse<S, I, Q>,
     config: ScanConfig,
 }
 
 /// Asks the silo's [`Lookout`] to look, and tells the clock when it did not
 /// answer.
-struct Rousing<S: 'static, I, Q> {
+struct Rousing<S: Silo, I, Q> {
     rouse: Rouse<S, I, Q>,
     retry: Duration,
 }
 
 /// Does `errand`, and tells the silo's [`Lookout`]. It waits for the answers of
 /// the grains it wakes, but the lookout hears after `patience` at the latest.
-struct Running<S: 'static, I: GrainInterface, Q: 'static> {
-    silo: &'static S,
+struct Running<S: Silo, I: GrainInterface, Q: 'static> {
     patience: Duration,
     errand: Errand<I, Q>,
+    silo: Waiting<S>,
 }
 
 impl<F, S, I, Q> Job<F> for Beginning<S, I, Q>
@@ -565,6 +567,7 @@ where
         let Self { rouse, config } = self;
         let silo = rouse.silo;
         fatal("the first look for reminders", async move {
+            let Some(silo) = &silo.hold() else { return };
             let mut refusals = 0_u32;
             while !looked::<F, S, I, Q>(silo).await {
                 refusals = refusals.saturating_add(1);
@@ -595,8 +598,11 @@ where
 
     async fn run(self) {
         let Self { rouse, retry } = self;
-        if !looked::<F, S, I, Q>(rouse.silo).await {
-            clock::missed::<F, S>(rouse.silo, F::wake(rouse), retry).await;
+        let Some(silo) = rouse.silo.hold() else {
+            return;
+        };
+        if !looked::<F, S, I, Q>(&silo).await {
+            clock::missed::<F, S>(&silo, F::wake(rouse), retry).await;
         }
     }
 }
@@ -615,16 +621,17 @@ where
 
     async fn run(self) {
         let Self {
-            silo,
             patience,
             errand,
+            silo,
         } = self;
+        let Some(silo) = &silo.hold() else { return };
         match errand {
             Errand::Read(scan) => {
                 fatal("the reading of a page of reminders", async move {
                     let reading =
                         Delivery::<F>::call::<S, Tables<I, Q>, Scan<_>>(silo, None, (), scan);
-                    let page = ask(reading).await.ok();
+                    let page = ask(silo, reading).await.ok();
                     let _silo_gone = Delivery::<F>::send::<S, LookoutApi<I, Q>, _>(
                         silo,
                         None,
@@ -640,7 +647,7 @@ where
                     let waking = pin!(join_all(ids.into_iter().map(|id| async move {
                         let key = id.key().clone();
                         let told = Delivery::<F>::call::<S, Api<I, Q>, Due>(silo, None, key, Due);
-                        let _left_to_the_next_look = ask(told).await;
+                        let _left_to_the_next_look = ask(silo, told).await;
                     })));
                     let enough = pin!(silo.binding().sleep(patience));
                     let late = match select(waking, enough).await {
@@ -708,12 +715,15 @@ where
 {
     fn begin(boot: &mut Boot<S>, config: ScanConfig) {
         spawn_at_boot::<F, S>(boot, move |silo| {
-            let rouse = Rouse::new(silo);
+            let rouse = Rouse::new(silo.waiting());
             F::task(Beginning { rouse, config })
         });
-        boot.on_drain(|silo| async move {
-            let _silo_gone =
-                Delivery::<F>::send::<S, LookoutApi<I, Q>, _>(silo, None, (), Rest).await;
+        boot.on_drain(|silo| {
+            let silo = silo.clone();
+            async move {
+                let _silo_gone =
+                    Delivery::<F>::send::<S, LookoutApi<I, Q>, _>(&silo, None, (), Rest).await;
+            }
         });
     }
 }
@@ -721,12 +731,12 @@ where
 impl<F, S, I, Q> Wake<F> for Rouse<S, I, Q>
 where
     F: Rouses<S, I, Q> + Makes<Rousing<S, I, Q>>,
-    S: 'static,
+    S: Silo,
     I: GrainInterface,
     Q: 'static,
 {
     fn due(&self, retry: Duration) -> F::Boxed<()> {
-        let rouse = Self::new(self.silo);
+        let rouse = Self::new(self.silo.clone());
         F::task(Rousing { rouse, retry })
     }
 
@@ -735,7 +745,7 @@ where
     }
 
     fn another(&self) -> Box<F::Wake> {
-        F::wake(Self::new(self.silo))
+        F::wake(Self::new(self.silo.clone()))
     }
 
     fn hash_into(&self, state: &mut dyn Hasher) {
@@ -767,30 +777,30 @@ where
     Q: Clone + 'static,
 {
     /// Has the silo's spawner do an errand; whether it took it.
-    fn start(silo: &'static S, patience: Duration) -> impl FnOnce(Errand<I, Q>) -> bool {
+    fn start(silo: &Held<S>, patience: Duration) -> impl FnOnce(Errand<I, Q>) -> bool {
         move |errand| {
             let running = Running {
-                silo,
                 patience,
                 errand,
+                silo: silo.waiting(),
             };
             spawn_detached(silo, F::task(running))
         }
     }
 
     /// Have the silo's clock wake `lookout` when it is to go on by itself.
-    async fn arm(silo: &'static S, lookout: &Lookout<I, Q>) -> Result<(), NoReply> {
-        let wake = F::wake(Rouse::new(silo));
+    async fn arm(silo: &Held<S>, lookout: &Lookout<I, Q>) -> Result<(), NoReply> {
+        let wake = F::wake(Rouse::new(silo.waiting()));
         let at = lookout.wake();
         let asked = Delivery::<F>::call::<S, ClockApi<F>, _>(silo, None, (), WakeAt { at, wake });
-        ask(asked).await?.map_err(|ClockFull| NoReply)
+        ask(silo, asked).await?.map_err(|ClockFull| NoReply)
     }
 
     async fn look(
         lookout: &mut Lookout<I, Q>,
         cx: &mut Cx<S, LookoutApi<I, Q>>,
     ) -> Result<(), NoReply> {
-        let silo = cx.silo();
+        let silo = cx.held();
         if lookout.next.is_none() && !hosts::<S, I, Q>(silo) {
             lookout.doing = Doing::Resting;
         }
@@ -813,7 +823,7 @@ where
         Paged { page }: Paged<I, Q>,
         cx: &mut Cx<S, LookoutApi<I, Q>>,
     ) -> Result<(), NoReply> {
-        let silo = cx.silo();
+        let silo = cx.held();
         let start = Self::start(silo, lookout.config.patience);
         lookout.paged(page, moment::<S, I, Q>(silo), start);
         if lookout.sleeps() {
@@ -826,7 +836,7 @@ where
         lookout: &mut Lookout<I, Q>,
         cx: &mut Cx<S, LookoutApi<I, Q>>,
     ) -> Result<(), NoReply> {
-        let silo = cx.silo();
+        let silo = cx.held();
         let start = Self::start(silo, lookout.config.patience);
         lookout.woken(moment::<S, I, Q>(silo), start);
         if lookout.sleeps() {

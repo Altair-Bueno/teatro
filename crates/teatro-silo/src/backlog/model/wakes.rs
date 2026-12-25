@@ -35,7 +35,7 @@ enum Kind {
 }
 
 /// Ends as it is dropped.
-enum Held {
+enum Started {
     Activation { _done: Done<Node> },
     Outcome { _underway: Underway<Node> },
 }
@@ -73,7 +73,7 @@ struct Waits {
 
 struct Grain {
     kind: Kind,
-    silo: &'static Node,
+    silo: Held<Node>,
     left: Most,
     backlog: Backlog<LaneApi, Node, LaneApiRequest>,
     mailbox: Mailbox<LaneApi, Node>,
@@ -88,7 +88,7 @@ struct Grain {
     built: usize,
     /// How many requests the grain took.
     taken: usize,
-    running: Vec<(usize, Held)>,
+    running: Vec<(usize, Started)>,
     /// The most that ever ran at once.
     peak: usize,
     drains: Vec<Waits>,
@@ -97,7 +97,7 @@ struct Grain {
 }
 
 impl Grain {
-    fn new(silo: &'static Node, kind: Kind, left: Most) -> Self {
+    fn new(silo: &Held<Node>, kind: Kind, left: Most) -> Self {
         let (asker, asks) = Wires::channel(Capacity::Unbounded);
         let (own, started) = Wires::channel(Capacity::Unbounded);
         let room = Capacity::from_const(8);
@@ -105,7 +105,7 @@ impl Grain {
         let (bell, wakes) = mpsc::channel();
         Self {
             kind,
-            silo,
+            silo: silo.clone(),
             left,
             backlog: Backlog::new(inbox, asks, room).hearing(Some(started)),
             mailbox,
@@ -125,8 +125,8 @@ impl Grain {
         }
     }
 
-    fn runs(&mut self, held: Held) {
-        self.running.push((self.built, held));
+    fn runs(&mut self, started: Started) {
+        self.running.push((self.built, started));
         self.built += 1;
         self.peak = self.peak.max(self.running.len());
     }
@@ -141,9 +141,9 @@ impl Grain {
         };
         let mut envelope = Envelope::internal((), run.into());
         if self.kind == Kind::Outcome {
-            let (underway, ended) = Underway::new(self.silo, Wanted::Reply);
+            let (underway, ended) = Underway::new(&self.silo, Wanted::Reply);
             envelope = envelope.outlasted_by(ended);
-            self.runs(Held::Outcome {
+            self.runs(Started::Outcome {
                 _underway: underway,
             });
         }
@@ -180,7 +180,7 @@ impl Grain {
             let (done, ending) = Wires::channel(Capacity::ONE);
             assert!(Wires::try_send(&self.own, Ask::Started(ending)).is_ok());
             assert_eq!(self.rung(), 0, "the grain woke itself");
-            self.runs(Held::Activation { _done: done });
+            self.runs(Started::Activation { _done: done });
         }
     }
 
@@ -291,7 +291,7 @@ fn what_ends_wakes_its_grain_only_for_a_drain(
     #[values(Kind::Activation, Kind::Outcome)] kind: Kind,
     #[case] most: Most,
 ) {
-    let silo = node();
+    let silo = &Held::of(node());
     let mut orders = alloc::vec![Vec::new()];
     let mut seen = HashSet::new();
     while let Some(order) = orders.pop() {

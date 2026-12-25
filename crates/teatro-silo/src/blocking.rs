@@ -27,6 +27,7 @@ use crate::context::downcast;
 use crate::delivery::Delivery;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
+use crate::handle::Held;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -79,7 +80,7 @@ impl<F> Delivery<F> {
     /// limit: the pool answers whatever it takes, also when `deadline` passed
     /// before the turn.
     pub(crate) async fn block<S>(
-        silo: &'static S,
+        silo: &Held<S>,
         deadline: Option<core::time::Duration>,
         work: Work,
     ) -> Result<Worked, CallError>
@@ -95,7 +96,7 @@ impl<F> Delivery<F> {
         })
         .await
         .map_err(|refusal| CallError::from(refusal.loss(HeldBack::default())))?;
-        let gone = Route::<BlockingApi>::host(silo)
+        let gone = <S as Route<BlockingApi>>::host(silo)
             .mailbox(silo, &())
             .is_none_or(|pool| ChannelsOf::<S>::room(pool).is_none());
         let reply = answer_of::<ChannelsOf<S>, _>(gone, &mut answered).await;

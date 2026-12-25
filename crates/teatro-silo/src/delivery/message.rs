@@ -30,7 +30,7 @@ use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::cluster::named;
 use crate::cluster::routed;
-use crate::context::Awaiting;
+use crate::context::Called;
 use crate::context::deadline_of;
 use crate::delivery::Delivery;
 use crate::delivery::grain::Refusal;
@@ -46,6 +46,7 @@ use crate::delivery::turn::Turn;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Reaches;
+use crate::handle::Held;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -62,7 +63,7 @@ fn on_turn<S: Silo>(turn: Option<&Turn<S>>, leaves_by: Duration) -> (Option<Dura
 }
 
 /// What the first try of a message for a grain of `J` may rest on.
-fn trust_at_first<J: GrainInterface, S: Route<J>>(silo: &'static S) -> Trust {
+fn trust_at_first<J: GrainInterface, S: Route<J>>(silo: &Held<S>) -> Trust {
     if named::<J, S>(silo).is_some() {
         Trust::ByName
     } else {
@@ -95,7 +96,7 @@ impl<F> Delivery<F> {
     /// gets no reply, and only a one-way message is handed back. The
     /// loss tells why it is.
     async fn post<S, J, M>(
-        silo: &'static S,
+        silo: &Held<S>,
         mut key: J::Key,
         msg: M,
         sink: Sink<S>,
@@ -213,7 +214,7 @@ impl<F> Delivery<F> {
     /// it by its name. When nobody knows whether it arrived, the activator
     /// hears so, and the next messages to the grain ask the directory.
     async fn address<S, J, M>(
-        silo: &'static S,
+        silo: &Held<S>,
         key: J::Key,
         msg: M,
         sink: Sink<S>,
@@ -261,7 +262,7 @@ impl<F> Delivery<F> {
                 ),
             ))]
     pub(crate) async fn send<S, J, M>(
-        silo: &'static S,
+        silo: &Held<S>,
         deadline: Option<Duration>,
         key: J::Key,
         msg: M,
@@ -274,7 +275,7 @@ impl<F> Delivery<F> {
         F: Crosses<S>,
         F: Carries<Envelope<ChannelApi<S>, S>, ChannelsOf<S>>,
     {
-        let sent = match Route::<J>::channel(silo).map(|through| through.mailbox()) {
+        let sent = match <S as Route<J>>::channel(silo).map(|through| through.mailbox()) {
             None => {
                 let terms = Terms::one_way(silo, deadline);
                 Self::post(silo, key, msg, Sink::ignore(), terms)
@@ -305,11 +306,11 @@ impl<F> Delivery<F> {
                 ),
             ))]
     pub(crate) async fn attempt<S, J, M>(
-        silo: &'static S,
+        silo: &Held<S>,
         deadline: Option<Duration>,
         key: J::Key,
         msg: M,
-    ) -> Result<Awaiting<S, M::Reply>, (M, Loss)>
+    ) -> Result<Called<S, M::Reply>, (M, Loss)>
     where
         S: Route<J>,
         J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
@@ -324,18 +325,18 @@ impl<F> Delivery<F> {
         let sink = Sink::calling(sender, decode, ends, expendable);
         let terms = Terms::awaited(deadline, ends, decode, true);
         match Self::post(silo, key, msg, sink, terms).await {
-            Ok(()) => Ok(Awaiting::called(silo, receiver, ends)),
+            Ok(()) => Ok(Called::spanned(receiver, ends)),
             Err((msg, _, loss)) => Err((msg, loss)),
         }
     }
 
     /// [`attempt`](Self::attempt), without telling why `msg` went nowhere.
     pub(crate) fn call<S, J, M>(
-        silo: &'static S,
+        silo: &Held<S>,
         deadline: Option<Duration>,
         key: J::Key,
         msg: M,
-    ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>>
+    ) -> impl Future<Output = Result<Called<S, M::Reply>, Undelivered<M>>>
     where
         S: Route<J>,
         J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
@@ -362,7 +363,7 @@ impl<F> Delivery<F> {
                 ),
             ))]
     pub(crate) async fn call_then<S, J, M>(
-        silo: &'static S,
+        silo: &Held<S>,
         deadline: Option<Duration>,
         key: J::Key,
         msg: M,
@@ -396,7 +397,7 @@ impl<F> Delivery<F> {
     /// it on from a silo that lost the grain, the activator then forgets that
     /// `peer` holds it, so that the next attempt asks the directory.
     pub(crate) async fn attempt_encoded<S, J>(
-        silo: &'static S,
+        silo: &Held<S>,
         peer: PeerOf<S>,
         (key, encoded): (J::Key, BufferOf<S>),
         attempt: BufferOf<S>,
@@ -424,8 +425,8 @@ impl<F> Delivery<F> {
             None,
         );
         let progress = match alloc::boxed::Box::pin(sending).await {
-            Offered::Sent => Awaiting::<S, Progress>::ending(silo, receiver, ends)
-                .reply()
+            Offered::Sent => Called::<S, Progress>::ending(receiver, ends)
+                .reply(silo)
                 .await
                 .ok(),
             Offered::Look(..)

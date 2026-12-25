@@ -36,6 +36,7 @@ use crate::cluster::FrameSize;
 use crate::config::HostConfig;
 use crate::flavor::Flavor;
 use crate::flavor::Makes;
+use crate::handle::Held;
 use crate::host::Boot;
 use crate::host::Mailbox;
 use crate::placement::Placed;
@@ -47,7 +48,7 @@ pub(crate) struct Served<S: Silo> {
     pub(crate) version: u16,
     pub(crate) inbound: Inbound<S>,
     pub(crate) eligibility: Eligibility<S>,
-    pub(crate) sharing: fn(&'static S) -> Sharing,
+    pub(crate) sharing: fn(&Held<S>) -> Sharing,
 }
 
 /// How a silo `S` of flavour `F`, which is [`Local`](crate::Local) or
@@ -119,7 +120,7 @@ impl<S: Silo, I: GrainInterface, F> Serves<S, I, F> for SiloOnly {
 /// struct Cellar;
 ///
 /// # use teatro::runtime::Fingerprint;
-/// # use teatro_silo::{BufferOf, Mail, Route};
+/// # use teatro_silo::{BufferOf, Held, Mail, Route};
 /// # impl<S: Silo, I: GrainInterface, F> Serves<S, I, F> for Cellar
 /// # where
 /// #     Anywhere: Serves<S, I, F>,
@@ -132,7 +133,7 @@ impl<S: Silo, I: GrainInterface, F> Serves<S, I, F> for SiloOnly {
 /// #     }
 /// #     fn handover() -> Option<
 /// #         fn(
-/// #             &'static S,
+/// #             &Held<S>,
 /// #             &I::Key,
 /// #             Mail<I, S>,
 /// #         ) -> (Mail<I, S>, Option<(Fingerprint, BufferOf<S>, BufferOf<S>)>),
@@ -172,21 +173,17 @@ impl<S: Silo, I: GrainInterface, F> Seeks<S, I, F> for SiloOnly {
 
 /// Which grains of `I` pinned or pooled on `silo` it advertises: the keys
 /// its host serves, encoded by `codec` in at most `size.limit` bytes.
-fn held<I, S>(silo: &'static S, codec: &CodecOf<S>, size: FrameSize) -> Vec<Eligible<BufferOf<S>>>
+fn held<I, S>(silo: &Held<S>, codec: &CodecOf<S>, size: FrameSize) -> Vec<Eligible<BufferOf<S>>>
 where
     I: GrainInterface<Key: Hash>,
     S: Route<I>,
     CodecOf<S>: Encode<I::Key>,
 {
-    Route::<I>::host(silo).eligible(silo, codec, size)
+    <S as Route<I>>::host(silo).eligible(silo, codec, size)
 }
 
 /// Which grains of `I` silo `S` advertises it may host.
-fn eligible<I, S>(
-    silo: &'static S,
-    codec: &CodecOf<S>,
-    size: FrameSize,
-) -> Vec<Eligible<BufferOf<S>>>
+fn eligible<I, S>(silo: &Held<S>, codec: &CodecOf<S>, size: FrameSize) -> Vec<Eligible<BufferOf<S>>>
 where
     I: GrainInterface<Placement: Placed<S, I>>,
     S: Silo,
@@ -209,7 +206,7 @@ where
         version: I::VERSION,
         inbound: received::<F, I, S>,
         eligibility,
-        sharing: |silo| Route::<I>::host(silo).sharing(),
+        sharing: |silo| <S as Route<I>>::host(silo).sharing(),
     });
     boot.route(routing);
 }

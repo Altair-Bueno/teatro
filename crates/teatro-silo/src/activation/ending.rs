@@ -32,6 +32,7 @@ use crate::delivery::Delivery;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Reaches;
+use crate::handle::Held;
 use crate::host::Ask;
 use crate::host::ChannelsOf;
 use crate::host::Done;
@@ -58,8 +59,8 @@ where
     /// lives. It hears this during its own turns too. The caller
     /// still holds what the drains wait for, so that each asks what
     /// was lost only after this.
-    async fn tell_loss(silo: &'static S, loss: Ask<S>) {
-        if let Some(asker) = Route::<I>::host(silo).asker().cloned() {
+    async fn tell_loss(silo: &Held<S>, loss: Ask<S>) {
+        if let Some(asker) = <S as Route<I>>::host(silo).asker().cloned() {
             let _activator_gone =
                 Delivery::<F>::offer_for(silo, asker, None, loss, |loss| loss).await;
         }
@@ -67,17 +68,17 @@ where
 
     /// Hand `msg` to the activator of `I`, waiting for room while
     /// its mailbox is full; `false` when it is gone.
-    async fn tell<M>(silo: &'static S, msg: M) -> bool
+    async fn tell<M>(silo: &Held<S>, msg: M) -> bool
     where
         M: teatro::Message,
         <ActivatorApi<I, S, Mail<I, S>> as GrainInterface>::Request: From<M>,
     {
-        let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
+        let Some(activator) = <S as Route<I>>::host(silo).activator().cloned() else {
             return false;
         };
         let mut msg = msg;
         loop {
-            let until = delivery::until(silo, None);
+            let until = delivery::until::<S>(silo, None);
             let offered = Delivery::<F>::offer(silo, activator.clone(), until, msg, |msg| {
                 Envelope::internal((), msg.into())
             })
@@ -96,7 +97,7 @@ where
     /// meanwhile, the activator [tells](Ask::Look) as the drain is
     /// about to return. After the `last` time, no outcome activates a grain any
     /// more.
-    pub(super) async fn drain(silo: &'static S, until: Option<Duration>, last: bool) -> Drained {
+    pub(super) async fn drain(silo: &Held<S>, until: Option<Duration>, last: bool) -> Drained {
         let (done, finished) = ChannelsOf::<S>::channel(Capacity::ONE);
         // The activator, which looks later, waits for nothing once this is
         // late.
@@ -137,13 +138,13 @@ where
     /// hears of those given up before this ends, but for the
     /// [expendable](crate::host::Sink::expendable) ones.
     async fn hand_parked(
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         unread: Unread<I, S, Mail<I, S>>,
         window: Option<Duration>,
     ) {
         let next = || {
-            let timeout = delivery::until(silo, None);
+            let timeout = delivery::until::<S>(silo, None);
             window.map_or(timeout, |window| window.min(timeout))
         };
         let mut cutoff = next();
@@ -181,11 +182,11 @@ where
     /// too. The `leftovers` are handed on whatever the windows of the
     /// drains.
     pub(super) async fn end(
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         done: Done<S>,
         generation: u64,
-        leftovers: Leftovers<I, S>,
+        leftovers: Leftovers<'_, I, S>,
         unsaved: bool,
     ) {
         if unsaved {
@@ -240,14 +241,14 @@ where
     /// most likely fail to start the same way, and handing them on
     /// could go on for ever, so they are given up here, which the
     /// activator hears before this ends.
-    pub(super) async fn unserved(
-        silo: &'static S,
+    pub(super) async fn unserved<'s>(
+        silo: &'s Held<S>,
         key: &I::Key,
         unread: Unread<I, S, Mail<I, S>>,
-        held: Option<Unrun<I, S, Mail<I, S>>>,
+        held: Option<Unrun<'s, I, S, Mail<I, S>>>,
         served: bool,
         fenced: bool,
-    ) -> Leftovers<I, S> {
+    ) -> Leftovers<'s, I, S> {
         let leftovers = leftovers::<I, S>(silo, unread, held).await;
         if fenced || served || leftovers.is_empty() {
             return leftovers;
@@ -264,11 +265,11 @@ where
 
     /// [`end`](Self::end) an activation that was loaded, and trace it.
     pub(super) fn retire(
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         done: Done<S>,
         generation: u64,
-        leftovers: Leftovers<I, S>,
+        leftovers: Leftovers<'_, I, S>,
         unsaved: bool,
     ) -> impl Future<Output = ()> {
         #[cfg(feature = "tracing")]
@@ -301,18 +302,18 @@ async fn hold_drains<S: Silo>(mut stop: Stop<S>) {
 }
 
 /// What an activation that ends never ran.
-type Leftovers<I, S> = Vec<Unrun<I, S, Mail<I, S>>>;
+type Leftovers<'a, I, S> = Vec<Unrun<'a, I, S, Mail<I, S>>>;
 
 /// What an activation that ends never ran: `held`, then every
 /// request `unread` in its inbox, which takes no more, including
 /// those a sender had room reserved for. An attempt among them
 /// goes unanswered, as whoever keeps its messages tries again: it
 /// is neither handed on, which could run it twice, nor lost.
-async fn leftovers<I, S>(
-    silo: &'static S,
+async fn leftovers<'s, I, S>(
+    silo: &'s Held<S>,
     mut unread: Unread<I, S, Mail<I, S>>,
-    held: Option<Unrun<I, S, Mail<I, S>>>,
-) -> Leftovers<I, S>
+    held: Option<Unrun<'s, I, S, Mail<I, S>>>,
+) -> Leftovers<'s, I, S>
 where
     I: GrainInterface,
     S: Route<I>,

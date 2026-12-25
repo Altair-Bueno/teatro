@@ -647,7 +647,8 @@ pub use teatro::system::Undeliverable;
 ///     let running = node.start(binding.clone())?;
 ///
 ///     let serving = async {
-///         let mut counter = running.client().grain::<CounterApi>(1_u8);
+///         let client = running.client();
+///         let mut counter = client.grain::<CounterApi>(1_u8);
 ///         assert_eq!(counter.add(2).await?, 2);
 ///
 ///         assert!(running.drain(DrainConfig::default()).await.is_clean());

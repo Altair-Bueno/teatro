@@ -27,6 +27,7 @@ use crate::delivery::times::Whereabouts;
 use crate::delivery::times::until;
 use crate::delivery::times::wait_out;
 use crate::flavor::Reaches;
+use crate::handle::Held;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -42,7 +43,7 @@ impl<F> Delivery<F> {
     /// `trust` and `crosses`, with `until` when `foreign`, with the
     /// silo it came `from` and as `need` says.
     pub(crate) async fn resolve<J, S, R>(
-        silo: &'static S,
+        silo: &Held<S>,
         activator: Mailbox<ActivatorApi<J, S, R>, S>,
         key: J::Key,
         until: Duration,
@@ -80,11 +81,11 @@ impl<F> Delivery<F> {
     /// may still answer then. One that is gone, as once the tasks of this silo
     /// ended, is not waited for: without them a sleep may end at once, and the
     /// caller would ask over and over.
-    fn wait_to_ask<S: Silo, T: 'static>(
-        silo: &'static S,
+    fn wait_to_ask<'a, S: Silo, T: 'static>(
+        silo: &'a Held<S>,
         activator: &<ChannelsOf<S> as Channels>::Sender<T>,
         until: Duration,
-    ) -> impl Future<Output = bool> + use<F, S, T> {
+    ) -> impl Future<Output = bool> + use<'a, F, S, T> {
         let answers = ChannelsOf::<S>::room(activator).is_some();
         async move { answers && wait_out(silo, Duration::ZERO, until).await }
     }
@@ -93,7 +94,7 @@ impl<F> Delivery<F> {
     /// `key`, for the response timeout. An activation of it still
     /// retiring here is waited for first. Without a network it is
     /// [nowhere](Whereabouts::Nowhere) at once.
-    pub(crate) async fn await_host<J, S>(silo: &'static S, key: J::Key) -> Whereabouts
+    pub(crate) async fn await_host<J, S>(silo: &Held<S>, key: J::Key) -> Whereabouts
     where
         J: GrainInterface<Key: Hash>,
         S: Route<J>,
@@ -102,7 +103,7 @@ impl<F> Delivery<F> {
         if silo.network().is_none() {
             return Whereabouts::Nowhere;
         }
-        let Some(activator) = Route::<J>::host(silo).activator().cloned() else {
+        let Some(activator) = <S as Route<J>>::host(silo).activator().cloned() else {
             return Whereabouts::Somewhere;
         };
         let mut nowhere_until = None;
@@ -237,7 +238,7 @@ impl<F> Delivery<F> {
         reason = "every argument is part of the delivery and none belongs with another"
     )]
     pub(crate) async fn deliver_to<J, S, R, T>(
-        silo: &'static S,
+        silo: &Held<S>,
         host: Reach<J, S, R>,
         key: J::Key,
         value: T,
@@ -360,7 +361,7 @@ impl<F> Delivery<F> {
     /// no activation could be started for it, its mailbox stayed
     /// full, or it lives on another silo.
     pub(crate) async fn deliver<J, S, T>(
-        silo: &'static S,
+        silo: &Held<S>,
         key: J::Key,
         value: T,
         deadline: Option<Duration>,
@@ -398,7 +399,7 @@ impl<F> Delivery<F> {
     /// grains of `J` carry on this silo, such as a message of one of
     /// the other interfaces the grain implements.
     pub(crate) async fn deliver_mail<J, S>(
-        silo: &'static S,
+        silo: &Held<S>,
         key: J::Key,
         request: Mail<J, S>,
         deadline: Option<Duration>,
@@ -436,7 +437,7 @@ impl<F> Delivery<F> {
     /// `ends`, when the caller of that message stops waiting, or
     /// for the response timeout.
     pub(crate) async fn evict<J, S>(
-        silo: &'static S,
+        silo: &Held<S>,
         key: J::Key,
         peer: PeerOf<S>,
         ends: Option<Duration>,
@@ -445,7 +446,7 @@ impl<F> Delivery<F> {
         S: Route<J>,
         F: Reaches<J, S, Mail<J, S>>,
     {
-        let Some(activator) = Route::<J>::host(silo).activator().cloned() else {
+        let Some(activator) = <S as Route<J>>::host(silo).activator().cloned() else {
             return;
         };
         let until = until(silo, ends);
@@ -459,7 +460,7 @@ impl<F> Delivery<F> {
     /// [`deliver`](Self::deliver), without a deadline, and waiting for a host
     /// as `need` says.
     pub(crate) async fn deliver_told<J, S, T>(
-        silo: &'static S,
+        silo: &Held<S>,
         key: J::Key,
         value: T,
         need: Need,

@@ -64,6 +64,8 @@ use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::flavor::TaskOf;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::ReceiptSender;
 use crate::host::Reply;
@@ -107,10 +109,10 @@ struct Pending<S: Silo> {
 
 /// Decodes the reply to a call from another silo, and hands it on.
 struct Decoding<S: Silo> {
-    silo: &'static S,
     encoded: BufferOf<S>,
     decode: Decoder<S>,
     to: ReplySender<S>,
+    silo: Waiting<S>,
 }
 
 impl<F, S: Silo> Job<F> for Decoding<S> {
@@ -118,12 +120,13 @@ impl<F, S: Silo> Job<F> for Decoding<S> {
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            silo,
             encoded,
             decode,
             to,
+            silo,
         } = self;
         async move {
+            let Some(silo) = silo.hold() else { return };
             let outcome = silo
                 .network()
                 .and_then(|network| decode(&network.codec, encoded.as_ref()))
@@ -388,7 +391,7 @@ impl<S: Silo> Calls<S> {
 
     /// Give every place given back since the last turn to the next request
     /// waiting for it, and go on with the queues.
-    fn absorb(&mut self, silo: &'static S) {
+    fn absorb(&mut self, silo: &Held<S>) {
         let now = silo.binding().now();
         self.absorb_places(now);
         self.catch_up(now);
@@ -620,7 +623,7 @@ impl<S: Silo> Calls<S> {
     /// leaves again.
     fn answer(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         Answer { id, reply }: Answer<BufferOf<S>>,
     ) -> Option<Decoding<S>> {
         self.expire(silo.binding().now());
@@ -635,10 +638,10 @@ impl<S: Silo> Calls<S> {
         }
         match reply {
             Ok(encoded) => Some(Decoding {
-                silo,
                 encoded,
                 decode,
                 to,
+                silo: silo.waiting(),
             }),
             Err(error) => {
                 let _caller_gone = ChannelsOf::<S>::try_send(&to, Err(error));
@@ -654,7 +657,7 @@ impl<S: Silo> Calls<S> {
         }
     }
 
-    fn turn<M: Message<Reply = ()>>(&mut self, silo: &'static S, msg: M)
+    fn turn<M: Message<Reply = ()>>(&mut self, silo: &Held<S>, msg: M)
     where
         Self: Takes<M>,
     {
@@ -729,7 +732,7 @@ where
         msg: M,
         cx: &mut Cx<S, CallsApi<S>>,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        self.turn(cx.silo(), msg);
+        self.turn(cx.held(), msg);
         ready(Ok(()))
     }
 }
@@ -744,7 +747,7 @@ where
         msg: Answer<BufferOf<S>>,
         cx: &mut Cx<S, CallsApi<S>>,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        let silo = cx.silo();
+        let silo = cx.held();
         self.absorb(silo);
         let unplaced = self.answer(silo, msg).and_then(|decoding| {
             let decoding = <S::Flavor as Makes<Decoding<S>>>::task(decoding);

@@ -21,6 +21,7 @@ use super::*;
 use crate::backlog::Backlog;
 use crate::backlog::Glance;
 use crate::backlog::look;
+use crate::handle::Held;
 use crate::host::Asker;
 
 type Answer = <Wires as Channels>::Receiver<Resolved<ModelApi, Node, u32>>;
@@ -482,7 +483,7 @@ impl World {
                 };
                 let (silo, asker) = (self.silo, self.asker.clone());
                 let woke = self.asking(async {
-                    let woke = first.woke(silo, &asker).await;
+                    let woke = first.woke(&Held::of(silo), &asker).await;
                     (woke, first)
                 });
                 self.drains[at].first = Some(woke.1);
@@ -513,7 +514,7 @@ impl World {
             Phase::LooksAgain => {
                 let first = self.drains[at].first.take();
                 let (silo, asker) = (self.silo, self.asker.clone());
-                let drained = self.asking(look(silo, asker, first, NOW));
+                let drained = self.asking(look(&Held::of(silo), asker, first, NOW));
                 self.drains[at].cut_short |= !drained.is_clean();
                 self.check(at);
                 Phase::Over
@@ -574,7 +575,7 @@ impl World {
         match event {
             Event::Begins(at) => {
                 let (silo, asker) = (self.silo, self.asker.clone());
-                let first = self.asking(async { Glance::at(silo, &asker).await });
+                let first = self.asking(async { Glance::at(&Held::of(silo), &asker).await });
                 self.drains[at].first = Some(first);
                 self.drains[at].seen = self.woken;
                 self.drains[at].lost = self.lost();

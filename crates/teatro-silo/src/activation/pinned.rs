@@ -51,6 +51,8 @@ use crate::flavor::MakesOn;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::Envelope;
 use crate::host::Host;
@@ -65,11 +67,29 @@ pub(crate) type Requests<G, S> = Backlog<Of<G>, S, <Of<G> as GrainInterface>::Re
 /// The task of a pinned grain, called `name` if it panics.
 pub(crate) struct PinnedLoop<G: Grain, S: Silo> {
     name: &'static str,
-    silo: &'static S,
     /// The key it is told it was activated for, if it serves only one.
     key: Option<Key<G>>,
     grain: G,
     backlog: Requests<G, S>,
+    silo: Waiting<S>,
+}
+
+impl<G: Grain, S: Silo> PinnedLoop<G, S> {
+    fn new(
+        silo: &Held<S>,
+        name: &'static str,
+        key: Option<Key<G>>,
+        grain: G,
+        backlog: Requests<G, S>,
+    ) -> Self {
+        Self {
+            name,
+            key,
+            grain,
+            backlog: backlog.serving(silo),
+            silo: silo.waiting(),
+        }
+    }
 }
 
 impl<F: Runs<G, S>, G: Pinned, S: Silo> Job<F> for PinnedLoop<G, S> {
@@ -78,22 +98,24 @@ impl<F: Runs<G, S>, G: Pinned, S: Silo> Job<F> for PinnedLoop<G, S> {
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
             name,
-            silo,
             key,
             grain,
             backlog,
+            silo,
         } = self;
-        let backlog = backlog.serving(silo);
-        fatal(name, run_pinned::<F, G, S>(silo, key, grain, backlog))
+        fatal(name, async move {
+            let Some(silo) = silo.hold() else { return };
+            run_pinned::<F, G, S>(&silo, key, grain, backlog).await;
+        })
     }
 }
 
 /// The task of a pool of grains `G`, as [`run_pool`] runs it.
 struct PoolLoop<G: Grain, S: Silo> {
-    silo: &'static S,
     key: Key<G>,
     members: NonZeroUsize,
     backlog: Requests<G, S>,
+    silo: Waiting<S>,
 }
 
 impl<F: Runs<G, S>, G: Pinned + Default, S: Silo> Job<F> for PoolLoop<G, S> {
@@ -101,16 +123,15 @@ impl<F: Runs<G, S>, G: Pinned + Default, S: Silo> Job<F> for PoolLoop<G, S> {
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            silo,
             key,
             members,
             backlog,
+            silo,
         } = self;
-        let backlog = backlog.serving(silo);
-        fatal(
-            Of::<G>::NAME,
-            run_pool::<F, G, S>(silo, key, members, backlog),
-        )
+        fatal(Of::<G>::NAME, async move {
+            let Some(silo) = silo.hold() else { return };
+            run_pool::<F, G, S>(&silo, key, members, backlog).await;
+        })
     }
 }
 
@@ -170,7 +191,7 @@ impl<F: Runs<G, S>, G: Pinned + Default, S: Silo> Job<F> for PoolJob<G, S> {
 /// The task that runs `grain` as a pinned grain serving every key, reading
 /// `backlog`; called `name` if it panics.
 pub(crate) fn pinned_task<F, G, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     name: &'static str,
     grain: G,
     backlog: Requests<G, S>,
@@ -180,17 +201,11 @@ where
     G: Pinned,
     S: Silo,
 {
-    F::task(PinnedLoop {
-        name,
-        silo,
-        key: None,
-        grain,
-        backlog,
-    })
+    F::task(PinnedLoop::new(silo, name, None, grain, backlog))
 }
 
 async fn run_pinned<F, G, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     key: Option<Key<G>>,
     mut grain: G,
     mut backlog: Requests<G, S>,
@@ -199,6 +214,7 @@ async fn run_pinned<F, G, S>(
     G: Pinned,
     S: Silo,
 {
+    let mut cx = None;
     let mut held = key.and_then(|key| {
         fatal_call(Of::<G>::NAME, F::activated).map(|request| {
             let envelope: Turn<F, G, S> = Envelope::request(key, request, Some(ACTIVATED));
@@ -224,12 +240,18 @@ async fn run_pinned<F, G, S>(
             continue;
         }
         if F::access(&envelope.request) == Access::Read {
-            held =
-                Turns::<F, G, S>::read_batch(silo, &grain, (ticket, envelope), &mut backlog).await;
+            held = Turns::<F, G, S>::read_batch(
+                silo,
+                &mut cx,
+                &grain,
+                (ticket, envelope),
+                &mut backlog,
+            )
+            .await;
             continue;
         }
         let mut turn = pin!(in_span(silo, envelope, |envelope| {
-            Turns::<F, G, S>::unstored(silo, &mut grain, envelope)
+            Turns::<F, G, S>::unstored(silo, &mut cx, &mut grain, envelope)
         }));
         let _outcome_is_the_callers = poll_fn(|cx| {
             backlog.hear(cx);
@@ -246,7 +268,7 @@ async fn run_pinned<F, G, S>(
 /// when no silo can reach it: the host was dropped before a silo was started
 /// with it, or its key was given twice and the later pool took its place.
 async fn run_pool<F, G, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     key: Key<G>,
     members: NonZeroUsize,
     mut backlog: Requests<G, S>,
@@ -292,25 +314,32 @@ async fn run_pool<F, G, S>(
                     backlog.finish(ticket);
                     continue;
                 }
-                let member = idle.pop().map_or_else(
-                    || (fatal_call(Of::<G>::NAME, G::default), Some(key.clone())),
-                    |grain| (grain, None),
+                let (member, new) = idle.pop().map_or_else(
+                    || {
+                        let grain = fatal_call(Of::<G>::NAME, G::default);
+                        ((grain, None), Some(key.clone()))
+                    },
+                    |member| (member, None),
                 );
-                let turn = serve::<F, G, S>(silo, member, envelope);
+                let turn = serve::<F, G, S>(silo, member, new, envelope);
                 busy.push(turn.map(move |member| (ticket, member)));
             }
         }
     }
 }
 
+/// A member of a pool, with the context of its turns once it had one.
+type Member<G, S> = (G, Option<Cx<S, Of<G>>>);
+
 /// One turn of a pool member on `envelope`, after starting it as the grain of
-/// its key when it is new. Hands the member back, unless it failed to start,
-/// which refuses the request: no turn of it ran.
+/// the key `new` when it is new. Hands the member back, unless it failed to
+/// start, which refuses the request: no turn of it ran.
 async fn serve<F, G, S>(
-    silo: &'static S,
-    (mut grain, new): (G, Option<Key<G>>),
+    silo: &Held<S>,
+    (mut grain, mut cx): Member<G, S>,
+    new: Option<Key<G>>,
     mut envelope: Turn<F, G, S>,
-) -> Option<G>
+) -> Option<Member<G, S>>
 where
     F: Runs<G, S>,
     G: Grain,
@@ -322,7 +351,7 @@ where
         let first = Envelope::request(key, request, Some(ACTIVATED));
         let waiting = Unrun::new(silo, envelope);
         let started = in_span(silo, first, |first| {
-            Turns::<F, G, S>::unstored(silo, &mut grain, first)
+            Turns::<F, G, S>::unstored(silo, &mut cx, &mut grain, first)
         });
         let started = started.await;
         envelope = waiting.take();
@@ -333,16 +362,16 @@ where
     }
     if F::access(&envelope.request) == Access::Read {
         in_span(silo, envelope, |envelope| {
-            Turns::<F, G, S>::query(silo, &grain, envelope)
+            Turns::<F, G, S>::query(silo, Some(&mut cx), &grain, envelope)
         })
         .await;
     } else {
         let _outcome_is_the_callers = in_span(silo, envelope, |envelope| {
-            Turns::<F, G, S>::unstored(silo, &mut grain, envelope)
+            Turns::<F, G, S>::unstored(silo, &mut cx, &mut grain, envelope)
         })
         .await;
     }
-    Some(grain)
+    Some((grain, cx))
 }
 
 /// A grain that flavour `F` pins on silo `S`, each for its key, as
@@ -394,14 +423,15 @@ where
     Key<G>: Hash,
     S: Silo,
 {
-    let start = move |silo, key, grain, backlog| {
-        make(PinnedJob(PinnedLoop {
-            name: Of::<G>::NAME,
+    let start = move |silo: &Held<S>, key, grain, backlog| {
+        let name = Of::<G>::NAME;
+        make(PinnedJob(PinnedLoop::new(
             silo,
-            key: Some(key),
+            name,
+            Some(key),
             grain,
             backlog,
-        }))
+        )))
     };
     host_keys::<F, G, S, G>(boot, config.mailbox, &config, grains, start)
 }
@@ -452,13 +482,7 @@ where
     <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, F>>::pinned(boot);
     let (mailbox, lane, backlog) = Backlog::open(config.mailbox, boot.asks());
     spawn_at_boot::<F, S>(boot, move |silo| {
-        make(PinnedJob(PinnedLoop {
-            name,
-            silo,
-            key: None,
-            grain,
-            backlog,
-        }))
+        make(PinnedJob(PinnedLoop::new(silo, name, None, grain, backlog)))
     });
     let lanes = Lanes {
         any: lane,
@@ -512,12 +536,12 @@ where
     Key<G>: Hash,
     S: Silo,
 {
-    let start = move |silo, key, (), backlog| {
+    let start = move |silo: &Held<S>, key, (), backlog: Requests<G, S>| {
         make(PoolJob(PoolLoop {
-            silo,
             key,
             members: config.members,
-            backlog,
+            backlog: backlog.serving(silo),
+            silo: silo.waiting(),
         }))
     };
     let keys = keys.into_iter().map(|key| (key, ()));
@@ -532,7 +556,7 @@ fn host_keys<F, G, S, T>(
     mailbox: Capacity,
     elsewhere: &HostConfig,
     keys: impl IntoIterator<Item = (Key<G>, T)>,
-    start: impl FnOnce(&'static S, Key<G>, T, Requests<G, S>) -> F::Boxed<()> + Copy + 'static,
+    start: impl FnOnce(&Held<S>, Key<G>, T, Requests<G, S>) -> F::Boxed<()> + Copy + 'static,
 ) -> Host<Of<G>, S>
 where
     F: Spawns<S::Binding>,

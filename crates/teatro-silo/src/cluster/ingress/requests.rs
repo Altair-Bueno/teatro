@@ -30,6 +30,7 @@ use crate::cluster::BufferOf;
 use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::delivery::Times;
+use crate::handle::Held;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Done;
@@ -43,7 +44,7 @@ use crate::host::Stop;
 
 /// What the silo's ingress takes in, and what holds up its drains until it
 /// left.
-pub(super) type Held<S> = (Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, Passage<S>);
+pub(super) type Entry<S> = (Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, Passage<S>);
 
 /// Where links, or the silo itself, queue what its ingress takes in.
 pub(super) type Incoming<S> = Inbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
@@ -161,7 +162,7 @@ pub(super) struct Requests<S: Silo> {
     inboxes: [Incoming<S>; 4],
     /// What the inboxes held as a drain that retired its activations was
     /// heard, which that drain waits for, and which goes first.
-    queued: VecDeque<Held<S>>,
+    queued: VecDeque<Entry<S>>,
     /// The calls and one-way messages that came back, which the ingress keeps
     /// until they leave again.
     pub(super) keeping: Keeping<S>,
@@ -199,13 +200,13 @@ pub(super) fn shutting<S: Silo>(boot: &mut Boot<S>) -> [Stop<S>; 3] {
 }
 
 /// Whether this silo may send on a frame that `origin` sent it.
-pub(super) fn may_send_on<S: Silo>(silo: &'static S, origin: &PeerOf<S>) -> bool {
+pub(super) fn may_send_on<S: Silo>(silo: &Held<S>, origin: &PeerOf<S>) -> bool {
     silo.network()
         .is_some_and(|network| network.me != *origin && network.max_forwards > 0)
 }
 
 /// Whether `from` is another silo.
-pub(super) fn is_peer<S: Silo>(silo: &'static S, from: &PeerOf<S>) -> bool {
+pub(super) fn is_peer<S: Silo>(silo: &Held<S>, from: &PeerOf<S>) -> bool {
     silo.network().is_some_and(|network| network.me != *from)
 }
 
@@ -239,9 +240,9 @@ impl<S: Silo> Requests<S> {
     /// while what the ingress still sends goes on.
     pub(super) fn poll_next(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Held<S>>> {
+    ) -> Poll<Option<Entry<S>>> {
         loop {
             self.hear(silo, cx);
             self.close(silo, cx);
@@ -273,7 +274,7 @@ impl<S: Silo> Requests<S> {
     }
 
     /// The next request of the inboxes, `None` once they all ended.
-    fn poll_inboxes(&mut self, silo: &'static S, cx: &mut Context<'_>) -> Poll<Option<Held<S>>> {
+    fn poll_inboxes(&mut self, silo: &Held<S>, cx: &mut Context<'_>) -> Poll<Option<Entry<S>>> {
         let mut ended = true;
         for _ in 0..self.inboxes.len() {
             let [first, ..] = &mut self.inboxes;
@@ -298,7 +299,7 @@ impl<S: Silo> Requests<S> {
     /// Let `held` in, with a place among the requests of peers if it is one.
     /// `None` when it was declined, as its deadline passed or as a call found
     /// no place, or set aside until there is one.
-    fn admit(&mut self, silo: &'static S, held: Held<S>) -> Option<Held<S>> {
+    fn admit(&mut self, silo: &Held<S>, held: Entry<S>) -> Option<Entry<S>> {
         let (envelope, passage) = held;
         if envelope.expired(silo) {
             decline(envelope.sink, Declined::Busy);
@@ -335,7 +336,7 @@ impl<S: Silo> Requests<S> {
     /// What `envelope` holds up.
     fn hold(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         envelope: &Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
     ) -> Passage<S> {
         let entering = match &envelope.request {
@@ -376,7 +377,7 @@ impl<S: Silo> Requests<S> {
     /// A drain looks for losses once it is let go, so it is told of them
     /// before. And as a loss may follow the beginning of a drain at any time,
     /// that is read after the losses.
-    fn hear(&mut self, silo: &'static S, cx: &mut Context<'_>) {
+    fn hear(&mut self, silo: &Held<S>, cx: &mut Context<'_>) {
         while let Poll::Ready(Some(drain)) = ChannelsOf::<S>::poll_recv(&mut self.retired, cx) {
             for at in 0..self.inboxes.len() {
                 while let Some(envelope) = ChannelsOf::<S>::try_recv(&mut self.inboxes[at]) {
@@ -413,7 +414,7 @@ impl<S: Silo> Requests<S> {
     /// of them has room, give up what the ingress [keeps](Self::keeping): not
     /// before, as the calls grain may have said that it was let go. Tell the
     /// stop of each that is lost, and then let it go.
-    fn close(&mut self, silo: &'static S, cx: &mut Context<'_>) {
+    fn close(&mut self, silo: &Held<S>, cx: &mut Context<'_>) {
         while let Poll::Ready(Some(stop)) = ChannelsOf::<S>::poll_recv(&mut self.stopping, cx) {
             for inbox in &mut self.inboxes {
                 ChannelsOf::<S>::close(inbox);
@@ -468,7 +469,7 @@ impl<S: Silo> Requests<S> {
 /// grain let go of leaves `keeping` untold, as nobody waits for it any more, or
 /// its loss was told before; whatever else that grain allows stays there.
 fn turn_away<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     keeping: &mut Keeping<S>,
     envelope: Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
 ) -> bool {
@@ -507,7 +508,7 @@ fn turn_away<S: Silo>(
 /// as it stops. Whether it is a one-way message or an outcome, which the stop
 /// counts.
 fn give_up<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     from: &PeerOf<S>,
     frame: &Frame<BufferOf<S>, PeerOf<S>>,
     loss: Loss,
@@ -554,7 +555,6 @@ pub(super) mod tests {
     use super::Requests;
     use crate::activator::model::Node;
     use crate::activator::model::THIS;
-    use crate::activator::model::node;
     use crate::binding::Capacity;
     use crate::binding::Channels;
     use crate::cluster::Loss;
@@ -562,6 +562,7 @@ pub(super) mod tests {
     use crate::context::downcast;
     use crate::delivery::Need;
     use crate::delivery::Times;
+    use crate::handle::Held;
     use crate::host::ChannelsOf;
     use crate::host::Done;
     use crate::host::Envelope;
@@ -633,6 +634,10 @@ pub(super) mod tests {
         )
     }
 
+    fn node() -> Held<Node> {
+        Held::of(crate::activator::model::node())
+    }
+
     /// What a frame of `kind` holds up, once `requests` took it from a link.
     fn take(ends: &Ends, requests: &mut Requests<Node>, kind: Kind) -> Passage<Node> {
         let receive = Receive {
@@ -642,7 +647,7 @@ pub(super) mod tests {
         let queued = Envelope::new((), receive.into(), Sink::nobody(), None);
         assert!(Wires::try_send(&ends.link, queued).is_ok());
         let cx = &mut Context::from_waker(Waker::noop());
-        let Poll::Ready(Some((_, passage))) = requests.poll_next(node(), cx) else {
+        let Poll::Ready(Some((_, passage))) = requests.poll_next(&node(), cx) else {
             panic!("the ingress takes nothing");
         };
         passage
@@ -675,7 +680,7 @@ pub(super) mod tests {
     /// maybe, so it is told of the last one before.
     #[test]
     fn drains_hear_of_a_loss_before_they_are_let_go() {
-        let silo = node();
+        let silo = &node();
         let cx = &mut Context::from_waker(Waker::noop());
         let (ends, mut requests) = ingress(Capacity::Unbounded);
         let passage = take(&ends, &mut requests, Kind::Call(1));
@@ -701,7 +706,7 @@ pub(super) mod tests {
     /// that one is lost.
     #[test]
     fn drains_hear_nothing_of_the_loss_of_an_expendable_reply() {
-        let silo = node();
+        let silo = &node();
         let cx = &mut Context::from_waker(Waker::noop());
         let (ends, mut requests) = ingress(Capacity::Unbounded);
         let passage = take(&ends, &mut requests, Kind::Outcome);
@@ -724,7 +729,7 @@ pub(super) mod tests {
     /// here, while the ingress is hearing the drains.
     #[test]
     fn drains_that_begin_while_others_are_heard_hear_of_a_loss() {
-        let silo = node();
+        let silo = &node();
         let cx = &mut Context::from_waker(Waker::noop());
         let (ends, mut requests) = ingress(Capacity::Unbounded);
         let mut passage = take(&ends, &mut requests, Kind::Send);
@@ -750,7 +755,7 @@ pub(super) mod tests {
     #[test]
     fn drains_hear_of_a_loss_however_much_the_ingress_took_before() -> Result<(), Box<dyn Error>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let silo = node();
+        let silo = &node();
         for spent in 0.. {
             let (ends, mut requests) = ingress(Capacity::Unbounded);
             let passage = take(&ends, &mut requests, Kind::Call(1));
@@ -794,12 +799,12 @@ pub(super) mod tests {
         };
         let (told, mut lost) = Wires::channel(Capacity::Unbounded);
         assert!(Wires::try_send(&ends.shutters[2], told).is_ok());
-        assert!(requests.poll_next(node(), cx).is_pending());
+        assert!(requests.poll_next(&node(), cx).is_pending());
         assert!(Wires::poll_recv(&mut lost, cx).is_pending());
 
         let (receipt, mut answer) = Wires::channel(Capacity::ONE);
         Wires::send(first, from_a_peer(Sink::awaiting(receipt)));
-        assert!(requests.poll_next(node(), cx).is_pending());
+        assert!(requests.poll_next(&node(), cx).is_pending());
         let Some(Ok(declined)) = Wires::try_recv(&mut answer) else {
             panic!("the link does not hear that the silo took nothing");
         };
@@ -808,7 +813,7 @@ pub(super) mod tests {
         assert!(Wires::poll_recv(&mut lost, cx).is_pending());
 
         Wires::send(second, from_a_peer(Sink::nobody()));
-        assert!(requests.poll_next(node(), cx).is_pending());
+        assert!(requests.poll_next(&node(), cx).is_pending());
         assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(Some(())));
         assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(None));
     }
@@ -827,14 +832,14 @@ pub(super) mod tests {
         };
         let (told, mut lost) = Wires::channel(Capacity::Unbounded);
         assert!(Wires::try_send(&ends.shutters[2], told).is_ok());
-        assert!(requests.poll_next(node(), cx).is_pending());
+        assert!(requests.poll_next(&node(), cx).is_pending());
 
         let (sender, mut words) = Wires::channel(WORDS_AND_REPLY);
         let sink = Sink::telling(Waiter::Answer(sender));
         let frame = frame(kind);
         let brought = Envelope::new((), Receive { from: 2, frame }.into(), sink, None);
         Wires::send(room, brought);
-        assert!(requests.poll_next(node(), cx).is_pending());
+        assert!(requests.poll_next(&node(), cx).is_pending());
         let Some(Receipt::Told(Ok(declined))) = Wires::try_recv(&mut words) else {
             panic!("the link does not hear whether the silo took the frame");
         };
@@ -860,7 +865,7 @@ pub(super) mod tests {
         };
         for id in 0..4 {
             let frame = frame(Kind::Send);
-            let times = Times::of(node(), &frame.header, &THIS, true);
+            let times = Times::of(&node(), &frame.header, &THIS, true);
             let kept = Kept {
                 from: 2,
                 frame,
@@ -887,7 +892,7 @@ pub(super) mod tests {
         }
         let (told, mut lost) = Wires::channel(Capacity::Unbounded);
         assert!(Wires::try_send(&ends.shutters[2], told).is_ok());
-        assert!(requests.poll_next(node(), cx).is_pending());
+        assert!(requests.poll_next(&node(), cx).is_pending());
         for _ in 0..3 {
             assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(Some(())));
         }
@@ -907,7 +912,7 @@ pub(super) mod tests {
         #[case] door: usize,
         #[case] other: Kind,
     ) {
-        let silo = node();
+        let silo = &node();
         let cx = &mut Context::from_waker(Waker::noop());
         let (ends, mut requests) = ingress(Capacity::Unbounded);
         let mut before = take(&ends, &mut requests, kind);

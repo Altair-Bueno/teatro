@@ -24,7 +24,7 @@ use teatro::system::IngressApiRequest;
 use teatro::system::Kind;
 use teatro::system::Receive;
 
-use super::Held;
+use super::Entry;
 use super::Requests;
 use super::tests::Ends;
 use super::tests::frame;
@@ -37,6 +37,7 @@ use crate::activator::model::node_at;
 use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::cluster::ingress::receipts::took;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Finished;
@@ -165,7 +166,7 @@ struct Live {
     /// When it is over while it is set aside.
     ends: u8,
     /// Once taken, and whether it has a place then.
-    taken: Option<(Held<Node>, bool)>,
+    taken: Option<(Entry<Node>, bool)>,
     told: ReplyReceiver<Node>,
 }
 
@@ -185,7 +186,7 @@ impl Wake for Woken {
 }
 
 struct World {
-    silos: Arc<[&'static Node]>,
+    silos: Arc<[Held<Node>]>,
     ends: Ends,
     requests: Requests<Node>,
     waker: Waker,
@@ -200,7 +201,7 @@ struct World {
 }
 
 impl World {
-    fn new(budget: Budget, silos: Arc<[&'static Node]>) -> Self {
+    fn new(budget: Budget, silos: Arc<[Held<Node>]>) -> Self {
         let (ends, requests) = ingress(Capacity::from_const(budget.limit));
         let (wakes, woken) = Wires::channel(Capacity::ONE);
         let mut world = Self {
@@ -274,7 +275,7 @@ impl World {
     /// A request of `sort` that the ingress read, and lets in now.
     fn crosses(&mut self, sort: Sort) -> (u8, bool) {
         let (envelope, came) = self.sent(sort);
-        let silo = self.silos[usize::from(self.now)];
+        let silo = &self.silos[usize::from(self.now)];
         let passage = self.requests.hold(silo, &envelope);
         if let Some(held) = self.requests.admit(silo, (envelope, passage)) {
             self.taken(held, &mut [None; 2]);
@@ -367,7 +368,7 @@ impl World {
     fn run(&mut self, anyway: bool) {
         let waker = self.waker.clone();
         let cx = &mut Context::from_waker(&waker);
-        let silo = self.silos[usize::from(self.now)];
+        let silo = &self.silos[usize::from(self.now)].clone();
         let mut last = [None; 2];
         let mut runs = Wires::try_recv(&mut self.woken).is_some() || anyway;
         while runs {
@@ -383,7 +384,7 @@ impl World {
     }
 
     /// The ingress handed out `held`, after the `last` through each door.
-    fn taken(&mut self, held: Held<Node>, last: &mut [Option<u8>; 2]) {
+    fn taken(&mut self, held: Entry<Node>, last: &mut [Option<u8>; 2]) {
         let IngressApiRequest::Receive(receive) = &held.0.request else {
             return self.check(false, "something else came");
         };
@@ -517,7 +518,7 @@ impl World {
 /// order goes on as from there.
 struct Explorer {
     budget: Budget,
-    silos: Arc<[&'static Node]>,
+    silos: Arc<[Held<Node>]>,
     seen: HashMap<String, u64>,
     events: Vec<Event>,
 }
@@ -566,7 +567,7 @@ impl Explorer {
 #[case::crossing_at_two_places(Budget { limit: 2, sends: 3, outcomes: 1, crossing: 2, ..Budget::default() })]
 fn every_order_keeps_the_limit_and_the_drains_right(#[case] budget: Budget) {
     let silos = (0..=budget.ticks)
-        .map(|now| node_at(NOW + Duration::from_secs(now.into())))
+        .map(|now| Held::of(node_at(NOW + Duration::from_secs(now.into()))))
         .collect();
     let mut explorer = Explorer {
         budget,

@@ -113,24 +113,24 @@ struct Hearing {
 }
 
 impl Hearing {
-    fn new(told: &<Wires as Channels>::Sender<Told>) -> &'static Self {
+    fn new(told: &<Wires as Channels>::Sender<Told>) -> Held<Self> {
         Self::on(Sleepy(None), told)
     }
 
     /// Such a silo, whose sleeps end once what comes with it is dropped.
     fn timed(
         told: &<Wires as Channels>::Sender<Told>,
-    ) -> (&'static Self, <Wires as Channels>::Receiver<()>) {
+    ) -> (Held<Self>, <Wires as Channels>::Receiver<()>) {
         let (asleep, sleeping) = Wires::channel(Capacity::ONE);
         (Self::on(Sleepy(Some(asleep)), told), sleeping)
     }
 
-    fn on(binding: Sleepy, told: &<Wires as Channels>::Sender<Told>) -> &'static Self {
-        Box::leak(Box::new(Self {
+    fn on(binding: Sleepy, told: &<Wires as Channels>::Sender<Told>) -> Held<Self> {
+        Held::of(Box::leak(Box::new(Self {
             binding,
             config: SiloConfig::default(),
             told: told.clone(),
-        }))
+        })))
     }
 }
 
@@ -623,7 +623,7 @@ impl<'a> Stopping<'a> {
 #[case::room_used_late_by_a_pool(Bounds { members: 2, mailbox: 1, calls: 0, one_way: 2, rooms: 2, looks: 0 })]
 fn every_message_ends_once_and_its_sender_hears_how(#[case] bounds: Bounds) {
     let mut told = Wires::channel(Capacity::Unbounded);
-    let silo = Hearing::new(&told.0);
+    let silo = &Hearing::new(&told.0);
     let mut seen = HashSet::new();
     let mut orders = vec![Vec::new()];
     while let Some(order) = orders.pop() {
@@ -675,7 +675,7 @@ impl<C> Handle<Note, C> for Keeper {
 #[test]
 fn a_stop_waits_for_a_call_that_has_room_at_a_pinned_grain() {
     let mut told = Wires::channel(Capacity::Unbounded);
-    let silo = Hearing::new(&told.0);
+    let silo = &Hearing::new(&told.0);
     let (asker, asks) = Wires::channel(Capacity::Unbounded);
     let (mailbox, _lane, backlog) = Backlog::open(Capacity::ONE, asks);
     let mut grain = pinned_task::<Local, Keeper, Hearing>(silo, "a keeper", Keeper, backlog);
@@ -719,6 +719,7 @@ fn a_stop_waits_for_a_call_that_has_room_at_a_pinned_grain() {
 fn a_stop_is_cut_short_when_a_sender_keeps_its_room() {
     let mut told = Wires::channel(Capacity::Unbounded);
     let (silo, sleeping) = Hearing::timed(&told.0);
+    let silo = &silo;
     let (asker, asks) = Wires::channel(Capacity::Unbounded);
     let (mailbox, _lane, backlog) = Backlog::open(Capacity::ONE, asks);
     let mut grain = pinned_task::<Local, Keeper, Hearing>(silo, "a keeper", Keeper, backlog);
@@ -756,11 +757,11 @@ fn a_stop_is_cut_short_when_a_sender_keeps_its_room() {
 #[test]
 fn a_stop_closes_the_grains_that_drains_wait_for_in_their_own_ways() {
     let told = Wires::channel(Capacity::Unbounded);
-    let silo = Hearing::new(&told.0);
+    let silo = &Hearing::new(&told.0);
     let mut boot = Boot::new();
     let (_mailbox, _lane, backlog) = Backlog::open(Capacity::ONE, boot.last_asks());
     let mut grain = pinned_task::<Local, Keeper, Hearing>(silo, "a keeper", Keeper, backlog);
-    let Ok(running) = boot.start(silo) else {
+    let Ok(running) = boot.start(silo.leaked()) else {
         panic!("the silo did not start");
     };
     let mut stop = pin!(running.stop(DrainConfig::default()));
@@ -773,7 +774,7 @@ fn a_stop_closes_the_grains_that_drains_wait_for_in_their_own_ways() {
 #[test]
 fn a_stop_waits_for_a_task_that_has_room_at_the_spawner() {
     let mut told = Wires::channel(Capacity::Unbounded);
-    let silo = Hearing::new(&told.0);
+    let silo = &Hearing::new(&told.0);
     let (asker, asks) = Wires::channel(Capacity::Unbounded);
     let (mailbox, _lane, backlog) = Backlog::open(Capacity::ONE, asks);
     let mut spawner = backlog.serving(silo);
@@ -817,7 +818,7 @@ fn a_stop_waits_for_a_task_that_has_room_at_the_spawner() {
 fn a_stop_tells_of_activations_that_started_after_the_last_look() {
     for (before, after) in [(1, 0), (0, 1), (2, 1)] {
         let told = Wires::channel(Capacity::Unbounded);
-        let silo = Hearing::new(&told.0);
+        let silo = &Hearing::new(&told.0);
         let (asker, asks) = Wires::channel(Capacity::Unbounded);
         let (own, heard) = Wires::channel(Capacity::Unbounded);
         let (_mailbox, _lane, backlog) =

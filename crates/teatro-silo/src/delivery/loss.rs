@@ -16,6 +16,7 @@ use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::delivery::times::Need;
 use crate::delivery::times::gives_up;
+use crate::handle::Held;
 use crate::host::Envelope;
 use crate::host::Mail;
 use crate::host::Sink;
@@ -46,7 +47,7 @@ pub(crate) fn refused(outcome: &Result<crate::host::Reply, CallError>) -> bool {
 
 /// Refuse `envelope`, for which no turn may begin, as its deadline passed or
 /// its grain takes no such request: the silo hears of a one-way message.
-pub(crate) fn refuse<J, S, R>(silo: &'static S, envelope: Envelope<J, S, R>)
+pub(crate) fn refuse<J, S, R>(silo: &Held<S>, envelope: Envelope<J, S, R>)
 where
     J: GrainInterface,
     S: Silo,
@@ -67,7 +68,7 @@ type To = (Fingerprint, u16, Fingerprint);
 /// interface, version and message `to`, for `loss`; `grain` is its name and
 /// key, when known, for the trace.
 pub(crate) fn report<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     to: To,
     loss: Loss,
     grain: Option<(&'static str, &dyn core::fmt::Debug)>,
@@ -78,7 +79,7 @@ pub(crate) fn report<S: Silo>(
 /// What the silo hears of a one-way message `to` a grain that it gave up for
 /// `loss`.
 pub(crate) fn given_up<S: Silo>(
-    silo: &S,
+    silo: &Held<S>,
     (interface, version, message): To,
     loss: Loss,
 ) -> crate::cluster::Undeliverable<PeerOf<S>> {
@@ -91,7 +92,7 @@ pub(crate) fn given_up<S: Silo>(
         waits: None,
         leave: None,
         hops: 0,
-        trace: crate::cluster::sender(silo),
+        trace: crate::cluster::sender::<S>(silo),
     };
     crate::cluster::Undeliverable {
         header,
@@ -103,7 +104,7 @@ pub(crate) fn given_up<S: Silo>(
 
 /// When this silo [gives up](gives_up) the call of another
 /// silo that `sink` answers, if it is one.
-pub(super) fn given_up_by<S: Silo>(silo: &'static S, sink: &Sink<S>) -> Option<Duration> {
+pub(super) fn given_up_by<S: Silo>(silo: &Held<S>, sink: &Sink<S>) -> Option<Duration> {
     let (origin, _) = sink.caller()?;
     gives_up(silo, &origin, sink.ends()?, false)
 }
@@ -111,7 +112,7 @@ pub(super) fn given_up_by<S: Silo>(silo: &'static S, sink: &Sink<S>) -> Option<D
 /// [`give_up`] on `envelope`, queued for the grain `key`, naming
 /// its message if it can cross to another silo.
 pub(crate) fn give_up_queued<J, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     key: &J::Key,
     mut envelope: Envelope<J, S, Mail<J, S>>,
     loss: Loss,
@@ -119,7 +120,7 @@ pub(crate) fn give_up_queued<J, S>(
     J: GrainInterface<Key: Hash>,
     S: Route<J>,
 {
-    let message = match Route::<J>::host(silo).handover() {
+    let message = match <S as Route<J>>::host(silo).handover() {
         Some(handover) => {
             let (mail, crossing) = handover(silo, key, envelope.request);
             envelope.request = mail;
@@ -136,7 +137,7 @@ pub(crate) fn give_up_queued<J, S>(
 /// [hears](Silo::undelivered) of a one-way message, as a frame
 /// from itself.
 pub(crate) fn give_up<J, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     envelope: Envelope<J, S, Mail<J, S>>,
     message: Option<Fingerprint>,
     loss: Loss,

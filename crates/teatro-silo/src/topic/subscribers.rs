@@ -71,6 +71,7 @@ use crate::flavor::Job;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Mail;
 use crate::host::finished;
@@ -149,11 +150,11 @@ impl<T: Topic, J: Receives<R>, R: Delivery<T>, E: 'static> Virtual for Subscribe
 /// The task sending `item` as message `M` to each of `subscribers`, all at
 /// once, which says whether all of them took it.
 pub(super) struct Delivering<S: Silo, T: Topic, J: GrainInterface, M: Delivery<T>> {
-    pub(super) silo: &'static S,
     pub(super) subscribers: Vec<(J::Key, M::Context)>,
     pub(super) item: T::Item,
     #[cfg(feature = "tracing")]
     pub(super) span: tracing::Span,
+    pub(super) silo: Waiting<S>,
 }
 
 impl<F, S, T, J, M> Job<F> for Delivering<S, T, J, M>
@@ -168,14 +169,17 @@ where
 
     fn run(self) -> impl Future<Output = bool> + 'static {
         let Self {
-            silo,
             subscribers,
             item,
             #[cfg(feature = "tracing")]
             span,
+            silo,
         } = self;
         let deliveries = async move {
-            let item = &item;
+            let Some(silo) = silo.hold() else {
+                return false;
+            };
+            let (silo, item) = (&silo, &item);
             let deliver_one = |(subscriber, context): (J::Key, M::Context)| {
                 let subscriber = GrainId::<J>::new(subscriber);
                 #[cfg(feature = "tracing")]
@@ -184,7 +188,7 @@ where
                     let delivery = M::from((context.clone(), item.clone()));
                     let key = subscriber.key().clone();
                     let asked = Sending::<F>::attempt::<S, J, _>(silo, None, key, delivery);
-                    async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
+                    async move { confirmed(silo, asked.await.map_err(|(_item, loss)| loss)?).await }
                 });
                 #[cfg(feature = "tracing")]
                 let delivering = tracing::Instrument::instrument(delivering, span);
@@ -224,20 +228,24 @@ where
 /// counted it waits also for those handed on since. It says whether all it ran
 /// itself were taken; the others tell the spawner.
 struct SharingOut<F: Flavor, S: Silo> {
-    silo: &'static S,
     first: F::Boxed<bool>,
     others: Vec<F::Boxed<bool>>,
+    silo: Waiting<S>,
 }
 
 impl<F: Starts<S>, S: Silo> Job<F> for SharingOut<F, S> {
     type Output = bool;
 
-    fn run(self) -> impl Future<Output = bool> + 'static {
+    async fn run(self) -> bool {
         let Self {
-            silo,
             first,
             others,
+            silo,
         } = self;
+        let Some(silo) = silo.hold() else {
+            return false;
+        };
+        let silo = &silo;
         let (ends, ended) = ChannelsOf::<S>::channel(Capacity::ONE);
         let sharing = join_all(others.into_iter().map(|task| {
             let ends = Some(ends.clone());
@@ -250,11 +258,9 @@ impl<F: Starts<S>, S: Silo> Job<F> for SharingOut<F, S> {
             }
         }));
         drop(ends);
-        async move {
-            let (first, others) = join(first, sharing).await;
-            finished::<S>(ended).await;
-            first && others.into_iter().all(|took| took)
-        }
+        let (first, others) = join(first, sharing).await;
+        finished::<S>(ended).await;
+        first && others.into_iter().all(|took| took)
     }
 }
 
@@ -266,24 +272,23 @@ impl<S: SharedRoute<SpawnApi<SendTask>>> Makes<SharingOut<Self, S>, bool> for Sh
 
 impl<T: Topic, J: Receives<M>, M: Delivery<T>, E: 'static> Subscribers<T, J, M, E> {
     /// Hand `item`, for every subscriber, to one task.
-    fn publish<F, S>(
+    fn publish<'a, F, S>(
         &self,
         item: &T::Item,
-        cx: &Cx<S, SubscribersApi<T, J, M>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + use<F, S, T, J, M, E>
+        cx: &'a Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + use<'a, F, S, T, J, M, E>
     where
         F: Starts<S> + Makes<Delivering<S, T, J, M>, bool> + Makes<SharingOut<F, S>, bool>,
         S: Silo,
         T::Item: Clone,
     {
-        let silo = cx.silo();
+        let silo = cx.held();
         let per_task = silo.config().deliveries_per_task.limit();
         let mut tasks =
             self.subscribers
                 .chunks(per_task.unwrap_or(usize::MAX))
                 .map(|subscribers| {
                     F::task(Delivering {
-                        silo,
                         subscribers: subscribers.to_vec(),
                         item: item.clone(),
                         #[cfg(feature = "tracing")]
@@ -292,11 +297,12 @@ impl<T: Topic, J: Receives<M>, M: Delivery<T>, E: 'static> Subscribers<T, J, M, 
                             cx.id().key(),
                             M::NAME,
                         ),
+                        silo: silo.waiting(),
                     })
                 });
         let first = tasks.next();
         let others: Vec<F::Boxed<bool>> = tasks.collect();
-        let deadline = until(silo, cx.deadline());
+        let deadline = until::<S>(silo, cx.deadline());
         async move {
             let Some(first) = first else {
                 return Ok(());
@@ -305,9 +311,9 @@ impl<T: Topic, J: Receives<M>, M: Delivery<T>, E: 'static> Subscribers<T, J, M, 
                 first
             } else {
                 F::task(SharingOut {
-                    silo,
                     first,
                     others,
+                    silo: silo.waiting(),
                 })
             };
             let left = deadline.saturating_sub(silo.binding().now());
@@ -342,11 +348,11 @@ where
         }: Subscribe<J::Key, M::Context>,
         cx: &mut Cx<S, SubscribersApi<T, J, M>>,
     ) -> Result<(), NoReply> {
-        let (silo, deadline, stream) = (cx.silo(), cx.deadline(), cx.id().key().clone());
+        let (silo, deadline, stream) = (cx.held(), cx.deadline(), cx.id().key().clone());
         let enlist = Enlist(SubscriberType::of::<T, J, M>());
         let asked =
             Sending::<S::Flavor>::call::<S, StreamApi<T>, _>(silo, deadline, stream, enlist);
-        ask(asked).await?;
+        ask(silo, asked).await?;
         self.subscribe(subscriber, context);
         Ok(())
     }

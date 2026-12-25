@@ -388,10 +388,9 @@ where
         Transmit(frame): Transmit<Bytes, Peer>,
         cx: &mut Cx<S, LinkApi<Bytes, Peer>>,
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> {
-        let silo = cx.silo();
         let to = cx.id().key().clone();
-        let sent = self.transmit(silo.binding().now(), to, frame, |departure| {
-            <<S as Silo>::Flavor as Departs<S>>::depart(silo, departure)
+        let sent = self.transmit(cx.silo().binding().now(), to, frame, |departure| {
+            <<S as Silo>::Flavor as Departs<S>>::depart(cx.share_silo(), departure)
         });
         ready(Ok(sent))
     }

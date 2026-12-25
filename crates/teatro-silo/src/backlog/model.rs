@@ -42,6 +42,7 @@ use crate::activator::model::Node;
 use crate::activator::model::node;
 use crate::binding::Capacity;
 use crate::binding::Channels;
+use crate::handle::Held;
 use crate::host::Ask;
 use crate::host::Asker;
 use crate::host::ChannelsOf;
@@ -160,7 +161,7 @@ struct Drain {
 }
 
 struct World {
-    silo: &'static Node,
+    silo: Held<Node>,
     host: Host<LaneApi, Node>,
     mailbox: Mailbox<LaneApi, Node>,
     /// `None` once the spawner is gone.
@@ -207,7 +208,7 @@ fn over(finished: &mut Finished<Node>) -> bool {
 }
 
 impl World {
-    fn new(silo: &'static Node, budget: Budget) -> Self {
+    fn new(silo: &Held<Node>, budget: Budget) -> Self {
         let (asker, asks) = Wires::channel(Capacity::Unbounded);
         let room = Capacity::from_const(budget.mailbox);
         let (mailbox, mut lane, mut backlog) =
@@ -223,7 +224,7 @@ impl World {
             ..Lanes::default()
         };
         Self {
-            silo,
+            silo: silo.clone(),
             host: Host::pinned(HashMap::new(), Some(mailbox.clone())).with_lanes(lanes),
             mailbox,
             spawner: Some(backlog),
@@ -261,9 +262,9 @@ impl World {
             Some(1..) => MAILBOX,
             Some(0) | None => LANE,
         };
-        let (silo, ends) = (self.silo, self.ends.0.clone());
-        let sent = self.host.try_deliver_beside(silo, (), task, |key, task| {
-            let (underway, ended) = Underway::new(silo, Wanted::Reply);
+        let (silo, ends) = (self.silo.clone(), self.ends.0.clone());
+        let sent = self.host.try_deliver_beside(&silo, (), task, |key, task| {
+            let (underway, ended) = Underway::new(&silo, Wanted::Reply);
             let run = Run {
                 task,
                 underway: Some(underway),
@@ -289,7 +290,7 @@ impl World {
         let task = self.built;
         self.built += 1;
         let ends = self.ends.0.clone();
-        let sent = self.host.try_deliver(self.silo, (), task, |key, task| {
+        let sent = self.host.try_deliver(&self.silo, (), task, |key, task| {
             let run = Run {
                 task,
                 underway: None,
@@ -314,11 +315,11 @@ impl World {
         let task = self.built;
         self.built += 1;
         self.outcomes.push(task);
-        let (silo, ends) = (self.silo, self.ends.0.clone());
+        let (silo, ends) = (self.silo.clone(), self.ends.0.clone());
         let sent =
             self.host
-                .try_deliver(silo, (), (part_of, sharing), |key, (part_of, sharing)| {
-                    let (underway, ended) = Underway::new(silo, Wanted::Reply);
+                .try_deliver(&silo, (), (part_of, sharing), |key, (part_of, sharing)| {
+                    let (underway, ended) = Underway::new(&silo, Wanted::Reply);
                     let run = Run {
                         task,
                         underway: Some(underway),
@@ -676,7 +677,7 @@ impl World {
     mailbox: 1, shares: 1, others: 2, drains: 1, looks: 1, stops: true, ..Budget::default()
 })]
 fn every_outcome_ends_once_and_drains_wait_for_it(#[case] budget: Budget) {
-    let silo = node();
+    let silo = &Held::of(node());
     let mut seen = HashSet::new();
     let mut orders = alloc::vec![Vec::new()];
     while let Some(order) = orders.pop() {

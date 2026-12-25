@@ -154,10 +154,9 @@ where
         Publish(item): Publish<T>,
         cx: &mut Cx<S, TopicApi<T>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        let silo = cx.silo();
         // Fixed before the first attempt, so that none starts the time anew.
         let until = self.timer.now().saturating_add(self.resend_for);
-        let letter = self.letter(cx.id().key(), &item, sender(silo));
+        let letter = self.letter(cx.id().key(), &item, sender(cx.silo()));
         async move {
             let published = if let Some(letter) = &letter {
                 let attempt = || self.attempt(letter);
@@ -170,7 +169,7 @@ where
                 Err(Loss::Undecodable)
             };
             published.map_err(|loss| {
-                given_up::<TopicApi<T>, Publish<T>, S>(silo, loss);
+                given_up::<TopicApi<T>, Publish<T>, S>(cx.share_silo(), loss);
                 NoReply
             })
         }

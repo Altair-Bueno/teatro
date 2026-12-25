@@ -142,10 +142,10 @@ use core::time::Duration;
 use duplicate::duplicate;
 use teatro::Dispatch;
 use teatro::Grain;
-use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::runtime::Access;
@@ -163,7 +163,6 @@ use teatro::system::Renew;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_silo::Binding as _;
-use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::Domain;
 use teatro_silo::Route;
@@ -249,15 +248,12 @@ impl<B: 'static, P: 'static> Asking<B, P> {
 }
 
 /// The peer that the table of `silo` names for `find`.
-async fn find_local<S, P>(silo: &'static S, find: FindRoute<P>) -> Result<Option<P>, NoReply>
+async fn find_local<C, P>(cx: &mut C, find: FindRoute<P>) -> Result<Option<P>, NoReply>
 where
-    S: Silo + Route<RoutesApi<P>>,
+    C: OnSilo<RoutesApi<P>, FindRoute<P>>,
     P: Send + 'static,
 {
-    let table = GrainId::<RoutesApi<P>>::new(());
-    let asked = Client::new(silo).request_local(&table, find).await;
-    let asked = asked.map_err(|_undelivered| NoReply)?;
-    asked.reply().await.map_err(NoReply::from)
+    cx.call_on_silo(&(), find).await.map_err(NoReply::from)
 }
 
 impl<D: Grain> Grain for Beyond<D> {
@@ -302,7 +298,7 @@ where
             Ok(asking) => asking,
             Err(request) => return self.inner.dispatch(request, cx, responder).await,
         };
-        match find_local(cx.silo(), sought).await {
+        match find_local(cx, sought).await {
             Ok(Some(peer)) => asking.routed(peer, responder),
             Ok(None) => {
                 let request = asking.unrouted();
@@ -325,7 +321,7 @@ where
             Ok(asking) => asking,
             Err(request) => return self.inner.query(request, cx, responder).await,
         };
-        match find_local(cx.silo(), sought).await {
+        match find_local(cx, sought).await {
             Ok(Some(peer)) => asking.routed(peer, responder),
             Ok(None) => {
                 let request = asking.unrouted();

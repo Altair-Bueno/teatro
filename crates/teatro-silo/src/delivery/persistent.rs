@@ -31,6 +31,7 @@ use crate::delivery::times::until;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Reaches;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
@@ -47,7 +48,7 @@ impl<F> Delivery<F> {
     /// A message for a grain that this silo neither hosts nor reaches is
     /// refused, as without a channel: every attempt to run it would fail.
     pub(super) async fn keep<S, J, M>(
-        silo: &'static S,
+        silo: &Held<S>,
         channel: Option<Mailbox<ChannelApi<S>, S>>,
         deadline: Option<Duration>,
         key: J::Key,
@@ -61,7 +62,10 @@ impl<F> Delivery<F> {
         F: Crosses<S>,
         F: Carries<Envelope<ChannelApi<S>, S>, ChannelsOf<S>>,
     {
-        if matches!(Route::<J>::host(silo).target(silo, &key), Target::Refused) {
+        if matches!(
+            <S as Route<J>>::host(silo).target(silo, &key),
+            Target::Refused
+        ) {
             return Err((msg, Loss::Refused));
         }
         let deadline = deadline_of::<S, M>(silo, deadline);
@@ -86,7 +90,7 @@ impl<F> Delivery<F> {
     /// there is room or until `until`: where the answers come, or
     /// `None` when it was not queued.
     pub(crate) async fn ask<S, T>(
-        silo: &'static S,
+        silo: &Held<S>,
         channel: Mailbox<ChannelApi<S>, S>,
         until: Duration,
         msg: impl FnOnce(ReplySender<S>) -> T,
@@ -118,7 +122,7 @@ impl<F> Delivery<F> {
     /// Have the persistent channel of `J` delete the message it keeps
     /// for the grain `key` at `position`, if it has it.
     pub(crate) async fn delete_entry<S, J>(
-        silo: &'static S,
+        silo: &Held<S>,
         key: J::Key,
         position: u64,
     ) -> Result<bool, CallError>
@@ -130,7 +134,7 @@ impl<F> Delivery<F> {
         F: Crosses<S>,
         F: Carries<Envelope<ChannelApi<S>, S>, ChannelsOf<S>>,
     {
-        let channel = Route::<J>::channel(silo).and_then(|it| it.mailbox());
+        let channel = <S as Route<J>>::channel(silo).and_then(|it| it.mailbox());
         let key = silo
             .codec()
             .and_then(|codec| encode::<BufferOf<S>, _, _>(codec, &key, silo.config().into()));

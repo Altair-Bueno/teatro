@@ -10,7 +10,6 @@ use teatro::Persistence;
 use teatro::Virtual;
 use teatro::runtime::Access;
 use teatro::system::ETag;
-use teatro::system::Held;
 use teatro::system::Progress;
 use teatro::system::StoreApi;
 use teatro::system::Unrunnable;
@@ -29,8 +28,10 @@ use crate::attempt::Work;
 use crate::attempt::held;
 use crate::binding::Binding as _;
 use crate::binding::Route;
+use crate::context::Cx;
 use crate::flavor::Reaches;
 use crate::flavor::Runs;
+use crate::handle::Held;
 use crate::host::Envelope;
 use crate::host::Mail;
 use crate::host::Reply;
@@ -68,21 +69,23 @@ where
     /// `None` when the grain could not be saved or cleared and the
     /// activation must end.
     pub(super) async fn write_turn(
-        silo: &'static S,
+        silo: &Held<S>,
+        cx: &mut Option<Cx<S, Of<G>>>,
         id: &GrainId<Of<G>>,
-        mut grain: G,
-        expected: Option<ETag>,
+        (mut grain, expected): (G, Option<ETag>),
         unsaved: &mut Unsaved,
         fence: &mut Fencing<S>,
         envelope: Turn<F, G, S>,
     ) -> Option<(G, Option<ETag>)> {
         let deadline = envelope.deadline();
-        let Envelope { request, sink, .. } = envelope;
+        let Envelope {
+            key, request, sink, ..
+        } = envelope;
         let settled = grain.settled().map(core::mem::take);
         let (handled, reply) =
-            Turns::<F, G, S>::handle(silo, &mut grain, id.clone(), request, deadline, &sink).await;
+            Turns::<F, G, S>::handle(silo, cx, &mut grain, key, request, deadline, &sink).await;
         restore(&mut grain, settled);
-        let deferral = Route::<Of<G>>::host(silo).deferral();
+        let deferral = <S as Route<Of<G>>>::host(silo).deferral();
         let kept = match handled.unwrap_or(Persistence::Save) {
             Persistence::Skip => {
                 sink.complete(reply);
@@ -130,13 +133,14 @@ where
     /// which may be repeated no more than a write, waits for a later
     /// save.
     async fn entry_turn(
-        silo: &'static S,
+        silo: &Held<S>,
+        cx: &mut Option<Cx<S, Of<G>>>,
         grain: &mut G,
         (channel, position): (ChannelId, u64),
         envelope: Turn<F, G, S>,
     ) -> Persistence {
         let asked = if F::access(&envelope.request) == Access::Read {
-            Turns::<F, G, S>::query(silo, grain, envelope).await;
+            Turns::<F, G, S>::query(silo, Some(cx), grain, envelope).await;
             Persistence::Defer
         } else {
             let deadline = envelope.deadline();
@@ -145,8 +149,7 @@ where
             } = envelope;
             let settled = grain.settled().map(core::mem::take);
             let (handled, reply) =
-                Turns::<F, G, S>::handle(silo, grain, GrainId::new(key), request, deadline, &sink)
-                    .await;
+                Turns::<F, G, S>::handle(silo, cx, grain, key, request, deadline, &sink).await;
             restore(grain, settled);
             sink.complete(reply);
             handled.unwrap_or(Persistence::Save)
@@ -162,7 +165,7 @@ where
     /// `progress` then tells, unless the silo's claims lapsed by the
     /// time the store answered. Returns as [`flush`](Storage::flush) does.
     async fn settle(
-        silo: &'static S,
+        silo: &Held<S>,
         id: &GrainId<Of<G>>,
         (grain, expected): (G, Option<ETag>),
         unsaved: &mut Unsaved,
@@ -194,13 +197,13 @@ where
     /// ran, and returns the grain and its tag, or `None` when it could
     /// not be saved and the activation must end.
     async fn run_entries(
-        silo: &'static S,
+        silo: &Held<S>,
+        cx: &mut Option<Cx<S, Of<G>>>,
         id: &GrainId<Of<G>>,
         mut kept: (G, Option<ETag>),
         unsaved: &mut Unsaved,
         (fence, mut asked): (&mut Fencing<S>, impl FnMut() -> bool),
-        progress: &mut Progress,
-        (attempt, request): (Attempted<F::Mailbox>, F::Mailbox),
+        (attempt, request, progress): (Attempted<F::Mailbox>, F::Mailbox, &mut Progress),
     ) -> (bool, Option<(G, Option<ETag>)>) {
         let Some(settled) = kept.0.settled() else {
             *progress = held(attempt.first, Unrunnable::Unsettled);
@@ -235,7 +238,7 @@ where
                 break;
             }
             let Some(request) = request else {
-                progress.held = Some(Held {
+                progress.held = Some(teatro::system::Held {
                     position,
                     why: Unrunnable::Undecodable,
                 });
@@ -247,7 +250,7 @@ where
             let at = (attempt.channel, position);
             progress.unsaved = Some(position);
             let asked = in_span(silo, envelope, |envelope| {
-                Self::entry_turn(silo, &mut kept.0, at, envelope)
+                Self::entry_turn(silo, cx, &mut kept.0, at, envelope)
             })
             .await;
             ran = Some(position);
@@ -276,19 +279,21 @@ where
     /// out of it as `attempt`, and answer how far they are settled.
     /// Returns as [`run_entries`](Self::run_entries) does.
     pub(super) async fn attempt_turn(
-        silo: &'static S,
-        id: &GrainId<Of<G>>,
+        silo: &Held<S>,
+        cx: &mut Option<Cx<S, Of<G>>>,
         kept: (G, Option<ETag>),
         unsaved: &mut Unsaved,
         ending: (&mut Fencing<S>, impl FnMut() -> bool),
         attempt: Box<Attempted<F::Mailbox>>,
         envelope: Turn<F, G, S>,
     ) -> (bool, Option<(G, Option<ETag>)>) {
-        let Envelope { request, sink, .. } = envelope;
+        let Envelope {
+            key, request, sink, ..
+        } = envelope;
+        let id = &GrainId::new(key);
         let mut progress = Progress::default();
-        let entries = (*attempt, request);
-        let ended =
-            Self::run_entries(silo, id, kept, unsaved, ending, &mut progress, entries).await;
+        let entries = (*attempt, request, &mut progress);
+        let ended = Self::run_entries(silo, cx, id, kept, unsaved, ending, entries).await;
         sink.complete(Ok(Reply(Box::new(progress))));
         ended
     }

@@ -65,6 +65,8 @@ use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::flavor::SharedSilo;
+use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
@@ -115,7 +117,7 @@ pub struct Reaches(pub(super) SubscriberType);
 /// Builds the task handing an item of a stream to the subscribers of one
 /// type.
 type Forward<T, S, F> =
-    fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) -> <F as Flavor>::Boxed<bool>;
+    fn(&Held<S>, <T as Topic>::Key, <T as Topic>::Item) -> <F as Flavor>::Boxed<bool>;
 
 /// The grain behind [`FanoutApi`], passing items on in tasks of flavour `F`.
 /// Pin one on each silo, serving every key, that knows every type of
@@ -150,7 +152,7 @@ impl<T: Topic, S: Silo, F: Flavor> Pinned for Fanout<T, S, F> {}
 /// Stream `key` and `item`, encoded for the subscribers of types this silo
 /// does not know; `None` when the silo has no network or cannot encode them.
 fn encoded<S, T>(
-    silo: &'static S,
+    silo: &Held<S>,
     key: &T::Key,
     item: &Publish<T>,
 ) -> Option<(BufferOf<S>, BufferOf<S>)>
@@ -168,9 +170,11 @@ where
 /// The task offering `item` to `subscribers`, the grain of a stream for one
 /// type of subscriber this silo knows.
 struct Forwarding<S: Silo, T: Topic, J: Receives<R>, R: Delivery<T>> {
-    silo: &'static S,
     subscribers: GrainId<SubscribersApi<T, J, R>>,
     item: T::Item,
+    #[cfg(feature = "tracing")]
+    span: tracing::Span,
+    silo: Waiting<S>,
 }
 
 impl<F, S, T, J, R> Job<F> for Forwarding<S, T, J, R>
@@ -187,26 +191,26 @@ where
 
     fn run(self) -> impl Future<Output = bool> + 'static {
         let Self {
-            silo,
             subscribers,
             item,
-        } = self;
-        #[cfg(feature = "tracing")]
-        let span = crate::trace::detached::<SubscribersApi<T, J, R>, S>(
+            #[cfg(feature = "tracing")]
+            span,
             silo,
-            subscribers.key(),
-            <Publish<T> as Message>::NAME,
-        );
+        } = self;
         let forwarding = async move {
+            let Some(silo) = silo.hold() else {
+                return false;
+            };
+            let silo = &silo;
             let to = addressee::<SubscribersApi<T, J, R>, Publish<T>>();
             insist(silo, to, || {
                 let key = subscribers.key().clone();
-                let deadline = Some(until(silo, None));
+                let deadline = Some(until::<S>(silo, None));
                 let item = Publish(item.clone());
                 let asked = Sending::<F>::attempt::<S, SubscribersApi<T, J, R>, _>(
                     silo, deadline, key, item,
                 );
-                async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
+                async move { confirmed(silo, asked.await.map_err(|(_item, loss)| loss)?).await }
             })
             .await
         };
@@ -242,7 +246,7 @@ where
 pub trait Forwards<T: Topic, S: Silo, F: Flavor> {
     /// The task offering `item` of `stream` to the grain of that stream, which
     /// says whether the grain took it.
-    fn forward(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<bool>;
+    fn forward(silo: &Held<S>, stream: T::Key, item: T::Item) -> F::Boxed<bool>;
 }
 
 impl<F, S, T, J, R> Forwards<T, S, F> for Subscribers<T, J, R>
@@ -253,11 +257,20 @@ where
     J: Receives<R>,
     R: Delivery<T>,
 {
-    fn forward(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<bool> {
-        F::task(Forwarding {
+    fn forward(silo: &Held<S>, stream: T::Key, item: T::Item) -> F::Boxed<bool> {
+        let subscribers = GrainId::new(stream);
+        #[cfg(feature = "tracing")]
+        let span = crate::trace::detached::<SubscribersApi<T, J, R>, S>(
             silo,
-            subscribers: GrainId::new(stream),
+            subscribers.key(),
+            <Publish<T> as Message>::NAME,
+        );
+        F::task(Forwarding {
+            subscribers,
             item,
+            #[cfg(feature = "tracing")]
+            span,
+            silo: silo.waiting(),
         })
     }
 }
@@ -267,13 +280,13 @@ where
 /// directory names for it: a request whose reply confirms it, offered as
 /// often as the silo's delivery attempts allow.
 struct HandingOver<S: Silo, T> {
-    silo: &'static S,
     to: Addressee,
     key: BufferOf<S>,
     item: BufferOf<S>,
     topic: PhantomData<fn() -> T>,
     #[cfg(feature = "tracing")]
     span: tracing::Span,
+    silo: Waiting<S>,
 }
 
 impl<F, S, T> Job<F> for HandingOver<S, T>
@@ -289,24 +302,31 @@ where
 
     fn run(self) -> impl Future<Output = bool> + 'static {
         let Self {
-            silo,
             to,
             key,
             item,
             #[cfg(feature = "tracing")]
             span,
+            silo,
             ..
         } = self;
-        let (interface, version, _) = to;
-        let handing = insist(silo, to, move || {
-            let called = Sending::<F>::call_unrouted::<S, Publish<T>>(
-                silo,
-                (interface, version),
-                key.clone(),
-                item.clone(),
-            );
-            async move { confirmed(called.await?).await }
-        });
+        let handing = async move {
+            let Some(silo) = silo.hold() else {
+                return false;
+            };
+            let silo = &silo;
+            let (interface, version, _) = to;
+            insist(silo, to, || {
+                let called = Sending::<F>::call_unrouted::<S, Publish<T>>(
+                    silo,
+                    (interface, version),
+                    key.clone(),
+                    item.clone(),
+                );
+                async move { confirmed(silo, called.await?).await }
+            })
+            .await
+        };
         #[cfg(feature = "tracing")]
         let handing = tracing::Instrument::instrument(handing, span);
         handing
@@ -337,13 +357,13 @@ impl<T: Topic, S: Silo, F: Flavor> Fanout<T, S, F> {
     }
 
     /// Whether items get from `silo` to `subscribers`.
-    fn reaches(&self, silo: &'static S, subscribers: SubscriberType) -> bool {
+    fn reaches(&self, silo: &Held<S>, subscribers: SubscriberType) -> bool {
         silo.network().is_some() || self.types.contains_key(&subscribers.interface)
     }
 
     /// Start a task for each type in `spread`, passing its item on to the
     /// subscribers of `stream`.
-    async fn spread(&self, silo: &'static S, stream: T::Key, Spread { item, types }: Spread<T>)
+    async fn spread(&self, silo: &Held<S>, stream: T::Key, Spread { item, types }: Spread<T>)
     where
         F: Starts<S> + Makes<HandingOver<S, T>, bool>,
         T::Item: Clone,
@@ -375,18 +395,18 @@ impl<T: Topic, S: Silo, F: Flavor> Fanout<T, S, F> {
         for subscribers in unknown {
             let to = publishing(subscribers);
             let handing = F::task(HandingOver {
-                silo,
                 to,
                 key: key.clone(),
                 item: item.clone(),
                 topic: PhantomData,
                 #[cfg(feature = "tracing")]
-                span: crate::trace::detached_to(
+                span: crate::trace::detached_to::<S>(
                     silo,
                     subscribers.interface,
                     &stream,
                     <Publish<T> as Message>::NAME,
                 ),
+                silo: silo.waiting(),
             });
             F::pass_on(silo, to, handing).await;
         }
@@ -399,7 +419,7 @@ impl<T: Topic, S: Silo, F: Flavor> Query<Reaches, Cx<S, FanoutApi<T>>> for Fanou
         Reaches(subscribers): Reaches,
         cx: &mut Cx<S, FanoutApi<T>>,
     ) -> impl Future<Output = Result<bool, NoReply>> {
-        ready(Ok(self.reaches(cx.silo(), subscribers)))
+        ready(Ok(self.reaches(cx.held(), subscribers)))
     }
 }
 
@@ -412,7 +432,7 @@ where
 {
     async fn query(&self, spread: Spread<T>, cx: &mut Cx<S, FanoutApi<T>>) -> Result<(), NoReply> {
         let stream = cx.id().key().clone();
-        self.spread(cx.silo(), stream, spread).await;
+        self.spread(cx.held(), stream, spread).await;
         Ok(())
     }
 }
