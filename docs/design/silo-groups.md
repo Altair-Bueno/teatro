@@ -1,6 +1,6 @@
 # Silo groups in one process
 
-Several silos of different types or flavours in one process (say a persistent one on fast cores and a volatile one on efficiency cores) calling each other. **Nothing is built**, and it waits for a process that has to run several silos. Separate threads alone need no group: one silo runs grains on two executors, as the test `two_executors` of teatro-tokio shows.
+Several silos of different types or flavours in one process (say a persistent one on fast cores and a volatile one on efficiency cores) calling each other. **Nothing of it is built**, and it waits for a process that has to run several silos. Two embassy silos on the cores of one chip have a link of their own, in the module `cores` of teatro-embassy. Separate threads alone need no group: one silo runs grains on two executors, as the test `two_executors` of teatro-tokio shows.
 
 ## Constraints and reasons
 
