@@ -141,11 +141,8 @@ where
     C: Activation<Interface = FrontApi> + LocalCaller<CounterApi, Add>,
 {
     async fn query(&self, add: Add, cx: &mut C) -> Result<Counted, NoReply> {
-        let counter = GrainId::new(*cx.id().key());
-        match cx.call(&counter, add).await {
-            Ok(pending) => Ok(pending.await?),
-            Err(_undelivered) => Err(NoReply),
-        }
+        let key = *cx.id().key();
+        Ok(cx.grain::<CounterApi>(key).add(add.n).await?)
     }
 }
 

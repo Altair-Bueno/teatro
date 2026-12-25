@@ -203,10 +203,7 @@ impl<C> LocalHandle<Measure, C> for Sensor {
 
 impl<C: LocalCaller<GaugeApi, Count>> LocalHandle<Survey, C> for Sensor {
     async fn handle(&mut self, Survey { gauge }: Survey, cx: &mut C) -> Result<u32, NoReply> {
-        match cx.call(&GrainId::new(gauge), Count).await {
-            Ok(pending) => Ok(pending.await?),
-            Err(_undelivered) => Err(NoReply),
-        }
+        Ok(cx.grain::<GaugeApi>(gauge).count().await?)
     }
 }
 

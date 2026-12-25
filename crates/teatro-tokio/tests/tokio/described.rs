@@ -664,14 +664,15 @@ where
         + LocalCaller<SumApi, Add>,
 {
     async fn query(&self, Through { number }: Through, cx: &mut C) -> Result<u32, Failure> {
-        let tally = GrainId::<TallyApi>::new((*cx.id().key()).to_owned());
-        let sent = cx.send(&tally, Count { number }).await;
+        let key = *cx.id().key();
+        let mut tally = cx.grain::<TallyApi>(key);
+        let sent = tally.post(Count { number }).await;
         sent.map_err(|_| "undelivered")?;
-        let label = cx.call(&tally, Label).await.map_err(|_| "undelivered")?;
+        let label = tally.request(Label).await.map_err(|_| "undelivered")?;
         assert_eq!(label.await?, "tally");
-        let counted = cx.call(&tally, Count { number }).await;
+        let counted = tally.request(Count { number }).await;
         let count = counted.map_err(|_| "undelivered")?.await?;
-        let added = cx.call(&GrainId::<SumApi>::new(1), Add(count)).await;
+        let added = cx.grain::<SumApi>(1_u8).request(Add(count)).await;
         Ok(added.map_err(|_| "undelivered")?.await?)
     }
 }
