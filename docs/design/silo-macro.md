@@ -1,6 +1,6 @@
 # `silo!`, one handler trait, and silos that end
 
-How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 201 to 206 and 210 build it; each stays there until it is built.
+How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 201 to 206, 210, 216 (links with few slots) and 217 (two cores) build it; each stays there until it is built.
 
 The owner decided the six points marked **decided**. The rest was settled from [vision.md](../vision.md) and may be changed until it is built.
 
@@ -85,7 +85,7 @@ silo! {
 }
 ```
 
-What the macro writes can be written by hand, and stays public and documented.
+What the macro writes can be written by hand, and stays public and documented. A silo that hosts pinned grains on a second executor is written that way, and its `stop` ends the tasks on both.
 
 Three limits:
 
@@ -95,9 +95,9 @@ Three limits:
 
 ## Stopping and starting again
 
-The binding chooses the pointer to a silo: `Arc`, `Rc`, or one of the user's. Tasks hold it strongly. Clients and whatever lies in a mailbox hold it weakly, so a client of a stopped silo is refused.
+The binding chooses the pointer to a silo: `Arc`, `Rc`, or one of the user's. Tasks hold it strongly. Clients and whatever lies in a mailbox hold it weakly, so a client of a stopped silo is refused. A task that still waits in the spawner's queue is both: it holds the silo weakly and takes the strong pointer when it first runs, or the queue would keep the silo alive.
 
-`stop` drains, ends every task at its next await, and returns once none is left. What its store kept in memory of the silo is gone, and what blocking work had begun runs on, holding nothing of the silo.
+`stop` drains, ends every task at its next await, and returns once none is left. It ends no task before the drain is over, and by default a drain has no limit: with a turn that never ends, only a `DrainConfig` with a `window` returns. Dropping the running silo without `stop` ends its tasks at once, without a drain. What its store kept in memory of the silo is gone, and what blocking work had begun runs on, holding nothing of the silo.
 
 Rejected: a slot that invalidates a `&'static` (needs a lock or `unsafe`), a scoped borrow (executors want `'static` tasks), freeing a leaked box (`unsafe`).
 
@@ -112,9 +112,11 @@ silo! { struct Fast on Embassy { cluster: Pair, lamps: remote LampApi, filters: 
 // On the performance core, for as long as the chip runs:
 loop {
     device.active().await;
+    let (binding, tasks) = Embassy::new();
+    spawner.spawn(drive_silo(tasks)?); // ends with the silo
     let fast = Fast { cluster: Pair::fast(&RINGS), .. }.start(binding)?;
     device.idle().await;
-    fast.stop(DrainConfig::default()).await;
+    fast.stop(DrainConfig::builder().window(Duration::from_secs(1)).build()).await;
     core.sleep();
 }
 ```
@@ -131,15 +133,19 @@ The transport is the user's. Against `LinkApi` as it is:
 | Framing                | none                                                                             | COBS and a checksum; a damaged frame is dropped and its receipt stays out |
 | The frame              | the buffer moves, if both cores share an allocator and one firmware image        | bytes, encoded whole                                                      |
 
-A link with few slots must keep some for replies alone. A request that was offered to a full grain keeps its slot until the grain has room, and the reply that makes that room would wait behind it. With shared slots, 63 of 64 calls made at once timed out; with two of four kept for replies, all were answered. `LinkApi` does not say so yet, and should.
+A link with few slots needs separate ones for requests, for outcomes and for replies. A request or an outcome for a full grain keeps its slot until the grain has room, and the reply that makes that room would wait behind it. In a trial with shared slots, one of 64 calls made at once was answered; with two of four kept for replies, all were. Outcomes were not tried. `LinkApi` is to say so (216).
 
 Keys and messages are encoded in both. Passing them as values between two cores of one image needs typed doors between silos, which [silo-groups.md](silo-groups.md) plans.
 
-**Directory.** The smallest one is a fixed table: each interface belongs to one of the two silos, decided when the firmware is built. It answers claims and lookups from that alone. No message crosses, and no lease can lapse, as no grain can live twice. Grains that either silo may host need a table of claims on the core that is always on: a later step, once somebody wants it.
+**Directory.** The smallest one is a fixed table: each interface belongs to one of the two silos, decided when the firmware is built. No claim crosses, and no lease can lapse, as no grain can live twice. Only the other silo's address changes, as it names the run: the link greets its peer at each start, and tells the directory. While the other silo is off, its grains are nowhere. Grains that either silo may host need a table of claims on the core that is always on: a later step, once somebody wants it.
 
-**What the other silo sees.** The performance silo refuses new frames before it ends, and answers `Unknown` for those it had not read. While it is off, calls to its grains fail within their timeout. When it starts again it is a new incarnation, and calls reach it without anything to configure.
+**When the performance silo ends.** Each frame names the run it is for, and a run takes no other's, so a late reply never answers a call of a later run.
 
-**What ships.** The fixed directory, and a link over a pair of rings that the user places, with a hook to wake the other core. Pins, DMA, interrupts and the UART link stay the user's.
+- It stops by itself: it says that every frame it had not read is fenced for no time, so those certainly did not run, and wait for the next run within their own time. Then it takes its leave. The other side settles as fenced too what crossed with that, since a leave comes after every receipt.
+- It crashes or loses power: nothing in the ring tells. Whoever resets the core or cuts its power tells the link, which settles what is open as unknown. Until then those slots stay taken.
+- Slots are given back only by the side that sends, when it settles a frame. While the other silo is off, the link refuses, and calls fail within their timeout.
+
+**What ships.** The fixed directory, and a link over a pair of rings that the user places, with a hook to wake the other core and a way to tell the link that it is gone. (217) Pins, DMA, interrupts and the UART link stay the user's.
 
 ## Replies in the platform's own answer
 
@@ -149,7 +155,8 @@ A receiving link may ask the silo for the reply to a call it hands in. If the tu
 
 - declined, full and fenced are told at once, as they come before the silo takes the call;
 - "taken" is told late by at most that wait, and a lost answer still means "unknown";
-- a drain waits for the reply until the link has written it;
+- a reply that comes as the wait ends, or once the caller stopped waiting for the answer, leaves as a frame, and a drain waits for it until one of the two took it;
+- a call that another silo sent on is never answered this way: the answer would reach that silo, not the caller, and call numbers are only unique within a silo;
 - a one-way link such as a UART changes nothing.
 
 Rejected: several answers to one request, which NATS can and gRPC's unary calls cannot; and holding the answer for the whole turn, which hides whether a slow call was taken.
@@ -158,21 +165,21 @@ Rejected: several answers to one request, which NATS can and gRPC's unary calls 
 
 Each piece lands alone, and `sweep` stays whole after each.
 
-1. Side by side: blocking work (206); a codec without a network (204); `silo!` over today's engine (203); a stop that ends every task (202); replies in the answer (210); the typed reference outside a silo (205).
+1. Side by side: blocking work (206); a codec without a network (204); `silo!` over today's engine (203); a stop that ends every task (202); replies in the answer (210); the typed reference outside a silo (205); a named future for a pending reply, which can be `Send` and keeps its trace and the `Refused` of a call that ran out of time (201).
 2. After `silo!`: the tasks that run handlers are made by the silo, so a grain with one handler trait runs on any (201). Then the reference inside a grain (205), and joining in one call (204).
 3. Crate by crate: remove the `Send` half of each grain (201).
 4. The binding's pointer instead of `&'static`, in about 465 places of `teatro-silo` alone (202). The largest and least certain piece.
 5. Delete the `Send` traits and give the local ones the plain names (201). It touches every crate, so nothing else runs beside it.
 
-The two-core parts need only 202.
+The two-core parts work on today's engine; a second silo that gives its memory back needs 202.
 
-**For existing users**, handlers lose `+ Send` and `Local` names go; `Boot`, `routes!` and `Box::leak` give way to `silo!`; `&'static` silos become a running silo and its clients.
+**For existing users**, handlers lose `+ Send` and `Local` names go; `Boot`, `routes!` and `Box::leak` give way to `silo!` and stay for silos written by hand; `&'static` silos become a running silo and its clients.
 
 ## What this rests on
 
-- **Run in a miniature of the engine** on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
+- **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
 - **Run in the real engine:** grains with only the local handler trait, stateless, virtual and pinned, on a silo of many threads. Pools, `call_into`, reminders, topics and channels were not tried.
-- **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
+- **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
 - **Not run:** the UART, the answer of 210, joining in one call, the examples above as written.
 
 rustc can fail to prove a generic future `Send` ("implementation of `Send` is not general enough") when a type such as `Box<dyn FnOnce()>` is itself a type parameter there. Wrapping it in a struct cures it. The miniature met this; the engine has not so far.
