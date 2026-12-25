@@ -13,6 +13,7 @@ use syn::Type;
 use syn::parse_quote;
 
 use crate::api::Names;
+use crate::mailbox::Variant;
 
 /// The method that calls a grain with one message.
 #[derive(Clone)]
@@ -25,11 +26,16 @@ pub(crate) struct Call {
 }
 
 impl Call {
-    fn expand(&self, names: &Names<'_>, context: &Ident, message: &Type) -> TokenStream {
+    fn expand(&self, names: &Names<'_>, context: &Ident, variant: &Variant) -> TokenStream {
         let Names {
             krate, interface, ..
         } = names;
         let Self { docs, name, fields } = self;
+        let Variant {
+            ident: variant,
+            message,
+            ..
+        } = variant;
         let (args, msg) = fields.as_ref().map_or_else(
             || (quote!(msg: #message), quote!(msg)),
             |fields| {
@@ -39,8 +45,21 @@ impl Call {
             },
         );
         let grain = quote!(#krate::grain);
+        let doc = docs.is_empty().then(|| {
+            let doc = format!("Call the grain with `{variant}`.");
+            quote!(#[doc = #doc])
+        });
+        // Clippy counts `self` too, and allows seven.
+        let long = fields.as_ref().is_some_and(|fields| fields.len() > 6);
+        let allow = long.then(|| {
+            quote! {
+                #[allow(clippy::too_many_arguments, reason = "one for each field of the message")]
+            }
+        });
         quote! {
             #(#docs)*
+            #doc
+            #allow
             pub async fn #name(
                 &mut self,
                 #args
@@ -68,11 +87,12 @@ fn mentions(tokens: TokenStream, ident: &Ident) -> bool {
 }
 
 /// A name for the type of the context that means nothing else in `item`,
-/// neither a type parameter nor the type of a field.
+/// neither a type parameter nor the type of a field. A generated message has no
+/// underscore in its name, so it is none of those either.
 fn context(item: &ItemTrait) -> Ident {
     let mut context = format_ident!("C");
     while mentions(item.to_token_stream(), &context) {
-        context = format_ident!("{context}x");
+        context = format_ident!("{context}_");
     }
     context
 }
@@ -82,7 +102,7 @@ pub(crate) fn expand<'a>(
     names: &Names<'_>,
     item: &ItemTrait,
     name: Option<&Ident>,
-    calls: impl Iterator<Item = (&'a Call, &'a Type)>,
+    calls: impl Iterator<Item = (&'a Call, &'a Variant)>,
 ) -> TokenStream {
     let Names {
         krate,
@@ -103,7 +123,7 @@ pub(crate) fn expand<'a>(
     let (impl_generics, _, _) = generics.split_for_impl();
     let messaging = quote!(#krate::messaging);
     let reference = quote!(#messaging::Reference<#interface, #context>);
-    let methods = calls.map(|(call, message)| call.expand(names, &context, message));
+    let methods = calls.map(|(call, variant)| call.expand(names, &context, variant));
     let doc = format!(
         "Reference to a grain of [`{ident}`], used from the context `{context}`. \
          `grain::<{ident}>(key)` on a client or a context makes one."
@@ -113,15 +133,6 @@ pub(crate) fn expand<'a>(
         #[doc = #doc]
         #vis struct #name #impl_context (#reference) #bounds;
 
-        #[allow(
-            clippy::all,
-            clippy::pedantic,
-            dead_code,
-            missing_docs,
-            private_interfaces,
-            unreachable_pub,
-            reason = "a caller need not send every message, nor document it twice"
-        )]
         impl #impl_context #name #params #bounds {
             #(#methods)*
         }

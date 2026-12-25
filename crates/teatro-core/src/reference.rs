@@ -29,7 +29,8 @@ use crate::placement::SiloOnly;
 ///
 /// The futures of its methods borrow it, so one made in the same statement has
 /// to be awaited there. To spawn the call, make the reference within an
-/// `async move` block.
+/// `async move` block. The future of a call is not `Send` yet, so it needs a
+/// spawner that stays on one thread.
 pub struct Reference<I: GrainInterface, C> {
     id: GrainId<I>,
     context: C,

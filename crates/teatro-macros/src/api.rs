@@ -556,11 +556,11 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
 }
 
 /// The messages a caller may send, and how the methods of a reference look.
-fn calls(entries: &[Entry]) -> impl Iterator<Item = (&Call, &Type)> {
+fn calls(entries: &[Entry]) -> impl Iterator<Item = (&Call, &Variant)> {
     entries
         .iter()
         .filter(|entry| !entry.callback)
-        .map(|entry| (&entry.call, &entry.variant.message))
+        .map(|entry| (&entry.call, &entry.variant))
 }
 
 /// `Catalog` of the interface, listing every message.

@@ -61,7 +61,6 @@ pub async fn references_reach_their_grain<B: Binding + SpawnLocal>(binding: B) {
     };
     assert_eq!(requested, Ok(5), "the request");
     assert_eq!(counter.post(Add(4)).await, Ok(()), "the one-way message");
-    silo.binding().sleep(Duration::from_millis(50)).await;
     assert_eq!(counter.get().await, Ok(9), "all three ran");
     let visit = Visit {
         to: 1,

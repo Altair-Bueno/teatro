@@ -1513,6 +1513,7 @@ mod references {
     #[teatro::interface(name = "test.box", version = 1, key = u8, placement = Anywhere, derive(Debug))]
     trait BoxApi<C: 'static, Context: 'static = C> {
         fn open(lid: u8) -> u32;
+        fn cx() -> u32;
     }
 
     type Here = SiloOnly;
@@ -1538,6 +1539,7 @@ mod references {
     )]
     trait NamedApi {
         fn mend() -> u32;
+        fn paint(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8) -> u32;
     }
 
     #[teatro::interface(name = "test.plain", version = 1, key = u8, placement = Anywhere, derive(Debug))]
@@ -1727,7 +1729,14 @@ mod references {
         let mut line = Line::default();
         let mut open: BoxRef<u8, u16, &mut Line> = line.grain::<BoxApi<u8, u16>>(1_u8);
         assert_eq!(pollster::block_on(open.open(2)), Ok(0));
-        assert_eq!(line.left, [left("call", "1", "Open { lid: 2 }")]);
+        assert_eq!(pollster::block_on(open.cx()), Ok(0));
+        assert_eq!(
+            line.left,
+            [
+                left("call", "1", "Open { lid: 2 }"),
+                left("call", "1", "Cx"),
+            ]
+        );
     }
 
     #[test]
