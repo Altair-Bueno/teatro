@@ -348,7 +348,6 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
     }
 
     /// The grain sets its reminder `name` on `schedule`, through
-    /// [`SetReminder`](teatro_system::SetReminder) or
     /// [`LocalSetReminder`](teatro_system::LocalSetReminder).
     ///
     /// On a stage with a [codec check](crate::Stage::codec_check), only
@@ -393,7 +392,6 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
     }
 
     /// The grain forgets its reminder `name`, through
-    /// [`SetReminder`](teatro_system::SetReminder) or
     /// [`LocalSetReminder`](teatro_system::LocalSetReminder).
     pub fn forgets(mut self, name: ReminderName) -> Self
     where

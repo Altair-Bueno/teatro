@@ -2,8 +2,8 @@
 //!
 //! - [`interface`](macro@interface): turns a trait into a grain interface, with
 //!   a message for each method.
-//! - [`LocalDispatch`](macro@LocalDispatch) and [`Dispatch`](macro@Dispatch):
-//!   hand a grain's requests to its handlers.
+//! - [`LocalDispatch`](macro@LocalDispatch): hands a grain's requests to its
+//!   handlers.
 //! - [`Interfaces`](macro@Interfaces): gives a grain interfaces besides its
 //!   own.
 //! - [`Message`](macro@Message): a message declared outside an interface.
@@ -295,8 +295,8 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 /// `#[interfaces(..)]` besides its own, and its mailbox takes the messages of
 /// all of them.
 ///
-/// Derive it together with [`LocalDispatch`](macro@LocalDispatch) or
-/// [`Dispatch`](macro@Dispatch), and write a handler for each message.
+/// Derive it together with [`LocalDispatch`](macro@LocalDispatch), and write a
+/// handler for each message.
 ///
 /// ```
 /// use teatro::grain::{Activated, Grain, LifecycleApi, LocalHandle};
@@ -482,8 +482,8 @@ pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {
 /// Implements `Dispatch`: [`LocalDispatch`](macro@LocalDispatch) for handlers
 /// whose futures are `Send`, `Handle` and `Query`.
 ///
-/// Take it for an executor of several threads. A grain that runs on both kinds
-/// of executor derives both, and has both kinds of handler.
+/// Silos run [`LocalDispatch`](macro@LocalDispatch) grains on every executor, of
+/// one thread or of several: derive that one.
 ///
 /// ```
 /// use teatro::Dispatch;
