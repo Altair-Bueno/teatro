@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "router", "authorization"]
+categories = ["asynchronous", "network-programming", "authentication"]
 description = "The border router of a teatro domain: sessions for untrusted peers, default deny, and pluggable authentication and authorisation."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 teatro = { workspace = true }
@@ -18,15 +24,15 @@ futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["serde"] }
-teatro-conformance = { workspace = true }
-teatro-tokio = { workspace = true }
-teatro-router-certificate = { workspace = true }
+teatro = { path = "../teatro", features = ["serde"] }
+teatro-conformance = { path = "../teatro-conformance" }
+teatro-tokio = { path = "../teatro-tokio" }
+teatro-router-certificate = { path = "../teatro-router-certificate" }
 teatro-router-fixtures = { workspace = true }
-teatro-router-token = { workspace = true }
-teatro-router-tonic = { workspace = true }
-teatro-postcard = { workspace = true }
-teatro-tonic = { workspace = true, features = ["tls"] }
+teatro-router-token = { path = "../teatro-router-token" }
+teatro-router-tonic = { path = "../teatro-router-tonic" }
+teatro-postcard = { path = "../teatro-postcard" }
+teatro-tonic = { path = "../teatro-tonic", features = ["tls"] }
 bytes = { workspace = true }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 postcard = { workspace = true, features = ["alloc"] }

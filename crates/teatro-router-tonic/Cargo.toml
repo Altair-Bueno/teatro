@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "router", "grpc"]
+categories = ["network-programming", "asynchronous"]
 description = "The gRPC border binding of teatro-router, for silos outside the domain."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 teatro = { workspace = true }
@@ -18,13 +24,13 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 teatro-fixtures = { workspace = true }
-teatro-router-certificate = { workspace = true }
+teatro-router-certificate = { path = "../teatro-router-certificate" }
 teatro-router-fixtures = { workspace = true }
-teatro-router-http = { workspace = true }
-teatro-postcard = { workspace = true }
-teatro = { workspace = true, features = ["serde"] }
+teatro-router-http = { path = "../teatro-router-http" }
+teatro-postcard = { path = "../teatro-postcard" }
+teatro = { path = "../teatro", features = ["serde"] }
 tonic = { workspace = true, features = ["tls-ring", "transport"] }
-teatro-tokio = { workspace = true }
+teatro-tokio = { path = "../teatro-tokio" }
 serde = { workspace = true }
 tokio = { workspace = true, features = [
   "macros",

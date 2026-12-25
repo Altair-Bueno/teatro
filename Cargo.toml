@@ -22,28 +22,34 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 authors = ["Altair Bueno"]
+repository = "https://github.com/Altair-Bueno/teatro"
+keywords = ["actor", "grain", "virtual-actor", "distributed"]
 
 [workspace.dependencies]
-teatro = { path = "crates/teatro", default-features = false }
-teatro-conformance = { path = "crates/teatro-conformance", default-features = false }
-teatro-core = { path = "crates/teatro-core", default-features = false }
-teatro-macros = { path = "crates/teatro-macros", default-features = false }
-teatro-etcd = { path = "crates/teatro-etcd", default-features = false }
+# The crates share one version and are pinned to it exactly: the macros and
+# sibling crates name `#[doc(hidden)]` items, which any release may change. The
+# private fixtures have no version, so that cargo refuses to publish a crate that
+# needs one of them. A published crate names its dev-dependencies here by path
+# alone, which cargo leaves out of the package: with a version they would form
+# cycles, which could never be published.
+teatro = { path = "crates/teatro", version = "=0.1.0", default-features = false }
+teatro-conformance = { path = "crates/teatro-conformance", version = "=0.1.0", default-features = false }
+teatro-core = { path = "crates/teatro-core", version = "=0.1.0", default-features = false }
+teatro-macros = { path = "crates/teatro-macros", version = "=0.1.0", default-features = false }
+teatro-etcd = { path = "crates/teatro-etcd", version = "=0.1.0", default-features = false }
 teatro-fixtures = { path = "crates/teatro-fixtures" }
-teatro-nats = { path = "crates/teatro-nats", default-features = false }
-teatro-postcard = { path = "crates/teatro-postcard", default-features = false }
-teatro-router = { path = "crates/teatro-router" }
-teatro-router-certificate = { path = "crates/teatro-router-certificate", default-features = false }
+teatro-nats = { path = "crates/teatro-nats", version = "=0.1.0", default-features = false }
+teatro-postcard = { path = "crates/teatro-postcard", version = "=0.1.0", default-features = false }
+teatro-router = { path = "crates/teatro-router", version = "=0.1.0" }
+teatro-router-certificate = { path = "crates/teatro-router-certificate", version = "=0.1.0", default-features = false }
 teatro-router-fixtures = { path = "crates/teatro-router-fixtures" }
-teatro-router-http = { path = "crates/teatro-router-http", default-features = false }
-teatro-router-token = { path = "crates/teatro-router-token", default-features = false }
-teatro-router-tonic = { path = "crates/teatro-router-tonic", default-features = false }
-teatro-silo = { path = "crates/teatro-silo", default-features = false }
-teatro-system = { path = "crates/teatro-system", default-features = false }
-teatro-test = { path = "crates/teatro-test", default-features = false }
-teatro-tokio = { path = "crates/teatro-tokio", default-features = false }
-teatro-tonic = { path = "crates/teatro-tonic", default-features = false }
-teatro-turso = { path = "crates/teatro-turso", default-features = false }
+teatro-router-tonic = { path = "crates/teatro-router-tonic", version = "=0.1.0", default-features = false }
+teatro-silo = { path = "crates/teatro-silo", version = "=0.1.0", default-features = false }
+teatro-system = { path = "crates/teatro-system", version = "=0.1.0", default-features = false }
+teatro-test = { path = "crates/teatro-test", version = "=0.1.0", default-features = false }
+teatro-tokio = { path = "crates/teatro-tokio", version = "=0.1.0", default-features = false }
+teatro-tonic = { path = "crates/teatro-tonic", version = "=0.1.0", default-features = false }
+teatro-turso = { path = "crates/teatro-turso", version = "=0.1.0", default-features = false }
 argon2 = { version = "0.6.0", default-features = false }
 async-channel = { version = "2.5.0", default-features = false }
 async-nats = { version = "0.53.0", default-features = false }

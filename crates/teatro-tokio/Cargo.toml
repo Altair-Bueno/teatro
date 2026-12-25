@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "virtual-actor", "tokio"]
+categories = ["asynchronous", "concurrency"]
 description = "Tokio binding and reminder grains for teatro silos."
+
+[package.metadata.docs.rs]
+all-features = true
 
 # Its grains, beside the binaries of the conformance suite. Several programs,
 # as one of them all took most of the memory that builds may use.
@@ -36,11 +42,11 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["serde"] }
+teatro = { path = "../teatro", features = ["serde"] }
 teatro-fixtures = { workspace = true }
-teatro-conformance = { workspace = true, features = ["tracing"] }
-teatro-postcard = { workspace = true }
-teatro-silo = { workspace = true, features = ["opentelemetry", "serde"] }
+teatro-conformance = { path = "../teatro-conformance", features = ["tracing"] }
+teatro-postcard = { path = "../teatro-postcard" }
+teatro-silo = { path = "../teatro-silo", features = ["opentelemetry", "serde"] }
 duplicate = { workspace = true }
 futures-executor = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["alloc"] }

@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories = ["asynchronous", "concurrency", "no-std"]
 description = "Executor-agnostic silo engine for teatro: activations, turns and routing."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 serde = ["dep:serde", "teatro/serde"]
@@ -32,8 +38,8 @@ tracing-opentelemetry = { workspace = true, optional = true }
 [dev-dependencies]
 postcard = { workspace = true, features = ["alloc"] }
 rstest = { workspace = true }
-teatro-test = { workspace = true }
-teatro-tokio = { workspace = true }
+teatro-test = { path = "../teatro-test" }
+teatro-tokio = { path = "../teatro-tokio" }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 opentelemetry_sdk = { workspace = true, features = ["testing", "trace"] }
 tracing-subscriber = { workspace = true, features = ["registry", "std"] }

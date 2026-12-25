@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "virtual-actor", "nats"]
+categories = ["asynchronous", "network-programming", "database"]
 description = "Grain state, a message log, topics, a directory and silo links for teatro, on NATS."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 tracing = ["dep:tracing", "teatro-silo/tracing"]
@@ -36,15 +42,15 @@ tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 insta = { workspace = true }
-teatro-conformance = { workspace = true }
-teatro-silo = { workspace = true, features = ["serde"] }
+teatro-conformance = { path = "../teatro-conformance" }
+teatro-silo = { path = "../teatro-silo", features = ["serde"] }
 rstest = { workspace = true }
 teatro-fixtures = { workspace = true }
-teatro-test = { workspace = true }
-teatro-etcd = { workspace = true }
-teatro-postcard = { workspace = true }
-teatro-router = { workspace = true }
-teatro-tokio = { workspace = true }
+teatro-test = { path = "../teatro-test" }
+teatro-etcd = { path = "../teatro-etcd" }
+teatro-postcard = { path = "../teatro-postcard" }
+teatro-router = { path = "../teatro-router" }
+teatro-tokio = { path = "../teatro-tokio" }
 etcd-client = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 serde_json = { workspace = true, features = ["std"] }

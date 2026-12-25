@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "embassy", "embedded", "no-std"]
+categories = ["embedded", "no-std", "asynchronous", "concurrency"]
 description = "Embassy binding and no_std system grains for teatro silos."
+
+[package.metadata.docs.rs]
+all-features = true
 
 # The binding, beside the binaries that split the conformance suite.
 [[test]]
@@ -24,9 +30,9 @@ hashbrown = { workspace = true }
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive"] }
-teatro-postcard = { workspace = true }
+teatro-postcard = { path = "../teatro-postcard" }
 teatro-fixtures = { workspace = true }
-teatro-conformance = { workspace = true }
+teatro-conformance = { path = "../teatro-conformance" }
 critical-section = { workspace = true, features = ["std"] }
 # Counts what a stopped silo still holds.
 dhat = { workspace = true }

@@ -5,7 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories = ["asynchronous", "concurrency", "no-std"]
+description = "The traits of teatro's grains and messages, on which its other crates build."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 serde = ["dep:serde"]
@@ -16,10 +23,10 @@ serde = { workspace = true, features = ["alloc", "derive"], optional = true }
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 
 [dev-dependencies]
-teatro = { workspace = true }
-teatro-macros = { workspace = true }
-teatro-silo = { workspace = true }
-teatro-tokio = { workspace = true }
+teatro = { path = "../teatro" }
+teatro-macros = { path = "../teatro-macros" }
+teatro-silo = { path = "../teatro-silo" }
+teatro-tokio = { path = "../teatro-tokio" }
 
 [lints]
 workspace = true

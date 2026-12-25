@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories = ["development-tools::testing", "asynchronous"]
 description = "The test suite every binding of teatro runs to show it hosts grains by the rules."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 tracing = ["dep:tracing", "teatro-silo/tracing"]
@@ -24,7 +30,7 @@ hashbrown = { workspace = true }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
-teatro-tokio = { workspace = true }
+teatro-tokio = { path = "../teatro-tokio" }
 tokio = { workspace = true, features = ["rt", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["registry", "std"] }

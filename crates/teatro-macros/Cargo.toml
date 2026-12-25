@@ -5,7 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories = ["asynchronous", "concurrency"]
+description = "The procedural macros of teatro."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lib]
 proc-macro = true
@@ -26,6 +33,6 @@ syn = { workspace = true, features = [
 workspace = true
 
 [dev-dependencies]
-teatro = { workspace = true }
-teatro-test = { workspace = true }
+teatro = { path = "../teatro" }
+teatro-test = { path = "../teatro-test" }
 pollster = { workspace = true }

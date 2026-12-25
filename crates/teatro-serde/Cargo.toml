@@ -6,7 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "serde", "codec"]
+categories = ["encoding"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 serde = { workspace = true }
@@ -17,8 +23,8 @@ rmp-serde = { workspace = true }
 rstest = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
-teatro = { workspace = true }
-teatro-system = { workspace = true, features = ["serde"] }
+teatro = { path = "../teatro" }
+teatro-system = { path = "../teatro-system", features = ["serde"] }
 
 [lints]
 workspace = true

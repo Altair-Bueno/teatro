@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "virtual-actor", "etcd"]
+categories = ["asynchronous", "network-programming"]
 description = "Cluster directory for teatro silos, kept in etcd."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 tls = ["etcd-client/tls"]
@@ -28,12 +34,12 @@ tracing = { workspace = true, optional = true }
 insta = { workspace = true }
 rstest = { workspace = true }
 teatro-fixtures = { workspace = true }
-teatro = { workspace = true, features = ["serde"] }
-teatro-test = { workspace = true }
-teatro-conformance = { workspace = true }
-teatro-postcard = { workspace = true }
-teatro-tokio = { workspace = true }
-teatro-tonic = { workspace = true }
+teatro = { path = "../teatro", features = ["serde"] }
+teatro-test = { path = "../teatro-test" }
+teatro-conformance = { path = "../teatro-conformance" }
+teatro-postcard = { path = "../teatro-postcard" }
+teatro-tokio = { path = "../teatro-tokio" }
+teatro-tonic = { path = "../teatro-tonic" }
 bytes = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 rcgen = { workspace = true }

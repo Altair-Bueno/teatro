@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "authentication", "x509"]
+categories = ["authentication", "network-programming"]
 description = "The authentication plug of teatro-router for client certificates."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 teatro = { workspace = true }
@@ -21,8 +27,8 @@ x509-parser = { workspace = true }
 teatro-router-fixtures = { workspace = true }
 rcgen = { workspace = true }
 serde = { workspace = true }
-teatro-postcard = { workspace = true }
-teatro-tokio = { workspace = true }
+teatro-postcard = { path = "../teatro-postcard" }
+teatro-tokio = { path = "../teatro-tokio" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 
 [lints]

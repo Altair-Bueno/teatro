@@ -6,7 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "turso", "sqlite"]
+categories = ["asynchronous", "database"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 tracing = ["dep:tracing"]
@@ -21,13 +27,13 @@ tracing = { workspace = true, features = ["attributes"], optional = true }
 turso = { workspace = true }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["serde"] }
-teatro-test = { workspace = true }
-teatro-conformance = { workspace = true }
-teatro-silo = { workspace = true, features = ["serde"] }
-teatro-tokio = { workspace = true }
+teatro = { path = "../teatro", features = ["serde"] }
+teatro-test = { path = "../teatro-test" }
+teatro-conformance = { path = "../teatro-conformance" }
+teatro-silo = { path = "../teatro-silo", features = ["serde"] }
+teatro-tokio = { path = "../teatro-tokio" }
 teatro-fixtures = { workspace = true }
-teatro-postcard = { workspace = true }
+teatro-postcard = { path = "../teatro-postcard" }
 duplicate = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 insta = { workspace = true }

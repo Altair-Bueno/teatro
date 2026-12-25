@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-publish = false
+repository.workspace = true
+readme = "README.md"
+keywords = ["actor", "grain", "virtual-actor", "grpc"]
+categories = ["asynchronous", "network-programming"]
 description = "gRPC links between teatro silos, on tonic."
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 tls = ["tonic/tls-ring", "dep:rustls-pki-types", "dep:rustls-webpki"]
@@ -37,12 +43,12 @@ protoc-bin-vendored = { workspace = true }
 tonic-prost-build = { workspace = true, features = ["transport"] }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["serde"] }
-teatro-etcd = { workspace = true }
+teatro = { path = "../teatro", features = ["serde"] }
+teatro-etcd = { path = "../teatro-etcd" }
 teatro-fixtures = { workspace = true }
-teatro-postcard = { workspace = true }
-teatro-tokio = { workspace = true }
-teatro-turso = { workspace = true }
+teatro-postcard = { path = "../teatro-postcard" }
+teatro-tokio = { path = "../teatro-tokio" }
+teatro-turso = { path = "../teatro-turso" }
 h2 = { workspace = true }
 insta = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }

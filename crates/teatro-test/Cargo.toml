@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories = ["development-tools::testing", "asynchronous"]
 description = "Run one grain's turns against a scripted context"
-publish = false
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 bon = { workspace = true }
@@ -21,6 +27,6 @@ workspace = true
 insta = { workspace = true }
 pollster = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
-teatro = { workspace = true, features = ["serde"] }
-teatro-postcard = { workspace = true }
-teatro-silo = { workspace = true, features = ["serde"] }
+teatro = { path = "../teatro", features = ["serde"] }
+teatro-postcard = { path = "../teatro-postcard" }
+teatro-silo = { path = "../teatro-silo", features = ["serde"] }
