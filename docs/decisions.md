@@ -24,6 +24,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **An item has one public path, in a module named after what it is for** (2026-12-24). The root of `teatro` holds the macros and the modules `grain`, `messaging`, `placement`, `persistence`, `time`, `system`, `wire` and `runtime`, re-exported whole, so that their text is written once, in the crate that has the items. Rejected: the names of a basic grain at the root as well, since a reader would meet two spellings of each, and the page on grains would explain traits listed elsewhere. A crate with at most about twenty names stays flat.
 - **What only macros and sibling crates name is `#[doc(hidden)]`** (2026-12-24). It stays `pub`, as generated code or a public bound names it. Rejected: one hidden module for all of it, which moves names for nothing a reader sees.
 - **The macros of `teatro` are no feature** (2026-12-24). teatro-system uses teatro-macros in any case, so leaving them out saved no build time.
+- **The prompt of the examples is a crate of its own, `examples/prompt`** (2026-12-25). chat-room and cloud-to-things both use it, so there is one copy, and the chat takes none of cloud-to-things' dependencies with it.
 
 ## Channels and engine
 

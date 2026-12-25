@@ -605,12 +605,15 @@ dependencies = [
 name = "chat-room"
 version = "0.1.0"
 dependencies = [
+ "example-prompt",
  "serde",
  "teatro",
  "teatro-silo",
  "teatro-test",
  "teatro-tokio",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -823,13 +826,13 @@ dependencies = [
  "clap",
  "cloud-to-things-api",
  "etcd-client",
+ "example-prompt",
  "getrandom 0.4.4",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "rcgen",
- "rustyline",
  "serde",
  "teatro",
  "teatro-etcd",
@@ -1566,6 +1569,14 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "example-prompt"
+version = "0.1.0"
+dependencies = [
+ "rustyline",
+ "tokio",
 ]
 
 [[package]]

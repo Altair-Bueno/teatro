@@ -3,10 +3,10 @@
 use core::error::Error;
 use core::future::Future;
 use core::future::ready;
+use core::iter::once;
+use core::ops::ControlFlow;
 use core::time::Duration;
-use std::io::IsTerminal as _;
 use std::io::Write as _;
-use std::io::stdin;
 use std::io::stdout;
 
 use chat_room::Chat;
@@ -47,8 +47,9 @@ use teatro_silo::topic::Subscribers;
 use teatro_silo::topic::TopicConfig;
 use teatro_silo::topic::TopicHosts;
 use teatro_tokio::Tokio;
-use tokio::io::AsyncBufReadExt as _;
-use tokio::io::BufReader;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::info;
 
 /// How long `/wait` waits for lines still on their way to their users.
 const WAIT: Duration = Duration::from_millis(200);
@@ -62,10 +63,12 @@ const HELP: &str = "\
 /wait             give lines on their way time to arrive
 /quit             stop";
 
-// How users reach the terminal: a grain pinned to this silo prints what they
-// receive, so the library knows nothing about terminals.
+// How users reach the terminal: a grain pinned to this silo sends the prompt
+// what they receive, so the library knows nothing about terminals.
 #[derive(Dispatch)]
-struct Terminal;
+struct Terminal {
+    events: UnboundedSender<String>,
+}
 
 impl Grain for Terminal {
     type Interface = TerminalApi;
@@ -80,13 +83,14 @@ impl Handle<Show, Cx<Node, TerminalApi>> for Terminal {
         Show { user, room, line }: Show,
         _: &mut Cx<Node, TerminalApi>,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        let printed = print_line(&user, &room, &line);
-        ready(printed.map_err(|_closed| NoReply))
+        let sent = self.events.send(received(&user, &room, &line));
+        ready(sent.map_err(|_closed| NoReply))
     }
 }
 
-fn print_line(user: &str, room: &str, line: &Line) -> std::io::Result<()> {
-    writeln!(stdout(), "[{user}] #{room} {}: {}", line.from, line.text)
+/// How a line that `user` received in `room` is shown.
+fn received(user: &str, room: &str, line: &Line) -> String {
+    format!("[{user}] #{room} {}: {}", line.from, line.text)
 }
 
 // The subscribers of type `User` to a room: the topic's list of who listens.
@@ -126,6 +130,13 @@ teatro_silo::routes!(Node {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    tracing_subscriber::fmt()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .init();
+    // What users receive, on its way to the prompt.
+    let (events, mut shown) = mpsc::unbounded_channel();
     let mut boot = Boot::new();
     let (chat, listeners) = shared::topic(&mut boot, TopicConfig::default(), MemoryStores)
         // Every type of grain that may listen is named here, not by publishers.
@@ -136,74 +147,98 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         users: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-        terminal: shared::pin_all(&mut boot, HostConfig::default(), Terminal),
+        terminal: shared::pin_all(&mut boot, HostConfig::default(), Terminal { events }),
         chat,
         listeners,
     }));
     let running = boot.start(node)?;
 
-    prompt(Client::new(node)).await?;
+    let client = Client::new(node);
+    // The user the commands act as.
+    let mut acting = None;
+    let stopped =
+        example_prompt::run(
+            "> ".to_owned(),
+            HELP,
+            &mut shown,
+            async |input: &str| match command(&client, &mut acting, input).await {
+                Ok(ControlFlow::Continue(answer)) => ControlFlow::Continue(answer),
+                Ok(ControlFlow::Break(())) => ControlFlow::Break(Ok(())),
+                Err(failed) => ControlFlow::Break(Err(failed)),
+            },
+        )
+        .await?;
+    // A command that no grain answered ends the program.
+    if let Some(outcome) = stopped {
+        outcome?;
+    }
 
     let drained = running.drain(DrainConfig::default()).await;
+    // What users received while the silo drained.
+    while let Ok(line) = shown.try_recv() {
+        writeln!(stdout(), "{line}")?;
+    }
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
-    writeln!(stdout(), "Silo drained.")?;
+    info!("silo drained");
     Ok(())
 }
 
-/// Run the commands read from standard input until it ends or says `/quit`.
-async fn prompt(client: Client<Node>) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut out = stdout();
-    // Commands piped in are echoed, so that the output reads like a session.
-    let echo = !stdin().is_terminal();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    // The user the commands act as.
-    let mut acting: Option<GrainId<UserApi>> = None;
-    writeln!(out, "{HELP}")?;
-    while let Some(input) = lines.next_line().await? {
-        if echo {
-            writeln!(out, "> {input}")?;
+/// Run one command of the user `acting`: what to answer, or a break to stop.
+async fn command(
+    client: &Client<Node>,
+    acting: &mut Option<GrainId<UserApi>>,
+    input: &str,
+) -> Result<ControlFlow<(), String>, Box<dyn Error + Send + Sync>> {
+    let (command, rest) = split(input);
+    let answer = match (command, rest, acting.as_ref()) {
+        ("/quit", "", _) => return Ok(ControlFlow::Break(())),
+        ("/wait", "", _) => {
+            tokio::time::sleep(WAIT).await;
+            String::new()
         }
-        let (command, rest) = split(&input);
-        match (command, rest, &acting) {
-            ("/quit", "", _) => break,
-            ("/wait", "", _) => tokio::time::sleep(WAIT).await,
-            ("/as", name, _) if !name.is_empty() => acting = Some(GrainId::new(name.to_owned())),
-            ("/join" | "/leave" | "/say" | "/read", _, None) => {
-                writeln!(out, "Say who you are first: /as NAME")?;
-            }
-            ("/join", room, Some(user)) if !room.is_empty() => {
-                let room = room.to_owned();
-                client.request(user, Join { room }).await?.reply().await?;
-            }
-            ("/leave", room, Some(user)) if !room.is_empty() => {
-                let room = room.to_owned();
-                client.request(user, Leave { room }).await?.reply().await?;
-            }
-            ("/say", said, Some(user)) => match split(said) {
-                (_, "") => writeln!(out, "{HELP}")?,
-                (room, text) => {
-                    // The publisher: it names a room and no listener.
-                    let room = GrainId::<TopicApi<Chat>>::new(room.to_owned());
-                    let line = Line {
-                        from: user.key().clone(),
-                        text: text.to_owned(),
-                    };
-                    client.request(&room, Publish(line)).await?.reply().await?;
-                }
-            },
-            ("/read", "", Some(user)) => {
-                let inbox = client.request(user, Inbox).await?.reply().await?;
-                writeln!(out, "{} received {} lines.", user.key(), inbox.len())?;
-                for (room, line) in inbox {
-                    print_line(user.key(), &room, &line)?;
-                }
-            }
-            _ => writeln!(out, "{HELP}")?,
+        ("/as", name, _) if !name.is_empty() => {
+            *acting = Some(GrainId::new(name.to_owned()));
+            String::new()
         }
-    }
-    Ok(())
+        ("/join" | "/leave" | "/say" | "/read", _, None) => {
+            "Say who you are first: /as NAME".to_owned()
+        }
+        ("/join", room, Some(user)) if !room.is_empty() => {
+            let room = room.to_owned();
+            client.request(user, Join { room }).await?.reply().await?;
+            String::new()
+        }
+        ("/leave", room, Some(user)) if !room.is_empty() => {
+            let room = room.to_owned();
+            client.request(user, Leave { room }).await?.reply().await?;
+            String::new()
+        }
+        ("/say", said, Some(user)) => match split(said) {
+            (_, "") => HELP.to_owned(),
+            (room, text) => {
+                // The publisher: it names a room and no listener.
+                let room = GrainId::<TopicApi<Chat>>::new(room.to_owned());
+                let line = Line {
+                    from: user.key().clone(),
+                    text: text.to_owned(),
+                };
+                client.request(&room, Publish(line)).await?.reply().await?;
+                String::new()
+            }
+        },
+        ("/read", "", Some(user)) => {
+            let inbox = client.request(user, Inbox).await?.reply().await?;
+            let count = format!("{} received {} lines.", user.key(), inbox.len());
+            let lines = inbox
+                .iter()
+                .map(|(room, line)| received(user.key(), room, line));
+            once(count).chain(lines).collect::<Vec<_>>().join("\n")
+        }
+        _ => HELP.to_owned(),
+    };
+    Ok(ControlFlow::Continue(answer))
 }
 
 /// The first word of `input` and what follows it.

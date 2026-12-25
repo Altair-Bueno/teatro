@@ -8,11 +8,14 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+example-prompt = { path = "../prompt" }
 serde = { workspace = true, features = ["alloc", "derive"] }
 teatro = { workspace = true, features = ["serde"] }
 teatro-silo = { workspace = true }
 teatro-tokio = { workspace = true }
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [dev-dependencies]
 teatro-test = { workspace = true }

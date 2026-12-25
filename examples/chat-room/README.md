@@ -20,8 +20,17 @@ cargo run -p chat-room
 ```
 
 Nothing else has to be installed or running. Type the commands it lists, one per
-line, and `/quit` or Ctrl-D to stop. They can also be piped in, and are then
-echoed after `>`:
+line, at the prompt, and `/quit` or Ctrl-D to stop. What users receive is
+printed above the line being typed, here `/re`:
+
+```text
+> /say rust hello, everyone
+[bob] #rust alice: hello, everyone
+[alice] #rust alice: hello, everyone
+> /re
+```
+
+The commands can also be piped in, and are then echoed after `>`:
 
 ```sh
 cargo run -q -p chat-room <<'END'
@@ -70,9 +79,9 @@ After the list of commands it prints:
 > /as alice
 > /say rust dave is here too
 > /wait
+[alice] #rust alice: dave is here too
 [dave] #rust alice: dave is here too
 [bob] #rust alice: dave is here too
-[alice] #rust alice: dave is here too
 > /as bob
 > /leave rust
 > /as alice
@@ -88,7 +97,7 @@ bob received 2 lines.
 > /as carol
 > /read
 carol received 0 lines.
-Silo drained.
+ INFO silo drained
 ```
 
 `[bob]` says who received the line. The users who receive one line do so at the
@@ -103,7 +112,8 @@ before the echo of the command that follows.
 
 `/wait` is there because `/say` returns before anyone has received the line. It
 pauses for 200 milliseconds (`WAIT` in `src/main.rs`), which is plenty here but
-is no guarantee.
+is no guarantee. Typed by hand you do not need it: lines are printed as they
+arrive.
 
 ## Read it
 
@@ -112,9 +122,11 @@ is no guarantee.
    a message of its own, `Heard`.
 2. [`src/main.rs`](src/main.rs): the silo and the prompt. `/say` is the
    publisher. `shared::topic` is where the silo is told which types of grain may
-   subscribe. The `Terminal` grain is pinned to the silo and prints what users
-   receive.
-3. [`tests/user.rs`](tests/user.rs): the grain's logic tested without a silo.
+   subscribe. The `Terminal` grain is pinned to the silo and sends what users
+   receive to the prompt.
+3. [`../prompt/src/lib.rs`](../prompt/src/lib.rs): the prompt, a crate shared
+   with [cloud-to-things](../cloud-to-things/README.md).
+4. [`tests/user.rs`](tests/user.rs): the grain's logic tested without a silo.
 
 ## What a topic promises
 
@@ -126,7 +138,7 @@ is no guarantee.
   example leaves empty. The attempts are kept in memory and no drain waits for
   them, so a line still on its way when the program ends, as after `/say` and
   `/quit` with no `/wait`, may be lost without a report, although the program
-  says `Silo drained.`
+  logs `silo drained`.
 - **`/say` returning means little.** The line is on its way, not received.
 - **Joining and leaving are not instants in the conversation.** A user who has
   joined or left when `/say` runs does or does not get that line. A line said

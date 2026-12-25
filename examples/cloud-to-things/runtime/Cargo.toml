@@ -32,7 +32,7 @@ opentelemetry-appender-tracing = { workspace = true }
 opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "logs", "trace"] }
 opentelemetry_sdk = { workspace = true, features = ["logs", "trace"] }
 rcgen = { workspace = true }
-rustyline = { workspace = true }
+example-prompt = { path = "../../prompt" }
 serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 time = { workspace = true, features = ["std"] }

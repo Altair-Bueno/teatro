@@ -2,17 +2,14 @@
 //! every grain, an edge silo's only the devices wired to it.
 
 use alloc::borrow::ToOwned as _;
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString as _;
 use alloc::vec::Vec;
-use core::fmt::Display;
 use core::hash::Hash;
+use core::ops::ControlFlow;
 use core::time::Duration;
 use std::io;
-use std::io::Write as _;
-use std::thread;
 
 use clap::Parser;
 use clap::Subcommand;
@@ -39,9 +36,6 @@ use cloud_to_things_api::StartSampling;
 use cloud_to_things_api::StopSampling;
 use cloud_to_things_api::SupportApi;
 use cloud_to_things_api::Unfollow;
-use rustyline::DefaultEditor;
-use rustyline::ExternalPrinter;
-use rustyline::error::ReadlineError;
 use teatro::Accepts;
 use teatro::CallError;
 use teatro::GrainInterface;
@@ -53,9 +47,7 @@ use teatro_silo::Route;
 use teatro_silo::Sends;
 use teatro_silo::Silo;
 use teatro_tonic::Peer;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::sync::oneshot;
 
 use crate::Exit;
 use crate::ask;
@@ -237,11 +229,11 @@ enum CloudCommand {
     Silos,
 }
 
-/// What a command leads to.
-enum Next {
-    Say(String),
-    End(Exit),
-}
+/// What the shells print first.
+const GREETING: &str = "type `help` for the commands";
+
+/// What a command leads to: what it says, or how the silo ends.
+type Next = ControlFlow<Exit, String>;
 
 fn listed<T>(items: impl IntoIterator<Item = T>, line: impl Fn(T) -> String) -> String {
     let lines: Vec<String> = items.into_iter().map(line).collect();
@@ -279,7 +271,7 @@ async fn run_device<S: Wired>(
     client: Client<S>,
     command: DeviceCommand,
 ) -> Result<Next, CallError> {
-    Ok(Next::Say(match command {
+    Ok(Next::Continue(match command {
         DeviceCommand::Power { device } => known(
             ask::<DeviceApi, _, _>(client, DeviceId(device), GetPower).await?,
             |power| format!("{power:?}"),
@@ -297,8 +289,8 @@ async fn run_device<S: Wired>(
         DeviceCommand::Stop { device } => {
             tell::<SensorApi, _, _>(client, DeviceId(device), StopSampling).await?
         }
-        DeviceCommand::Quit => return Ok(Next::End(Exit::ShutDown)),
-        DeviceCommand::Crash => return Ok(Next::End(Exit::Crash)),
+        DeviceCommand::Quit => return Ok(Next::Break(Exit::ShutDown)),
+        DeviceCommand::Crash => return Ok(Next::Break(Exit::Crash)),
     }))
 }
 
@@ -308,7 +300,7 @@ async fn run_cloud<S: Operated>(
     edges: &mut impl Edges,
     command: CloudCommand,
 ) -> Result<Next, CallError> {
-    Ok(Next::Say(match command {
+    Ok(Next::Continue(match command {
         CloudCommand::Device(command) => return run_device(client, command).await,
         CloudCommand::Switch {
             device,
@@ -388,41 +380,23 @@ async fn run_cloud<S: Operated>(
     }))
 }
 
-/// A line typed, and where to tell that its answer was printed.
-type Typed = (String, oneshot::Sender<()>);
-
-/// Read lines on a thread of their own until the input ends, waiting for
-/// each to be answered before reading the next.
-fn read(mut editor: DefaultEditor, prompt: &str, lines: &mpsc::UnboundedSender<Typed>) {
-    loop {
-        let line = match editor.readline(prompt) {
-            Ok(line) => line,
-            Err(ReadlineError::Interrupted) => continue,
-            Err(_input_ended) => return,
+/// What a line whose command ran leads to.
+fn said(outcome: Result<Next, CallError>) -> Next {
+    outcome.unwrap_or_else(|error| {
+        let why = match error {
+            CallError::Refused(Refusal::Full) => {
+                "refused: no room, so it did not run; wait and try again"
+            }
+            CallError::Refused(Refusal::Other) => "refused: no silo took it, so it did not run",
+            CallError::NoReply => "no reply: it failed, or may still run",
         };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let _without_history = editor.add_history_entry(&line);
-        let (answered, answer) = oneshot::channel();
-        if lines.send((line, answered)).is_err() || answer.blocking_recv().is_err() {
-            return;
-        }
-    }
+        Next::Continue(why.to_owned())
+    })
 }
 
-/// Where the shell prints: above the prompt on a terminal.
-struct Screen(Option<Box<dyn ExternalPrinter + Send>>);
-
-impl Screen {
-    fn print(&mut self, message: &impl Display) -> io::Result<()> {
-        match &mut self.0 {
-            Some(printer) => printer
-                .print(format!("{message}\n"))
-                .map_err(io::Error::other),
-            None => writeln!(io::stdout(), "{message}"),
-        }
-    }
+/// What a line that is no command leads to.
+fn usage(error: &clap::Error) -> Next {
+    Next::Continue(error.to_string().trim_end().to_owned())
 }
 
 /// Run the shell of the cloud silo `me` behind `client`, which `edges` tells
@@ -437,17 +411,16 @@ pub async fn cloud_shell<S: Operated>(
     me: &Peer,
     edges: &mut impl Edges,
     prompt: String,
-    events: UnboundedReceiver<String>,
+    mut events: UnboundedReceiver<String>,
 ) -> io::Result<Exit> {
-    lines(
-        prompt,
-        events,
-        async |line: &str| match CloudLine::try_parse_from(line.split_whitespace()) {
-            Ok(CloudLine { command }) => Ok(run_cloud(client, me, edges, command).await),
-            Err(usage) => Err(usage.to_string()),
-        },
-    )
-    .await
+    let exit = example_prompt::run(prompt, GREETING, &mut events, async |line: &str| {
+        match CloudLine::try_parse_from(line.split_whitespace()) {
+            Ok(CloudLine { command }) => said(run_cloud(client, me, edges, command).await),
+            Err(error) => usage(&error),
+        }
+    })
+    .await?;
+    Ok(exit.unwrap_or(Exit::ShutDown))
 }
 
 /// Run the shell of the edge silo behind `client`, as [`cloud_shell`] does.
@@ -458,55 +431,14 @@ pub async fn cloud_shell<S: Operated>(
 pub async fn edge_shell<S: Wired>(
     client: Client<S>,
     prompt: String,
-    events: UnboundedReceiver<String>,
-) -> io::Result<Exit> {
-    lines(
-        prompt,
-        events,
-        async |line: &str| match EdgeLine::try_parse_from(line.split_whitespace()) {
-            Ok(EdgeLine { command }) => Ok(run_device(client, command).await),
-            Err(usage) => Err(usage.to_string()),
-        },
-    )
-    .await
-}
-
-/// Read lines of the standard input and have `run` do each, printing what it
-/// answers, or the usage it gives when a line is no command.
-async fn lines(
-    prompt: String,
     mut events: UnboundedReceiver<String>,
-    mut run: impl AsyncFnMut(&str) -> Result<Result<Next, CallError>, String>,
 ) -> io::Result<Exit> {
-    let mut editor = DefaultEditor::new().map_err(io::Error::other)?;
-    let mut screen = Screen(
-        editor
-            .create_external_printer()
-            .ok()
-            .map(|printer| -> Box<dyn ExternalPrinter + Send> { Box::new(printer) }),
-    );
-    screen.print(&"type `help` for the commands")?;
-    let (lines, mut typed) = mpsc::unbounded_channel();
-    let _detached = thread::Builder::new()
-        .name("shell".into())
-        .spawn(move || read(editor, &prompt, &lines))?;
-    loop {
-        tokio::select! {
-            Some(event) = events.recv() => screen.print(&event)?,
-            line = typed.recv() => {
-                let Some((line, answered)) = line else {
-                    return Ok(Exit::ShutDown);
-                };
-                match run(&line).await {
-                    Ok(Ok(Next::Say(answer))) => screen.print(&answer)?,
-                    Ok(Ok(Next::End(exit))) => return Ok(exit),
-                    Ok(Err(CallError::Refused(Refusal::Full))) => screen.print(&"refused: no room, so it did not run; wait and try again")?,
-                    Ok(Err(CallError::Refused(Refusal::Other))) => screen.print(&"refused: no silo took it, so it did not run")?,
-                    Ok(Err(CallError::NoReply)) => screen.print(&"no reply: it failed, or may still run")?,
-                    Err(usage) => screen.print(&usage.trim_end())?,
-                }
-                let _reader_gone = answered.send(());
-            }
+    let exit = example_prompt::run(prompt, GREETING, &mut events, async |line: &str| {
+        match EdgeLine::try_parse_from(line.split_whitespace()) {
+            Ok(EdgeLine { command }) => said(run_device(client, command).await),
+            Err(error) => usage(&error),
         }
-    }
+    })
+    .await?;
+    Ok(exit.unwrap_or(Exit::ShutDown))
 }

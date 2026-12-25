@@ -1,0 +1,15 @@
+[package]
+name = "example-prompt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+rustyline = { workspace = true }
+tokio = { workspace = true, features = ["macros", "sync"] }
+
+[lints]
+workspace = true

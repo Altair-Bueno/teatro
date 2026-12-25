@@ -16,7 +16,6 @@ Wanted by the owner, and done before items 31 and 179. Items 201 to 206 and 210 
 - **210. A call over NATS takes four messages where NATS needs two.** `LinkApi` is one-way, so the answer to a NATS request is only the receipt, and the grain's reply is a request of its own with another receipt. A link whose transport has replies is to be able to use them, without burdening one that has not, such as a UART. What the receipt tells must stay: that a frame was declined, full or fenced, that it arrived while a turn takes long, and, to a drain, that its replies left.
 - **212. The examples return futures where an `async fn` would do.** After item 201, which changes the same lines.
 - **213. The shopping cart has no login.** The name in the URL says who the shopper is. It is to have a simple login with a cart for each user, taken from the session and never from the URL, and to check that a user reaches only their own.
-- **214. The chat example has a prompt of its own.** It is to use the one of `cloud-to-things`, which prints messages above the line being typed.
 - **217. Two silos on the cores of one chip have no link and no directory to use.** Wanted by the owner. The user brings the transport, such as rings in shared memory or a UART. To ship: a directory without messages or leases, where each interface belongs to one silo by configuration, and a link over a pair of rings for embassy, for which the user gives the memory and what wakes the other core. A UART link is described, not shipped.
 
 ## Delivery, drains and fences
