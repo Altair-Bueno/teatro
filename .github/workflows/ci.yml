@@ -32,10 +32,10 @@ jobs:
     env:
       MISE_ENABLE_TOOLS: rust,mr-boxington,aqua:oxc-project/oxc/oxfmt
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v5.7.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           cache_key_prefix: mise-${{ github.job }}
           cache_save: ${{ github.ref == 'refs/heads/master' }}
@@ -48,10 +48,10 @@ jobs:
     env:
       MISE_ENABLE_TOOLS: typos
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v5.7.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           cache_key_prefix: mise-${{ github.job }}
           cache_save: ${{ github.ref == 'refs/heads/master' }}
@@ -64,10 +64,10 @@ jobs:
     env:
       MISE_ENABLE_TOOLS: rust,mr-boxington,cargo-deny
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v5.7.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           cache_key_prefix: mise-${{ github.job }}
           cache_save: ${{ github.ref == 'refs/heads/master' }}
@@ -80,14 +80,14 @@ jobs:
     env:
       MISE_ENABLE_TOOLS: rust,mr-boxington,aqua:protocolbuffers/protobuf/protoc
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v5.7.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           cache_key_prefix: mise-${{ github.job }}
           cache_save: ${{ github.ref == 'refs/heads/master' }}
-      - uses: jdx/mr-boxington-action@v1.10.2
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           cache-key-suffix: lint
           incremental: "false"
@@ -100,14 +100,14 @@ jobs:
     env:
       MISE_ENABLE_TOOLS: rust,mr-boxington,aqua:protocolbuffers/protobuf/protoc
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v5.7.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           cache_key_prefix: mise-${{ github.job }}
           cache_save: ${{ github.ref == 'refs/heads/master' }}
-      - uses: jdx/mr-boxington-action@v1.10.2
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         if: github.event_name != 'push'
         with:
           cache-key-suffix: lint
@@ -121,7 +121,7 @@ jobs:
     outputs:
       matrix: ${{ steps.groups.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - id: groups
@@ -140,14 +140,14 @@ jobs:
     env:
       MISE_ENABLE_TOOLS: rust,mr-boxington,cargo-nextest,github:etcd-io/etcd,github:nats-io/nats-server,aqua:protocolbuffers/protobuf/protoc
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v5.7.0
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           cache_key_prefix: mise-${{ github.job }}
           cache_save: ${{ github.ref == 'refs/heads/master' }}
-      - uses: jdx/mr-boxington-action@v1.10.2
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         if: github.event_name != 'push' || matrix.save
         with:
           cache-key-suffix: ${{ matrix.group }}
@@ -170,6 +170,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: re-actors/alls-green@v1.3.0
+      - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
           jobs: ${{ toJSON(needs) }}
