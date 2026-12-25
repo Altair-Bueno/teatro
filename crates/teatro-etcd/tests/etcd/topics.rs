@@ -218,6 +218,11 @@ teatro_silo::routes!(Pool {
     StoreApi<Stream<Peers>> => peer_store,
     Dir => directory,
 });
+teatro_silo::tasks!(Pool {
+    virtual Watcher,
+    pinned KitLink<Tokio>,
+    pinned Etcd,
+});
 
 type Frames = KitFrames<Tokio>;
 type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;

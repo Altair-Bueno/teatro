@@ -40,7 +40,9 @@ use teatro_nats::link::NatsListener;
 use teatro_nats::link::Peer;
 use teatro_nats::store::NatsStore;
 use teatro_nats::store::StoreConfig;
+use teatro_nats::store::StoreGrain;
 use teatro_nats::topic::HandOut;
+use teatro_nats::topic::NatsTopic;
 use teatro_nats::topic::NatsTopicConfig;
 use teatro_nats::topic::OpenTopic;
 use teatro_nats::topic::TopicError;
@@ -291,6 +293,17 @@ teatro_silo::routes!(Paper {
     stored SecondApi = second::Subscriber => seconds,
     stored SubscribersApi<News, FirstApi, first::Heard> = Subscribers<News, FirstApi, first::Heard, Sourced> => first_news,
     stored SubscribersApi<News, SecondApi, second::Heard> = Subscribers<News, SecondApi, second::Heard, Sourced> => second_news,
+});
+teatro_silo::tasks!(Paper {
+    virtual first::Subscriber,
+    virtual second::Subscriber,
+    pinned StoreGrain<first::Subscriber, Postcard>,
+    pinned StoreGrain<second::Subscriber, Postcard>,
+    pinned NatsTopic<News, Postcard>,
+    pinned StoreGrain<Subscribers<News, FirstApi, first::Heard, Sourced>, Postcard>,
+    pinned StoreGrain<Subscribers<News, SecondApi, second::Heard, Sourced>, Postcard>,
+    pinned NatsLink,
+    pinned NatsDirectory<Peer, Postcard>,
 });
 
 /// Opens once told to, or when whoever would tell is gone.

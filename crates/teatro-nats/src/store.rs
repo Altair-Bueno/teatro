@@ -91,6 +91,9 @@
 //! #     SpawnApi<SendTask> => spawner,
 //! #     ScanApi<Counter> => found,
 //! # });
+//! # teatro_silo::tasks!(Node {
+//! #     pinned ScanGrain<Counter, Postcard>,
+//! # });
 //! // Where the silo is built, with `ScanApi<Counter> => found` in its routes.
 //! fn scanner(boot: &mut Boot<Node>, store: &NatsStore<Postcard>) -> Host<ScanApi<Counter>, Node> {
 //!     let grain: ScanGrain<Counter, Postcard> = store.scanner();

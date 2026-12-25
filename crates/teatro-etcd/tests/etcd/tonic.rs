@@ -167,6 +167,11 @@ teatro_silo::routes!(Node {
     StoreApi<Tally> => store,
     Dir => directory,
 });
+teatro_silo::tasks!(Node {
+    virtual Tally,
+    pinned TonicLink,
+    pinned Etcd,
+});
 
 fn tonic_config() -> TonicConfig {
     TonicConfig::builder()

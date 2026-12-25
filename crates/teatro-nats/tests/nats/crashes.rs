@@ -125,6 +125,7 @@ teatro_silo::routes!(Bare {
     SpawnApi<SendTask> => spawner,
     TopicApi<Silos<u8>> => feed,
 });
+teatro_silo::tasks!(Bare {});
 
 /// A silo that has started, unless it `panics` and so cannot.
 fn bare(panics: bool) -> &'static Bare {

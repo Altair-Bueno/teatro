@@ -36,6 +36,7 @@
 //! use teatro::system::spawn::SpawnApi;
 //! use teatro_nats::log::{LogConfig, NatsLog};
 //! use teatro_nats::store::{NatsStore, StoreConfig};
+//! use teatro_nats::store::StoreGrain;
 //! use teatro_postcard::Postcard;
 //! use teatro_silo::binding::SendTask;
 //! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
@@ -122,6 +123,11 @@
 //!     SpawnApi<SendTask> => spawner,
 //!     through outbox: stored OrderApi = Order => orders,
 //!     LogApi => log,
+//! });
+//! teatro_silo::tasks!(Shop {
+//!     virtual Order,
+//!     pinned StoreGrain<Order, Postcard>,
+//!     pinned NatsLog,
 //! });
 //!
 //! async fn shop(

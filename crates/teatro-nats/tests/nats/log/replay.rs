@@ -28,8 +28,10 @@ use teatro_conformance::LEFT;
 use teatro_fixtures::part;
 use teatro_fixtures::rerun;
 use teatro_fixtures::tell;
+use teatro_nats::log::NatsLog;
 use teatro_nats::store::NatsStore;
 use teatro_nats::store::StoreConfig;
+use teatro_nats::store::StoreGrain;
 use teatro_postcard::Postcard;
 use teatro_router::beyond::Alone;
 use teatro_silo::Boot;
@@ -159,6 +161,13 @@ teatro_silo::routes!(Shop {
     SpawnApi<SendTask> => spawner,
     through outbox: stored LedgerApi = Ledger => ledgers,
     LogApi => log,
+});
+teatro_silo::tasks!(Shop {
+    virtual Ledger,
+    pinned StoreGrain<Ledger, Postcard>,
+    pinned NatsLog,
+    pinned KitLink<Tokio>,
+    pinned Alone<Vec<u8>, KitPeer>,
 });
 
 async fn start(address: &str) -> (Client<Shop>, Running<Shop>) {

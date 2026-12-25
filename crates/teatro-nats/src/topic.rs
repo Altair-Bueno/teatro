@@ -66,6 +66,8 @@
 //! # use teatro::system::topic::{Delivery, Subscriptions, Topic};
 //! use teatro_nats::store::{NatsStore, StoreConfig};
 //! use teatro_nats::topic::{NatsTopicConfig, TopicStream, TopicStreamConfig};
+//! # use teatro_nats::store::StoreGrain;
+//! # use teatro_nats::topic::NatsTopic;
 //! # use teatro_postcard::Postcard;
 //! # use teatro_silo::binding::SendTask;
 //! # use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
@@ -146,6 +148,12 @@
 //!     stored ReaderApi = Reader => readers,
 //!     stored SubscribersApi<News, ReaderApi, Heard> =
 //!         Subscribers<News, ReaderApi, Heard, Sourced> => subscribed,
+//! });
+//! teatro_silo::tasks!(Node {
+//!     virtual Reader,
+//!     pinned StoreGrain<Reader, Postcard>,
+//!     pinned NatsTopic<News, Postcard>,
+//!     pinned StoreGrain<Subscribers<News, ReaderApi, Heard, Sourced>, Postcard>,
 //! });
 //! #
 //! # #[tokio::main]

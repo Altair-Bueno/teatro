@@ -119,6 +119,7 @@
 //! #     SpawnApi<SendTask> => spawner,
 //! #     TopicApi<Silos<Peer>> => feed,
 //! # });
+//! # teatro_silo::tasks!(Node {});
 //! fn announce(publisher: Publisher<Peer, Postcard>, silo: &'static Node) {
 //!     tokio::spawn(publisher.publish(Client::new(silo)));
 //! }

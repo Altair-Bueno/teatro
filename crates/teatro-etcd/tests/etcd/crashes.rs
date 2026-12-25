@@ -101,6 +101,7 @@ teatro_silo::routes!(Bare {
     SpawnApi<SendTask> => spawner,
     TopicApi<Silos<u8>> => feed,
 });
+teatro_silo::tasks!(Bare {});
 
 fn bare() -> &'static Bare {
     let mut boot = Boot::new();

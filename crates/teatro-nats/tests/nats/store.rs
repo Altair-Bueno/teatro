@@ -28,6 +28,7 @@ use teatro::system::StoreApi;
 use teatro_fixtures::Patience;
 use teatro_nats::store::BucketError;
 use teatro_nats::store::NatsStore;
+use teatro_nats::store::ScanGrain;
 use teatro_nats::store::StoreConfig;
 use teatro_nats::store::StoreError;
 use teatro_nats::store::StoreGrain;
@@ -907,6 +908,9 @@ impl Silo for Lone {
 teatro_silo::routes!(Lone {
     SpawnApi<SendTask> => spawner,
     ScanApi<Counter> => scanner,
+});
+teatro_silo::tasks!(Lone {
+    pinned ScanGrain<Counter, Postcard>,
 });
 
 #[rstest]

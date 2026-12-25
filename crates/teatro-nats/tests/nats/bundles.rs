@@ -29,6 +29,7 @@ use teatro::system::TopicApi;
 use teatro_fixtures::eventually;
 use teatro_nats::store::NatsStore;
 use teatro_nats::store::StoreConfig;
+use teatro_nats::store::StoreGrain;
 use teatro_postcard::Postcard;
 use teatro_silo::Boot;
 use teatro_silo::Client;
@@ -39,6 +40,7 @@ use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
 use teatro_silo::Stored;
 use teatro_silo::StoredConfig;
+use teatro_silo::Stream;
 use teatro_silo::Subscribers;
 use teatro_silo::TopicConfig;
 use teatro_silo::TopicHosts;
@@ -160,6 +162,12 @@ teatro_silo::routes!(Node {
     stored ListenerApi = Listener => listeners,
     topic Chatter => chatter,
     stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
+});
+teatro_silo::tasks!(Node {
+    virtual Listener,
+    pinned StoreGrain<Listener, Postcard>,
+    pinned StoreGrain<Stream<Chatter>, Postcard>,
+    pinned StoreGrain<Subscribers<Chatter, ListenerApi, Heard>, Postcard>,
 });
 
 fn node(store: &NatsStore<Postcard>) -> &'static Node {
