@@ -124,16 +124,15 @@ impl<S: Silo> Door<S> {
     }
 
     /// Hear the drains, and let those go that wait for no request any more.
-    /// Whether a reply was lost, which none is through this hold: replies
-    /// are owed to [`Requests::underway`] alone.
-    fn hear(&mut self, cx: &mut Context<'_>) -> bool {
+    /// No reply is lost through this hold: they are owed to
+    /// [`Requests::underway`] alone.
+    fn hear(&mut self, cx: &mut Context<'_>) {
         while let Poll::Ready(Some(drain)) = ChannelsOf::<S>::poll_recv(&mut self.shutting, cx) {
             self.shut = true;
             self.entering.wait(drain);
         }
-        let lost = self.entering.sweep(cx);
+        self.entering.sweep(cx);
         self.entering.release();
-        lost
     }
 }
 
@@ -360,7 +359,9 @@ impl<S: Silo> Requests<S> {
             }
             self.underway.wait(drain);
         }
-        let lost = self.one_way.hear(cx) | self.outcomes.hear(cx) | self.underway.sweep(cx);
+        self.one_way.hear(cx);
+        self.outcomes.hear(cx);
+        let lost = self.underway.sweep(cx);
         // Tokio's channel polls as pending, whatever it holds, once the task
         // took much in this turn.
         while let Some(drain) = match ChannelsOf::<S>::poll_recv(&mut self.began, cx) {
