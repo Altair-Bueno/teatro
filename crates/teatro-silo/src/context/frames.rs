@@ -52,10 +52,13 @@ pub enum Declined {
     Full,
     /// The silo is fenced and claims nothing until it renewed its lease;
     /// its claims lapse this long from now, when another silo may take the
-    /// grain over. Zero when no silo hosts the grain because of a drain
-    /// instead. The peer learns it is
-    /// [fenced](teatro::system::Fate::Fenced) and sends the frame again
-    /// once the claims lapsed.
+    /// grain over. Zero when a drain keeps the frame back instead: no silo
+    /// hosts the grain because of one, or this silo drains and may not send
+    /// the frame on to where the grain lives, as it came from there or was
+    /// [forwarded too often](crate::cluster::ClusterConfig::max_forwards). The
+    /// peer learns it is [fenced](teatro::system::Fate::Fenced) and sends the
+    /// frame again once the claims lapsed, or after a rest if a drain is the
+    /// reason.
     Fenced(Duration),
     /// Nobody can tell whether the silo took it: the task that was to
     /// deliver it ended without a word, as when the silo's executor is gone,

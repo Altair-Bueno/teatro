@@ -522,8 +522,10 @@ pub enum Fate {
     /// The peer is fenced: it could not renew its lease, and serves nothing
     /// new until another silo took over the grain the frame names, or until
     /// it renewed its lease. Its claims lapse this long after it answered.
-    /// Zero says instead that it knew no silo hosting the grain because of
-    /// a drain: a request waits for a host until its time runs out.
+    /// Zero says instead that a drain keeps the frame back: the peer knew no
+    /// silo hosting the grain because of one, or drains itself and may not
+    /// send the frame on to where the grain lives. A request waits for a host
+    /// until its time runs out.
     Fenced(Duration),
 }
 
@@ -719,20 +721,23 @@ pub enum Loss {
     /// stateless grain. See [giving up](crate::link#giving-up).
     Refused,
     /// It was forwarded as often as the silo allows, chasing a grain that
-    /// kept moving.
+    /// kept moving. A silo that hosts such grains and drains hands it back to
+    /// the silo it came from instead, which keeps it.
     Forwarded,
     /// No link would carry it on to the silo holding the grain.
     Unreachable,
     /// A link took it, but the peer may never have received it, and it
-    /// could not be sent anywhere else.
+    /// could not be sent anywhere else. Also a one-way message that a silo
+    /// would send back where it came from, unless that silo hosts such grains
+    /// and drains: the silo it came from then keeps it.
     Lost,
     /// The silo holding its grain was fenced, and no silo took the grain
     /// over before the frame's deadline, or before the response timeout
     /// for a frame without one.
     Fenced,
-    /// No silo hosted its grain because of a drain, and none took the grain
-    /// over before the frame's deadline, or before the response timeout for a
-    /// frame without one.
+    /// No silo hosted its grain because of a drain, or silos that drain passed
+    /// it back to each other, and none took the grain over before the frame's
+    /// deadline, or before the response timeout for a frame without one.
     /// A silo that does not serve the grain and is asked for the first time to
     /// send a frame on gives it up at once.
     Drained,

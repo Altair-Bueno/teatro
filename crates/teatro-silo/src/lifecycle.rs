@@ -252,15 +252,23 @@
 //!   may be lost uncounted.
 //! - Where channels are bounded, as on embassy, a drain may miss a lost burst
 //!   of messages from peers, or of the silo's own outcomes.
+//! - A drain does not wait for a call on its way to another silo, unless it
+//!   waits there for room in a full grain. One that the other silo declines
+//!   after the drain looked is kept here uncounted, and fails if the process
+//!   stops.
 //! - Where no other silo can stand in, senders see more than a pause. A
 //!   standalone silo hands messages back, and senders to grains that cannot
 //!   leave their silo wait until their deadline.
 //! - A message that a link took and could not deliver, with nobody having told
 //!   of a drain, may fail before its deadline once the drained silo left.
-//! - Where two silos that host a virtual grain drain at once, before the
-//!   directory heard of either, a one-way message that one hands on to the
-//!   other may be given up before its deadline, although a third silo could
-//!   take it. [`Silo::undelivered`] hears of it.
+//! - Where silos that host a virtual grain drain at once, before the directory
+//!   heard of it, they may pass a message for the grain back to each other. It
+//!   then waits at one of them, which asks the directory again after each
+//!   [`fenced_retry`](crate::cluster::ClusterConfig::fenced_retry), until
+//!   another silo takes it or its deadline passes.
+//! - With [`prefer_own_silo`](crate::host::HostConfig::prefer_own_silo) off, a
+//!   silo that does not drain may give up a message that a draining one sent it
+//!   before its deadline, while the directory still names the draining one.
 //! - [Topic](crate::topic#what-happens-to-an-item) items that the cluster is
 //!   still delivering when the process stops are lost without a report.
 //!
