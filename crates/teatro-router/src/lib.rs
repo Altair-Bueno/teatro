@@ -23,7 +23,7 @@
 //! use teatro_router::authorize::{AuthorizeApi, Grant, GrantsFromSubject, KeyRule};
 //! use teatro_router::border::{Exports, RouterConfig, SessionsApi};
 //! use teatro_router::part::Sessions;
-//! use teatro_router_token::{GrantTable, TokenAuthenticator, TokenAuthenticatorConfig, TokenKey};
+//! use teatro_router_jsonwebtoken::{GrantTable, TokenAuthenticator, TokenAuthenticatorConfig, TokenKey};
 //! # use teatro::Dispatch;
 //! # use teatro::grain::{Grain, Query};
 //! use teatro::time::Clock;
@@ -111,8 +111,8 @@
 //! - [`beyond`]: reaching grains of another domain.
 //! - [`part`]: the borders as fields of a `silo!`.
 //!
-//! The plug for JSON Web Tokens is `teatro-router-token`, the one for client
-//! certificates `teatro-router-certificate`.
+//! The plug for JSON Web Tokens is `teatro-router-jsonwebtoken`, the one for
+//! client certificates `teatro-router-certificate`.
 #![no_std]
 #![expect(
     clippy::redundant_pub_crate,

@@ -9,7 +9,7 @@
 //! use jsonwebtoken::{Algorithm, DecodingKey};
 //! use teatro_postcard::Postcard;
 //! use teatro_router::authorize::{Grant, KeyRule};
-//! use teatro_router_token::{
+//! use teatro_router_jsonwebtoken::{
 //!     ClaimAttribute, GrantTable, TokenAuthenticator, TokenAuthenticatorConfig, TokenKey,
 //! };
 //!

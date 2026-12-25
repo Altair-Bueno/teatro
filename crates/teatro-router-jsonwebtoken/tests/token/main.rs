@@ -22,11 +22,11 @@ use teatro_router_fixtures::silo::Get;
 use teatro_router_fixtures::silo::Hold;
 use teatro_router_fixtures::silo::Plant;
 use teatro_router_fixtures::silo::encoded;
-use teatro_router_token::ClaimAttribute;
-use teatro_router_token::GrantTable;
-use teatro_router_token::TokenAuthenticator;
-use teatro_router_token::TokenAuthenticatorConfig;
-use teatro_router_token::TokenKey;
+use teatro_router_jsonwebtoken::ClaimAttribute;
+use teatro_router_jsonwebtoken::GrantTable;
+use teatro_router_jsonwebtoken::TokenAuthenticator;
+use teatro_router_jsonwebtoken::TokenAuthenticatorConfig;
+use teatro_router_jsonwebtoken::TokenKey;
 
 const SECRET: &[u8] = b"a key only the issuer and the border know";
 const ISSUER: &str = "https://issuer.test";

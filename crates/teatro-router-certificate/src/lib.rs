@@ -3,7 +3,7 @@
 //!
 //! Pick it when your peers hold certificates that your own authority issued,
 //! such as machines and edge silos over mutual TLS. For bearer tokens, use
-//! `teatro-router-token`.
+//! `teatro-router-jsonwebtoken`.
 //!
 //! # A border that knows its peers
 //!

@@ -4514,7 +4514,7 @@ dependencies = [
  "teatro-postcard",
  "teatro-router-certificate",
  "teatro-router-fixtures",
- "teatro-router-token",
+ "teatro-router-jsonwebtoken",
  "teatro-router-tonic",
  "teatro-silo",
  "teatro-tokio",
@@ -4537,7 +4537,7 @@ dependencies = [
  "teatro-postcard",
  "teatro-router",
  "teatro-router-fixtures",
- "teatro-router-token",
+ "teatro-router-jsonwebtoken",
  "teatro-silo",
  "teatro-tokio",
  "tokio",
@@ -4582,7 +4582,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "teatro-router-token"
+name = "teatro-router-jsonwebtoken"
 version = "0.1.0"
 dependencies = [
  "bon",

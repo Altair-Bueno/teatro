@@ -29,7 +29,7 @@ teatro-conformance = { path = "../teatro-conformance" }
 teatro-postcard = { path = "../teatro-postcard" }
 teatro-router-certificate = { path = "../teatro-router-certificate" }
 teatro-router-fixtures = { workspace = true }
-teatro-router-token = { path = "../teatro-router-token" }
+teatro-router-jsonwebtoken = { path = "../teatro-router-jsonwebtoken" }
 teatro-router-tonic = { path = "../teatro-router-tonic" }
 teatro-tokio = { path = "../teatro-tokio" }
 teatro-tonic = { path = "../teatro-tonic", features = ["tls"] }

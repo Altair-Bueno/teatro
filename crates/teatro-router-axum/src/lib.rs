@@ -40,10 +40,10 @@
 //! use teatro_router::part::Sessions;
 //! use teatro_router_axum::HttpConfig;
 //! use teatro_router_axum::front;
-//! use teatro_router_token::GrantTable;
-//! use teatro_router_token::TokenAuthenticator;
-//! use teatro_router_token::TokenAuthenticatorConfig;
-//! use teatro_router_token::TokenKey;
+//! use teatro_router_jsonwebtoken::GrantTable;
+//! use teatro_router_jsonwebtoken::TokenAuthenticator;
+//! use teatro_router_jsonwebtoken::TokenAuthenticatorConfig;
+//! use teatro_router_jsonwebtoken::TokenKey;
 //! use teatro_silo::Binding;
 //! use teatro_silo::MemoryStores;
 //! use teatro_silo::Silo;
@@ -161,9 +161,9 @@
 //!
 //! Every request carries its token as `Authorization: Bearer <token>`. The
 //! border's authentication plug says whether it is good, such as the
-//! `TokenAuthenticator` of `teatro-router-token`. The session of a request is
-//! keyed by the digest of its token ([`session_of`]), so tokens with different
-//! grants never share a session.
+//! `TokenAuthenticator` of `teatro-router-jsonwebtoken`. The session of a
+//! request is keyed by the digest of its token ([`session_of`]), so tokens with
+//! different grants never share a session.
 //!
 //! A request whose token replaces an earlier one names that one in the
 //! [`teatro-refreshes`](REFRESHES) header. The earlier token's session then
@@ -181,7 +181,7 @@
 //! grants: a client that leaves it out keeps what the earlier token grants. To
 //! take that away before the token expires, have the authentication plug
 //! refuse the token, which takes a plug of your own, as the
-//! `TokenAuthenticator` of `teatro-router-token` tells, and call
+//! `TokenAuthenticator` of `teatro-router-jsonwebtoken` tells, and call
 //! [`reauthenticate`](teatro_router::border::reauthenticate).
 //!
 //! # Responses

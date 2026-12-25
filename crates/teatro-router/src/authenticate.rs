@@ -7,7 +7,8 @@
 //!
 //! # Ready plugs
 //!
-//! - `TokenAuthenticator` of `teatro-router-token` verifies JSON Web Tokens.
+//! - `TokenAuthenticator` of `teatro-router-jsonwebtoken` verifies JSON Web
+//!   Tokens.
 //! - `CertificateAuthenticator` of `teatro-router-certificate` knows a peer by
 //!   the client certificate that its transport, or a front it was told to
 //!   trust, verified.

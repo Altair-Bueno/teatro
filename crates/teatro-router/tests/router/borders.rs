@@ -53,7 +53,7 @@ use teatro_router_certificate::CertificateAuthenticator;
 use teatro_router_fixtures::peers::SEVEN;
 use teatro_router_fixtures::peers::certificate;
 use teatro_router_fixtures::peers::verified;
-use teatro_router_token::TokenAuthenticator;
+use teatro_router_jsonwebtoken::TokenAuthenticator;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;

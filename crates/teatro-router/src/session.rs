@@ -378,7 +378,7 @@ impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
 /// # use teatro_router::border::SessionsApi;
 /// # use teatro_router::front::Border;
 /// # use teatro_router::part::Sessions;
-/// # use teatro_router_token::TokenAuthenticator;
+/// # use teatro_router_jsonwebtoken::TokenAuthenticator;
 /// # use teatro_silo::part::SiloOf;
 /// # use teatro_tokio::{Tokio, TokioChannels};
 /// struct Plant;
@@ -410,7 +410,7 @@ impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
 /// # use teatro_router::border::SessionsApi;
 /// # use teatro_router::front::Border;
 /// # use teatro_router::part::Sessions;
-/// # use teatro_router_token::TokenAuthenticator;
+/// # use teatro_router_jsonwebtoken::TokenAuthenticator;
 /// # use teatro_silo::part::SiloOf;
 /// # use teatro_tokio::{Tokio, TokioChannels};
 /// struct Plant;

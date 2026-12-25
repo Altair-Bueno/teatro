@@ -16,7 +16,7 @@
 //! use teatro_router::authorize::{AuthorizeApi, GrantsFromSubject};
 //! use teatro_router::border::{Exports, RouterConfig, SessionsApi};
 //! use teatro_router::part::Sessions;
-//! use teatro_router_token::{TokenAuthenticator, TokenAuthenticatorConfig};
+//! use teatro_router_jsonwebtoken::{TokenAuthenticator, TokenAuthenticatorConfig};
 //! use teatro_silo::part::SiloOf;
 //! use teatro_tokio::{Tokio, TokioChannels};
 //!

@@ -26,7 +26,7 @@ sha2 = { workspace = true }
 [dev-dependencies]
 teatro-postcard = { path = "../teatro-postcard" }
 teatro-router-fixtures = { workspace = true }
-teatro-router-token = { path = "../teatro-router-token" }
+teatro-router-jsonwebtoken = { path = "../teatro-router-jsonwebtoken" }
 teatro-tokio = { path = "../teatro-tokio" }
 axum = { workspace = true, features = ["http1", "tokio"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }

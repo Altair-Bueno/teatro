@@ -14,7 +14,7 @@
 //! use teatro_router::authorize::{AuthorizeApi, GrantsFromSubject};
 //! use teatro_router::local::{LocalBorderApi, LocalBorderConfig, LocalExports};
 //! use teatro_router::part::Border;
-//! use teatro_router_token::TokenAuthenticator;
+//! use teatro_router_jsonwebtoken::TokenAuthenticator;
 //! use teatro_silo::part::{Pinned, SiloOf};
 //! use teatro_silo::{Binding, Silo};
 //! use teatro_tokio::{TokioChannels, TokioLocal};
