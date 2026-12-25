@@ -159,7 +159,7 @@ impl<F> Delivery<F> {
 
     /// Where the directory says the grain `key` of the interface and
     /// version given lives, if it answers until `ends`.
-    async fn located<S>(
+    pub(crate) async fn located<S>(
         silo: &'static S,
         (interface, version): (Fingerprint, u16),
         key: BufferOf<S>,

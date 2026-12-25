@@ -36,9 +36,11 @@ use teatro::system::LinePage;
 use teatro::system::Lines;
 use teatro::system::LogApi;
 use teatro::system::Logged;
+use teatro::system::Progress;
 use teatro::system::Read;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro::system::Unrunnable;
 use teatro::system::Unsettled;
 use teatro::system::Waiting;
 use teatro_silo::Binding;
@@ -92,6 +94,8 @@ use super::Vault;
 use super::Witness;
 use super::attempt;
 use super::enter;
+use super::expired;
+use super::held;
 use super::in_time_for;
 use super::settled;
 use super::tell_test;
@@ -438,6 +442,8 @@ struct Terms {
     channels: usize,
     /// Whether it hosts [`Slate`], which settles nothing.
     slates: bool,
+    /// Whether it hosts ledgers, and otherwise only reaches those of others.
+    ledgers: bool,
     replay: ReplayConfig,
     patience: Duration,
     frame_limit: usize,
@@ -461,6 +467,7 @@ impl Terms {
             spawns: true,
             channels: 1,
             slates: false,
+            ledgers: true,
             replay: replay.build(),
             patience: PATIENCE,
             frame_limit: DEFAULT_FRAME_LIMIT,
@@ -708,6 +715,12 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
         } else {
             no_slates()
         };
+        let hosting = HostConfig::builder().mailbox(terms.mailbox).build();
+        let ledgers = if terms.ledgers {
+            local::host_virtual::<Ledger, _>(&mut boot, hosting)
+        } else {
+            local::host_remote::<LedgerApi, _>(&mut boot, hosting)
+        };
         let silo: &'static Office<B> = Box::leak(Box::new(Office {
             binding,
             config: SiloConfig::builder()
@@ -719,10 +732,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             } else {
                 Host::nothing()
             },
-            ledgers: local::host_virtual::<Ledger, _>(
-                &mut boot,
-                HostConfig::builder().mailbox(terms.mailbox).build(),
-            ),
+            ledgers,
             vault,
             slates,
             outbox,
@@ -1404,6 +1414,7 @@ pub async fn a_drained_silo_keeps_what_no_other_can_run<H: Harness>(binding: H::
         assert!(drained.is_clean(), "{drained:?}");
         assert!((3..=4).contains(&drained.kept), "{drained:?}");
         life.crash().await;
+        assert_eq!(books.told().1, [], "its own drain holds nothing");
 
         let life = books.start::<H>(Terms::single(NEXT, setup));
         books.holds(0).await;
@@ -1426,6 +1437,157 @@ pub async fn a_held_message_cuts_no_drain_short<H: Harness>(binding: H::Binding)
         let window = DrainConfig::builder().window(Some(PATIENCE / 5)).build();
         let drains = join(life.running.drain(window), life.running.drain(window));
         assert_eq!(drains.await, (keeping(2), keeping(2)));
+    }
+}
+
+/// What a silo keeps for grains that no silo hosts any more is held once the
+/// pauses are at their longest, which the silo hears of once for each grain. It
+/// stays in the log, also through a drain, which it leaves clean, until a silo
+/// that hosts the grains starts there.
+pub async fn messages_for_grains_no_longer_hosted_are_held<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding.clone());
+    let hosts = books.start::<H>(Terms::single(LEFT, Setup::Alone));
+    books.reading.order([Order::Wait]);
+    hosts.enter([1, 2]).await;
+    while books.reading.next(KEY).await != Event::Waiting {}
+    assert_eq!(hosts.send(OTHER, Enter(3, How::Save)).await, Ok(()));
+    hosts.crash().await;
+    books.reading.order([Order::Refuse]);
+
+    let terms = Terms {
+        ledgers: false,
+        ..Terms::single(NEXT, Setup::Alone)
+    };
+    let without = books.start::<H>(terms);
+    // Either grain may be told of first.
+    let mut told = [books.loss().await, books.loss().await];
+    told.sort_unstable_by_key(|(_, position)| *position);
+    assert_eq!(told, [(Loss::Held, Some(1)), (Loss::Held, Some(3))]);
+    binding.sleep(terms.replay.retry_max * 3).await;
+    assert_eq!(books.told().1, [], "each is told once that it is held");
+    let window = DrainConfig::builder().window(Some(PATIENCE / 5)).build();
+    assert_eq!(without.running.drain(window).await, keeping(3));
+    without.crash().await;
+
+    let again = books.start::<H>(Terms::single(LAST, Setup::Alone));
+    books.holds(0).await;
+    assert_eq!(again.numbers(KEY).await, Ok(Vec::from([1, 2])));
+    assert_eq!(again.numbers(OTHER).await, Ok(Vec::from([3])));
+    assert_eq!(books.told().1, []);
+}
+
+/// What a silo keeps for a grain that another one hosted is held once that one
+/// left, and runs when a silo that hosts the grain joins.
+pub async fn a_message_runs_once_a_silo_hosts_its_grain_again<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let terms = Terms {
+        ledgers: false,
+        ..Terms::joining(LEFT).hasty()
+    };
+    let hosting = |me| Terms {
+        channels: 0,
+        ..Terms::joining(me)
+    };
+    let hosts = books.start::<H>(hosting(RIGHT));
+    let life = books.start::<H>(terms);
+    life.enter([1]).await;
+    books.holds(0).await;
+    let left = hosts.running.drain(DrainConfig::default()).await;
+    assert_eq!(left, Drained::default());
+    life.enter([2]).await;
+    assert_eq!(books.loss().await, (Loss::Held, Some(2)));
+
+    let joined = books.start::<H>(hosting(NEXT));
+    books.holds(0).await;
+    assert_eq!(joined.numbers(KEY).await, Ok(Vec::from([1, 2])));
+    assert_eq!(books.told().1, [], "it is told once that it is held");
+}
+
+/// Nothing is told of a message whose grain no silo hosts for a while, when one
+/// does before the pauses are at their longest.
+pub async fn a_silo_that_hosts_a_grain_in_time_has_nothing_told<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding.clone());
+    let terms = Terms::joining(LEFT);
+    let life = books.start::<H>(Terms {
+        ledgers: false,
+        replay: ReplayConfig {
+            retry_max: PATIENCE,
+            ..terms.replay
+        },
+        ..terms
+    });
+    life.enter([1]).await;
+    binding.sleep(terms.replay.retry_every * 3).await;
+    assert_eq!(books.entries().await, 1);
+
+    let hosts = books.start::<H>(Terms {
+        channels: 0,
+        ..Terms::joining(RIGHT)
+    });
+    books.holds(0).await;
+    assert_eq!(hosts.numbers(KEY).await, Ok(Vec::from([1])));
+    assert_eq!(books.told(), (Vec::from([1]), Vec::new()));
+}
+
+/// While the only silo that hosts a grain drains, an attempt for it does not
+/// say that no silo hosts it: another one may be about to.
+pub async fn attempts_during_a_drain_elsewhere_stay_open<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding.clone());
+    let hosts = books.start::<H>(Terms {
+        channels: 0,
+        ..Terms::joining(RIGHT)
+    });
+    let life = books.start::<H>(Terms {
+        ledgers: false,
+        ..Terms::joining(LEFT).hasty()
+    });
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let relief = books.reading.pausing().await;
+    let ask = async |key| {
+        let ledger = GrainId::<LedgerApi>::new(key);
+        let asked = life
+            .client
+            .attempt_local(&ledger, attempt([super::unknown(1)]));
+        asked.await
+    };
+    let asking = async {
+        let mut keys = OTHER + 1..;
+        // Until the drain is known, the silo that hosts them answers.
+        let known = async {
+            while let Some(progress) = ask(keys.next().unwrap_or(OTHER)).await {
+                let why = progress.held.map(|held| held.why);
+                assert_ne!(why, Some(Unrunnable::Unhosted));
+                binding.sleep(Duration::from_millis(5)).await;
+            }
+        };
+        in_time_for(&binding, "the drain", known).await;
+        binding.sleep(BRIEF).await;
+        assert_eq!(ask(OTHER).await, None);
+        drop(relief);
+    };
+    let (_drained, ()) = join(hosts.running.drain(DrainConfig::default()), asking).await;
+}
+
+/// An attempt for a grain that no silo hosts says so, whether or not the silo
+/// knows the message, unless the time to live of its first entry is over.
+pub async fn attempts_for_grains_no_longer_hosted_say_so<H: Harness>(binding: H::Binding) {
+    for setup in SINGLE {
+        let mut books = Books::open(binding.clone());
+        let life = books.start::<H>(Terms {
+            ledgers: false,
+            ..Terms::single(LEFT, setup)
+        });
+        let unhosted = held(None, 1, Unrunnable::Unhosted);
+        let cases = [
+            (enter(1, How::Save), unhosted),
+            (super::unknown(1), unhosted),
+            (expired(1), Progress::default()),
+        ];
+        for (entry, progress) in cases {
+            let ledger = GrainId::<LedgerApi>::new(KEY);
+            let attempting = life.client.attempt_local(&ledger, attempt([entry]));
+            assert_eq!(attempting.await, Some(progress), "{setup:?}");
+        }
     }
 }
 

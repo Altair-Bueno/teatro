@@ -7,6 +7,7 @@ use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::mem;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::panic::catch_unwind;
@@ -355,6 +356,114 @@ fn a_held_entry_is_tried_at_the_longest_pause_and_told_once() {
     let number = begin(&mut schedule, at(17), A, &[2]);
     let news = schedule.answered(&A, number, &holding(2), at(17)).held;
     assert_eq!(news, Some(held(2)), "another entry is told as well");
+}
+
+/// What becomes of the oldest entry of a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// The attempt with it found no silo that hosts the grain.
+    Unhosted,
+    /// The attempt with it got no answer.
+    Unknown,
+    Settled,
+    /// The attempt with it is answered that it cannot run.
+    Held,
+    /// It is deleted while the line waits.
+    Deleted,
+}
+
+/// Every order of what may become of the entries of a line: that no silo hosts
+/// their grain is told only once the pause before it was the longest, once for
+/// each entry, and never makes an entry one that may have run. What settles or
+/// deletes the oldest starts the pauses over, and another line goes on
+/// meanwhile, with room for one attempt at a time.
+#[test]
+fn an_unhosted_entry_is_held_only_after_the_longest_pause() {
+    const FATES: [Fate; 5] = [
+        Fate::Unhosted,
+        Fate::Unknown,
+        Fate::Settled,
+        Fate::Held,
+        Fate::Deleted,
+    ];
+    const DEPTH: u32 = 6;
+    let longest = PAUSE * 4;
+    let rules = ReplayConfig {
+        retry_max: longest,
+        under_way: Capacity::ONE,
+        ..rules()
+    };
+    let unhosted = |position| Held {
+        position,
+        why: Unrunnable::Unhosted,
+    };
+    for code in 0..FATES.len().pow(DEPTH) {
+        let order: Vec<_> = (0..DEPTH)
+            .map(|at| FATES[code / FATES.len().pow(at) % FATES.len()])
+            .collect();
+        let mut schedule = Schedule::new(rules, draws(7), None);
+        store(&mut schedule, A, &[1, 2, 3, 4, 5, 6, 7]);
+        let (mut now, mut oldest) = (at(0), 1);
+        // The last pause since they started over, and what is known of the
+        // oldest entry.
+        let (mut last, mut told, mut ran) = (Duration::ZERO, false, false);
+        for (step, &fate) in (100..).zip(&order) {
+            if fate == Fate::Deleted {
+                assert!(schedule.deleted(&A, oldest, now), "{order:?}");
+            } else {
+                let number = begin(&mut schedule, now, A, &[oldest]);
+                let mut answer = |progress| schedule.answered(&A, number, &progress, now).held;
+                let (heard, expected) = match fate {
+                    Fate::Unhosted => {
+                        let held = unhosted(oldest);
+                        let progress = Progress {
+                            held: Some(held),
+                            ..Progress::default()
+                        };
+                        let due = !told && last == longest;
+                        told |= due;
+                        (answer(progress), due.then_some(held))
+                    }
+                    Fate::Held => {
+                        let first = !mem::replace(&mut told, true);
+                        (answer(holding(oldest)), first.then_some(held(oldest)))
+                    }
+                    Fate::Settled => (answer(settled(oldest)), None),
+                    Fate::Unknown => {
+                        schedule.failed(&A, number, now);
+                        ran = true;
+                        (None, None)
+                    }
+                    Fate::Deleted => unreachable!("no attempt carries it"),
+                };
+                assert_eq!(heard, expected, "{order:?} at {step}");
+            }
+            if matches!(fate, Fate::Settled | Fate::Deleted) {
+                forget(&mut schedule, now, A, oldest);
+                oldest += 1;
+                (last, told, ran) = (Duration::ZERO, false, false);
+                assert!(schedule.wake_at().unwrap() <= now, "{order:?} at {step}");
+                continue;
+            }
+            let pause = if told {
+                last = Duration::ZERO;
+                longest
+            } else {
+                last = (last * 2).clamp(PAUSE, longest);
+                last
+            };
+            store(&mut schedule, B, &[step]);
+            succeed(&mut schedule, now, B, &[step]);
+            let then = schedule.wake_at().unwrap();
+            let off = then.abs_diff(now + pause);
+            assert!(off < Duration::from_millis(1), "{order:?} at {step}");
+            now = then;
+        }
+        let (_, number, ..) = reads(&mut schedule, now);
+        let sorted = schedule.read(&A, number, &[expired(oldest)], now);
+        let expected = if ran { Ran::Perhaps } else { Ran::Never };
+        assert_eq!(sorted.expired, [(oldest, expected)], "{order:?}");
+    }
 }
 
 #[test]

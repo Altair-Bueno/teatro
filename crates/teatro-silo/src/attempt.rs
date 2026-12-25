@@ -20,8 +20,10 @@ use teatro::runtime::DecodeMail;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Attempt;
+use teatro::system::DirectoryApi;
 use teatro::system::Held;
 use teatro::system::LinkApi;
+use teatro::system::Located;
 use teatro::system::Progress;
 use teatro::system::SpawnApi;
 use teatro::system::Unrunnable;
@@ -49,6 +51,7 @@ use crate::delivery::Delivery;
 use crate::delivery::Need;
 use crate::delivery::Patience;
 use crate::delivery::Refusal;
+use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
@@ -57,6 +60,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+use crate::flavor::Told;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -169,6 +173,21 @@ pub(crate) const fn held(position: u64, why: Unrunnable) -> Progress {
     }
 }
 
+/// What is answered for an attempt whose first entry, at `position`, expires at
+/// `deadline` and can never run, for `why`. One that expired by `now` is not
+/// held, as whoever keeps it gives it up.
+fn unrunnable(
+    (position, deadline): (u64, Option<Duration>),
+    now: Duration,
+    why: Unrunnable,
+) -> Progress {
+    if deadline.is_some_and(|deadline| now >= deadline) {
+        Progress::default()
+    } else {
+        held(position, why)
+    }
+}
+
 /// What is answered to an attempt that does not fit in a frame: a single entry
 /// is held, unless its time to live is over. Of several, one alone may still
 /// fit, so nothing is told and whoever keeps the messages tries that.
@@ -265,14 +284,14 @@ where
 {
     /// What is answered for the grain `key`, as [`offer`](Self::offer) says,
     /// to an attempt none of whose entries this silo can decode, the first
-    /// being at `first` and expiring at `deadline`: only the silo where the
-    /// grain lives, or would once it got a message, can tell that it can never
-    /// run them.
+    /// having the position and the deadline `first` tells: only the silo where
+    /// the grain lives, or would once it got a message, can tell that it can
+    /// never run them.
     async fn undecodable(
         silo: &'static S,
         key: J::Key,
         asker: Option<PeerOf<S>>,
-        (first, deadline): (u64, Option<Duration>),
+        first: (u64, Option<Duration>),
     ) -> Offered<S> {
         let activator = match Route::<J>::host(silo).target(silo, &key) {
             Target::Refused => return Offered::Unknown,
@@ -302,12 +321,8 @@ where
                 }
             }
         }
-        let expired = deadline.is_some_and(|deadline| silo.binding().now() >= deadline);
-        Offered::Answered(if expired {
-            Progress::default()
-        } else {
-            held(first, Unrunnable::Undecodable)
-        })
+        let now = silo.binding().now();
+        Offered::Answered(unrunnable(first, now, Unrunnable::Undecodable))
     }
 
     /// Queue `attempted` for the grain `key` if it lives on this silo, waiting
@@ -382,19 +397,23 @@ where
         decoder: Option<Decoder<J, S, B>>,
     ) -> Option<Progress>
     where
-        F: Crosses<S>,
+        F: Crosses<S> + Carries<Told<S>, ChannelsOf<S>>,
         CodecOf<S>: Encode<J::Key>,
     {
+        let first = attempt.entries.first().map(|entry| {
+            let deadline = entry.ttl.map(|ttl| asked.saturating_add(ttl));
+            (entry.position, deadline)
+        });
+        let refused = matches!(Route::<J>::host(silo).target(silo, &key), Target::Refused);
+        let unhosted = |first| unrunnable(first, silo.binding().now(), Unrunnable::Unhosted);
+        if let Some(first) = first.filter(|_| refused) {
+            return Some(unhosted(first));
+        }
         let offered = if let Some(decode) = decoder {
             let attempted = decode(silo, &attempt, asked);
             Self::offer(silo, key.clone(), attempted, None, Patience::Wait).await
         } else {
-            let first = attempt.entries.first()?;
-            let first = (
-                first.position,
-                first.ttl.map(|ttl| asked.saturating_add(ttl)),
-            );
-            Self::undecodable(silo, key.clone(), None, first).await
+            Self::undecodable(silo, key.clone(), None, first?).await
         };
         match offered {
             Offered::Queued(answer) => {
@@ -403,9 +422,36 @@ where
                 answered::<S>(answer).await
             }
             Offered::Answered(progress) => Some(progress),
-            Offered::Unknown => None,
+            Offered::Unknown => {
+                let nowhere = Self::is_nowhere(silo, key, asked).await;
+                first.filter(|_| nowhere).map(unhosted)
+            }
             Offered::Elsewhere(holder) => Self::hand_on(silo, holder, key, attempt, asked).await,
         }
+    }
+
+    /// Whether the directory says, within a response timeout from `asked`, that
+    /// no silo may host the grain `key`, which this one only reaches. Of a
+    /// grain that this silo may host, or once it drains, nobody can tell: a
+    /// fence or its own drain may be why the directory names no silo.
+    async fn is_nowhere(silo: &'static S, key: J::Key, asked: Duration) -> bool
+    where
+        F: Crosses<S> + Carries<Told<S>, ChannelsOf<S>>,
+        CodecOf<S>: Encode<J::Key>,
+    {
+        let Some(network) = silo.network() else {
+            return false;
+        };
+        if network.drains() || Route::<J>::host(silo).may_host(silo, &key) {
+            return false;
+        }
+        let Some(encoded) = encode(&network.codec, &key, silo.config().into()) else {
+            return false;
+        };
+        let interface = (Fingerprint::interface::<J>(), J::VERSION);
+        let ends = asked.saturating_add(silo.config().response_timeout);
+        let located = Delivery::<F>::located(silo, interface, encoded, ends).await;
+        matches!(located, Some(Located::Nowhere))
     }
 
     /// Hand `attempt`, made at `asked`, to the grain `key` on the silo
@@ -456,7 +502,7 @@ pub(crate) struct Carrying<J: GrainInterface, S: Route<J>> {
 
 impl<F, J, S> Job<F> for Carrying<J, S>
 where
-    F: Flavor + Reaches<J, S, Mail<J, S>> + Crosses<S>,
+    F: Flavor + Reaches<J, S, Mail<J, S>> + Crosses<S> + Carries<Told<S>, ChannelsOf<S>>,
     J: GrainInterface<Key: Hash>,
     S: Route<J>,
     CodecOf<S>: Encode<J::Key>,
@@ -495,6 +541,8 @@ where
     Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
     Resolution<J, S, Mail<J, S>>: Send,
     Resolver<J, S, Mail<J, S>>: Send,
+    Told<S>: Send,
+    Mailbox<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     Mailbox<CallsApi<S>, S>: Send,
     Envelope<CallsApi<S>, S>: Send,
     Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
@@ -627,6 +675,10 @@ impl<S: Silo> Client<S> {
     ///
     /// The grain may live on any silo. Only that one tells that it does not
     /// know an entry, so one that this silo cannot decode may still run there.
+    ///
+    /// An entry for a grain that no silo hosts now, as far as this one can
+    /// tell, is [held](Unrunnable::Unhosted). That is so at the moment: a silo
+    /// that hosts the grain may join later.
     ///
     /// Resolves to `None` when nobody can tell: the grain could not be reached
     /// or loaded, it had left the silo that the attempt was sent to, its

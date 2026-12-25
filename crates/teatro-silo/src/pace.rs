@@ -11,6 +11,10 @@ pub struct Pace {
     builder: ExponentialBuilder,
     delays: <ExponentialBuilder as backon::BackoffBuilder>::Backoff,
     last: Duration,
+    base: Duration,
+    longest: Duration,
+    /// The last wait but for its jitter, zero before the first.
+    grown: Duration,
 }
 
 impl Pace {
@@ -28,6 +32,9 @@ impl Pace {
             builder,
             delays: builder.build(),
             last: base,
+            base,
+            longest: longest.max(base),
+            grown: Duration::ZERO,
         }
     }
 
@@ -36,7 +43,17 @@ impl Pace {
         if let Some(delay) = self.delays.next() {
             self.last = delay;
         }
+        let next = self.grown.saturating_mul(2).max(self.base);
+        self.grown = next.min(self.longest);
         self.last
+    }
+
+    /// Whether the last [`wait`](Self::wait) was the longest, but for its
+    /// jitter: those that follow grow no more. Without a base delay none ever
+    /// grows, so this is always so.
+    #[must_use]
+    pub fn is_longest(&self) -> bool {
+        self.base.is_zero() || self.grown >= self.longest
     }
 
     /// A pace that starts over, as this one did.
@@ -46,12 +63,16 @@ impl Pace {
             builder: self.builder,
             delays: self.builder.build(),
             last: self.last,
+            base: self.base,
+            longest: self.longest,
+            grown: Duration::ZERO,
         }
     }
 
     /// An attempt went well: the next failure waits the base delay again.
     pub fn reset(&mut self) {
         self.delays = self.builder.build();
+        self.grown = Duration::ZERO;
     }
 }
 
@@ -80,6 +101,23 @@ mod tests {
         let _ = (pace.wait(), pace.wait());
         pace.reset();
         assert_eq!(pace.wait(), BASE);
+    }
+
+    #[test]
+    fn it_tells_its_longest_wait_whatever_the_jitter() {
+        for jitter in [false, true] {
+            let mut pace = Pace::new(BASE, BASE * 4, jitter, 7);
+            for _ in 0..2 {
+                assert!(!pace.is_longest(), "it did not wait yet");
+                let told = [(); 4].map(|()| {
+                    let _ = pace.wait();
+                    pace.is_longest()
+                });
+                assert_eq!(told, [false, false, true, true]);
+                assert!(!pace.fresh().is_longest());
+                pace.reset();
+            }
+        }
     }
 
     #[test]

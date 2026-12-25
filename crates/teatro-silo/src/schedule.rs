@@ -16,6 +16,7 @@ use core::time::Duration;
 use hashbrown::HashMap;
 use teatro::system::Held;
 use teatro::system::Progress;
+use teatro::system::Unrunnable;
 
 use crate::binding::Capacity;
 use crate::config::ReplayConfig;
@@ -114,6 +115,11 @@ pub(crate) struct Full;
 /// oldest entry of a line was told to be held, each pause that a failed attempt
 /// begins after that is the longest. One already running stays as it is, when a
 /// late answer tells of the held entry.
+///
+/// That no silo hosts the grain ([`Unrunnable::Unhosted`]) may change at any
+/// time, so until the pauses of the line grew to the longest, such an answer is
+/// a failure like any other, except that nothing ran. Only a later one tells
+/// that the entry is held.
 ///
 /// # What was found
 ///
@@ -388,8 +394,11 @@ impl Line {
         if let Some(settled) = progress.settled {
             self.pass(settled.saturating_add(1), fresh);
         }
+        let patient = self.pace.as_ref().is_some_and(|pace| pace.is_longest());
         let held = progress.held.filter(|held| {
-            self.known.binary_search(&held.position).is_ok() && self.held.insert(held.position)
+            (patient || held.why != Unrunnable::Unhosted)
+                && self.known.binary_search(&held.position).is_ok()
+                && self.held.insert(held.position)
         });
         News {
             held,

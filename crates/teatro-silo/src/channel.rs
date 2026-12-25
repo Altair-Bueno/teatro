@@ -197,11 +197,17 @@
 //! Some messages fail however often they are tried, such as one the grain's
 //! silo cannot decode or one too large for a frame to it. Such a message is
 //! held, with those behind it for the same grain. It is tried again at the
-//! longest pause, and [`Silo::undelivered`]
-//! hears of it as [`Loss::Held`](teatro::system::link::Loss::Held), once while the
-//! silo runs. Deploy a version that can run it, or delete it with
+//! longest pause, and [`Silo::undelivered`] hears of it as
+//! [`Loss::Held`](teatro::system::link::Loss::Held), once while the silo runs.
+//! Deploy a version that can run it, host its grain again, or delete it with
 //! [`Client::delete_entry`](crate::silo::Client::delete_entry). An attempt sent
 //! before the deletion may still run the message.
+//!
+//! A message for a grain that no silo hosts any more is held as well, but not
+//! at once, as a silo that hosts the grain may be about to start. It is first
+//! tried with the usual growing pauses, and held when no silo hosts the grain
+//! after the longest of them, [`ReplayConfig::retry_max`]. Once a silo hosts
+//! the grain again, a held message runs at its next try, up to that long later.
 //!
 //! A message that always makes its grain panic
 //! [ends each process](crate::lifecycle#when-a-grain-panics) that runs it. The

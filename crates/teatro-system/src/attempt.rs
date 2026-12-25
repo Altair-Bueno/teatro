@@ -97,4 +97,10 @@ pub enum Unrunnable {
     /// entry over tells this, without asking the other: the entry may have been
     /// settled before.
     Oversized,
+    /// No silo hosts the grain now: the one that keeps the entry does not, and
+    /// it has no network, or the directory names no other. That silo tells
+    /// this, without the grain's: the entry may have been settled before. A
+    /// silo that hosts the grain may join at any time, so a persistent channel
+    /// tells of the entry only once it was tried for a while.
+    Unhosted,
 }

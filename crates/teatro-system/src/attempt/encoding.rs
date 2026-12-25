@@ -121,6 +121,7 @@ impl Progress {
             Unrunnable::Unsettled => 2,
             Unrunnable::Unsaved => 3,
             Unrunnable::Oversized => 4,
+            Unrunnable::Unhosted => 5,
         };
         push_position(&mut bytes, self.settled.map(|position| (1, position)));
         push_position(&mut bytes, self.unsaved.map(|position| (1, position)));
@@ -148,6 +149,7 @@ impl Progress {
             (2, Some(position)) => Some((position, Unrunnable::Unsettled)),
             (3, Some(position)) => Some((position, Unrunnable::Unsaved)),
             (4, Some(position)) => Some((position, Unrunnable::Oversized)),
+            (5, Some(position)) => Some((position, Unrunnable::Unhosted)),
             _ => return None,
         };
         let held = held.map(|(position, why)| Held { position, why });
@@ -264,7 +266,7 @@ mod tests {
         }
     }
 
-    fn progresses() -> [Progress; 6] {
+    fn progresses() -> [Progress; 7] {
         let held = |why| Progress {
             held: Some(Held {
                 position: 0x2122_2324_2526_2728,
@@ -286,6 +288,7 @@ mod tests {
             held(Unrunnable::Unsettled),
             held(Unrunnable::Unsaved),
             held(Unrunnable::Oversized),
+            held(Unrunnable::Unhosted),
         ]
     }
 
@@ -376,6 +379,6 @@ mod tests {
         nonsense("another version", 0, VERSION + 1);
         nonsense("neither settled nor not", 1, 2);
         nonsense("neither unsaved nor not", 10, 2);
-        nonsense("held for no known reason", 19, 5);
+        nonsense("held for no known reason", 19, 6);
     }
 }

@@ -747,7 +747,10 @@ pub struct ReplayConfig {
     #[builder(default = Duration::from_millis(100))]
     pub retry_every: Duration,
     /// The longest such wait, which is also how often an entry that its grain
-    /// cannot run is tried again.
+    /// cannot run is tried again. An entry for a grain that no silo hosts is
+    /// told to be [held](teatro::system::link::Loss::Held) only after a wait
+    /// this long. With a short one, that is also told of a silo that only
+    /// restarts.
     #[builder(default = Duration::from_secs(30))]
     pub retry_max: Duration,
     /// Whether these waits are stretched by a random share of themselves, so

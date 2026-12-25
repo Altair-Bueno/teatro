@@ -35,6 +35,8 @@ A refused save thus needs no restart: that grain's entries wait until the store 
 
 Some entries fail however often they are tried: the grain's silo cannot decode them, one alone is too large for a frame to that silo, their grain has no `Settled`, or it turns out to be pinned or stateless, so that nothing is saved. Such an entry does not run, and the answer says why. It is **held**, with those behind it for the same grain: tried again at the longest pause, since the grain's silo may be upgraded meanwhile. The silo hears of it once in the life of the silo with the channel, as `Loss::Held`, with its position. The operator deploys a version that can run it, or deletes it with `Client::delete_entry`.
 
+An entry for a grain that no silo hosts any more is held as well, though not at once, as a silo that hosts the grain may be about to join. The silo with the channel tells this itself: it neither hosts nor reaches the grain, or it only reaches it and the directory names no silo for it, not even one that drains. While the pauses of the grain's entries still grow, that counts as a failed attempt, except that nothing ran. After the longest pause, the entry is held.
+
 A silo that routes an interface through a channel and hosts a grain without `Settled` for it does not start.
 
 An attempt that fails is not a loss, as the entries are still there, so the silo hears nothing of it. A save that is refused does not tell whether the store is down or this entry is at fault, so its entry is not held but tried again, and an error names it in the trace each time.
