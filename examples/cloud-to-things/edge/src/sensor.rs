@@ -9,7 +9,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
 use teatro::Grain;
-use teatro::GrainId;
 use teatro::Interfaces;
 use teatro::LocalDispatch;
 use teatro::LocalForKey;
@@ -98,8 +97,9 @@ where
             revision: self.last.map_or(0, |last| last.revision) + 1,
             celsius,
         };
-        let stream = GrainId::<TopicApi<Telemetry>>::new(*cx.id().key());
-        cx.send(&stream, Publish(reading))
+        let device = *cx.id().key();
+        cx.grain::<TopicApi<Telemetry>>(device)
+            .post(Publish(reading))
             .await
             .map_err(|_undelivered| DeviceError::Unavailable)?;
         self.last = Some(reading);

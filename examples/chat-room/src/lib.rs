@@ -142,15 +142,11 @@ where
         Heard { room, line }: Heard,
         cx: &mut C,
     ) -> Result<(), NotSubscribed> {
-        let show = Show {
-            user: cx.id().key().clone(),
-            room: room.clone(),
-            line: line.clone(),
-        };
-        self.inbox.push((room, line));
+        let user = cx.id().key().clone();
+        self.inbox.push((room.clone(), line.clone()));
         // A line that cannot be shown stays in the inbox. Failing here would
         // have the topic deliver it again, and keep it twice.
-        let _unshown = cx.call_on_silo(&(), show).await;
+        let _unshown = cx.grain::<TerminalApi>(()).show(user, room, line).await;
         Ok(())
     }
 }

@@ -17,7 +17,6 @@ use serde::Serialize;
 use teatro::LocalDispatch;
 use teatro::grain::Activation;
 use teatro::grain::Grain;
-use teatro::grain::GrainId;
 use teatro::grain::LocalHandle;
 use teatro::grain::LocalQuery;
 use teatro::grain::Virtual;
@@ -272,12 +271,7 @@ where
         // The product has saved the reservation when it answers, and this
         // cart is saved after this turn. A crash in between leaves a unit
         // that no cart holds: it is never sold twice.
-        let grain = GrainId::<ProductApi>::new(product.clone());
-        let pending = cx
-            .call(&grain, Reserve)
-            .await
-            .map_err(|undelivered| undelivered.error())?;
-        let reserved = pending.await?;
+        let reserved = cx.grain::<ProductApi>(product.clone()).reserve().await?;
         if reserved {
             *self.lines.entry(product).or_default() += 1;
         }

@@ -67,16 +67,11 @@ where
     C: Activation<Interface = GatewayApi> + LocalCaller<InstallationApi, SetDevicePower>,
 {
     async fn query(&self, msg: PostPower, cx: &mut C) -> Result<(), NotApplied> {
-        let installation = GrainId::new(*cx.id().key());
-        let request = SetDevicePower {
-            device: msg.device,
-            power: msg.power,
-        };
-        let reply = cx
-            .call(&installation, request)
-            .await
-            .map_err(|_undelivered| NotApplied)?;
-        Ok(reply.await?)
+        let installation = *cx.id().key();
+        Ok(cx
+            .grain::<InstallationApi>(installation)
+            .set_device_power(msg.device, msg.power)
+            .await?)
     }
 }
 
@@ -112,8 +107,11 @@ where
         + Clock<Instant = Timestamp>,
 {
     async fn handle(&mut self, msg: SetDevicePower, cx: &mut C) -> Result<(), InstallationError> {
-        let device = GrainId::<DeviceApi>::new(msg.device);
-        match cx.send(&device, SetPower { power: msg.power }).await {
+        let sent = cx
+            .grain::<DeviceApi>(msg.device)
+            .post(SetPower { power: msg.power })
+            .await;
+        match sent {
             Ok(()) => {
                 self.devices.insert(msg.device, msg.power);
                 Ok(())
@@ -125,8 +123,8 @@ where
                     message: undelivered.into_message(),
                     at: cx.now(),
                 };
-                let stream = GrainId::<TopicApi<DeadLetters>>::new(msg.device);
-                cx.send(&stream, Publish(letter))
+                cx.grain::<TopicApi<DeadLetters>>(msg.device)
+                    .post(Publish(letter))
                     .await
                     .map_err(|_undelivered| InstallationError::DeadLetterLost)?;
                 Err(InstallationError::DeviceUnreachable)
