@@ -19,7 +19,6 @@
 //! # use teatro_silo::{Standalone, local};
 //! # use teatro_tokio::TokioLocal;
 //! use core::time::Duration;
-//! use teatro::grain::GrainId;
 //! use teatro_silo::lifecycle::{Boot, DrainConfig};
 //! use teatro_silo::silo::Client;
 //! #
@@ -60,10 +59,7 @@
 //!     stop: impl Future<Output = ()>,
 //! ) -> Result<(), Box<dyn core::error::Error>> {
 //!     let running = boot.start(node)?;
-//!     let lamp = GrainId::<LampApi>::new(1);
-//!     let switched = Client::new(node).request_local(&lamp, Switch { on: true });
-//!     let switched = switched.await.map_err(|undelivered| undelivered.error())?;
-//!     switched.reply().await?;
+//!     Client::new(node).grain::<LampApi>(1_u8).switch(true).await?;
 //!
 //!     stop.await;
 //!     let window = Some(Duration::from_secs(20));

@@ -16,7 +16,7 @@
 //! ```
 //! use teatro::LocalDispatch;
 //! use teatro::Message;
-//! use teatro::grain::{Activation, Grain, GrainId, LocalHandle, Virtual};
+//! use teatro::grain::{Activation, Grain, LocalHandle, Virtual};
 //! use teatro::interface;
 //! use teatro::messaging::{LocalMessenger, NoReply};
 //! use teatro::placement::Anywhere;
@@ -83,8 +83,8 @@
 //!     LocalHandle<Report, C> for Fan
 //! {
 //!     async fn handle(&mut self, Report { celsius }: Report, cx: &mut C) -> Result<(), NoReply> {
-//!         let stream = GrainId::new(1);
-//!         cx.send(&stream, Publish(celsius)).await.map_err(|_| NoReply)
+//!         let mut stream = cx.grain::<TopicApi<Temperatures>>(1_u8);
+//!         stream.post(Publish(celsius)).await.map_err(|_| NoReply)
 //!     }
 //! }
 //!

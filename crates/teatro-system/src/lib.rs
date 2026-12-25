@@ -16,7 +16,6 @@
 //! A grain's author writes a few lines, such as these to publish an item:
 //!
 //! ```
-//! use teatro::grain::GrainId;
 //! use teatro::messaging::{LocalMessenger, Undelivered};
 //! use teatro::system::topic::{Publish, Topic, TopicApi};
 //!
@@ -34,7 +33,7 @@
 //! where
 //!     C: LocalMessenger<TopicApi<Temperatures>, Publish<Temperatures>>,
 //! {
-//!     cx.send(&GrainId::new(room), Publish(21)).await
+//!     cx.grain::<TopicApi<Temperatures>>(room).post(Publish(21)).await
 //! }
 //! ```
 //!

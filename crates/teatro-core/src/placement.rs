@@ -73,6 +73,11 @@
 //!   placement. The silo may not host that key: the call is then
 //!   [refused](crate::messaging::CallError::Refused).
 //!
+//! With the second bound, a grain asks through a
+//! [reference](crate::messaging), as it asks any grain:
+//! `cx.grain::<BusApi>(1_u8).write(255).await?`. Such a reference has no
+//! `request` or `post`. [`LocalForKey`] has no counterpart on a reference.
+//!
 //! A silo that hosts no grain of the capability's interface cannot host the
 //! grain: that does not compile. A missing key shows at run time: if no silo
 //! has the bus 3, messages to the lamp 3 come back as

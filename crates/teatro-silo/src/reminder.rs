@@ -14,7 +14,7 @@
 //! ```
 //! use core::time::Duration;
 //!
-//! use teatro::grain::{Grain, GrainId, LocalHandle, Virtual};
+//! use teatro::grain::{Grain, LocalHandle, Virtual};
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
@@ -132,12 +132,7 @@
 //!     binding
 //!         .run_until(async {
 //!             let running = boot.start(node)?;
-//!             Client::new(node)
-//!                 .request_local(&GrainId::<PotApi>::new(1), Plant)
-//!                 .await
-//!                 .map_err(|undelivered| undelivered.error())?
-//!                 .reply()
-//!                 .await?;
+//!             Client::new(node).grain::<PotApi>(1_u8).plant().await?;
 //!             // The reminder ends with the only silo, whose store it is in.
 //!             assert_eq!(running.drain(DrainConfig::default()).await.unwoken, 1);
 //!             Ok(())

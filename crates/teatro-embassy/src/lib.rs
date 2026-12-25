@@ -36,7 +36,6 @@
 //! use embassy_executor::Spawner;
 //! use teatro::LocalDispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::GrainId;
 //! use teatro::grain::LocalHandle;
 //! use teatro::grain::LocalQuery;
 //! use teatro::grain::Virtual;
@@ -123,10 +122,7 @@
 //!
 //! #[embassy_executor::task]
 //! async fn switch_on(client: Client<Node>) {
-//!     let lamp = GrainId::<LampApi>::new(1);
-//!     if let Ok(answer) = client.request_local(&lamp, Switch { on: true }).await {
-//!         let _switched = answer.reply().await;
-//!     }
+//!     let _switched = client.grain::<LampApi>(1_u8).switch(true).await;
 //! }
 //!
 //! fn start(spawner: Spawner) -> Result<(), embassy_executor::SpawnError> {

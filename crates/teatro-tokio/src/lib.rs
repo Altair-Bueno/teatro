@@ -12,7 +12,6 @@
 //! ```
 //! use teatro::LocalDispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::GrainId;
 //! use teatro::grain::LocalHandle;
 //! use teatro::grain::LocalQuery;
 //! use teatro::grain::Virtual;
@@ -109,21 +108,10 @@
 //!         .run_until(async {
 //!             let running = boot.start(node)?;
 //!             let client = Client::new(node);
-//!             let lamp = GrainId::<LampApi>::new(1);
+//!             let mut lamp = client.grain::<LampApi>(1_u8);
 //!
-//!             client
-//!                 .request_local(&lamp, Switch { on: true })
-//!                 .await
-//!                 .map_err(|undelivered| undelivered.error())?
-//!                 .reply()
-//!                 .await?;
-//!             let lit = client
-//!                 .request_local(&lamp, Lit)
-//!                 .await
-//!                 .map_err(|undelivered| undelivered.error())?
-//!                 .reply()
-//!                 .await?;
-//!             assert!(lit);
+//!             lamp.switch(true).await?;
+//!             assert!(lamp.lit().await?);
 //!
 //!             assert!(running.drain(DrainConfig::default()).await.is_clean());
 //!             Ok(())

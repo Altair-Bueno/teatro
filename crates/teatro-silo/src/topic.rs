@@ -25,7 +25,6 @@
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! use teatro::grain::Activation as _;
-//! use teatro::grain::GrainId;
 //! use teatro::system::spawn::SpawnApi;
 //! use teatro::system::topic::{Delivery, LocalSubscriptions, Publish, Topic, TopicApi};
 //! use teatro::system::topic::SubscribersApi;
@@ -148,8 +147,8 @@
 //! }
 //!
 //! async fn publish(node: &'static Node) {
-//!     let stream = GrainId::<TopicApi<Chatter>>::new(1);
-//!     let _ = Client::new(node).request_local(&stream, Publish(7)).await;
+//!     let client = Client::new(node);
+//!     let _ = client.grain::<TopicApi<Chatter>>(1_u32).request(Publish(7)).await;
 //! }
 //! ```
 //!

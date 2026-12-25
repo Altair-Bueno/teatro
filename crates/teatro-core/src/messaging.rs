@@ -1,73 +1,48 @@
 //! Messages between grains: how to send them, and what a failure means.
 //!
 //! A grain sends through its context, and code outside any grain through a
-//! client. Each trait of this module is one way to send:
+//! client. Both give a [reference](Reference) to a grain, by its interface and
+//! key, with a method for each message a caller may send. To call a grain and
+//! wait for its reply, write
+//! `cx.grain::<LampApi>(1_u8).lit().await?`. Do so in stateless grains and in
+//! clients, but [not in a write turn](#waiting-for-a-reply) of another grain.
 //!
 //! | You want                         | Use                                                            |
 //! | -------------------------------- | -------------------------------------------------------------- |
-//! | to tell a grain something        | [`send`](#sending-one-way) of [`LocalMessenger`]               |
-//! | to wait for its reply            | [`call`](#waiting-for-a-reply) of [`LocalCaller`]              |
+//! | to wait for the reply            | [the message's method](#waiting-for-a-reply) of the reference  |
+//! | to wait for it later, or never   | [`request`](#waiting-for-a-reply) of the reference             |
+//! | to tell a grain something        | [`post`](#sending-one-way) of the reference                    |
 //! | its reply as a message, later on | [`call_into`](#getting-the-outcome-later) of [`LocalCallInto`] |
 //! | to do work that holds its thread | [`blocking`](#work-that-holds-its-thread) of [`LocalBlocking`] |
 //!
-//! Name the interface and the message in the bound on the context, such as
-//! `C: LocalMessenger<LampApi, Switch>`. [`Messenger`], [`Caller`] and
-//! [`CallInto`] are the same with `Send` futures, for an executor of several
-//! threads. To ask a grain that serves only its own silo, such as a bus, see
-//! [capabilities](crate::placement#capabilities).
+//! See [`GrainContext::grain`] for the key, and [`Referable`] for the type of
+//! the reference.
 //!
-//! # Sending one way
+//! A handler names the interface and the message in the bound on its context:
+//! [`LocalCaller`] to wait for the reply, and [`LocalMessenger`] to send one
+//! way, as in `C: LocalMessenger<LampApi, Switch>`. A reference is built on
+//! these two.
 //!
-//! `send` returns once teatro has taken charge of the message: `Ok` means that
-//! it reached the mailbox of its grain, was taken by the link, the connection
-//! to another silo, or is kept by a
-//! [persistent channel](crate::persistence#persistent-channels). It does not
-//! mean that it was handled, and the sender does not hear if that fails. If the
-//! message is lost before its turn, the silo that gave it up hears of it in
-//! `Silo::undelivered` of teatro-silo, unless a crash took it or a drain was
-//! cut short while it still waited to be sent again.
+//! [`Caller`], [`Messenger`] and [`CallInto`] are the same with `Send` futures,
+//! for grains that run on several threads. A context bounded by them gives no
+//! reference yet. Use their methods, which take a [`GrainId`]:
+//! `cx.call(&GrainId::new(1), Lit).await` gives the future of the reply, and
+//! `cx.send(&GrainId::new(1), Switch { on }).await` sends one way.
 //!
-//! ```
-//! # use teatro::LocalDispatch;
-//! # use teatro::grain::{Grain, Virtual};
-//! # use teatro::placement::Anywhere;
-//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
-//! # pub trait LampApi {
-//! #     fn switch(on: bool);
-//! # }
-//! # #[teatro::interface(name = "doc.button", version = 1, key = u8, placement = Anywhere)]
-//! # pub trait ButtonApi {
-//! #     fn press();
-//! # }
-//! # impl Grain for Button { type Interface = ButtonApi; type Error = NoReply; }
-//! # impl Virtual for Button {}
-//! use teatro::grain::{GrainId, LocalHandle};
-//! use teatro::messaging::{LocalMessenger, NoReply};
-//!
-//! #[derive(Default, LocalDispatch)]
-//! pub struct Button {
-//!     on: bool,
-//! }
-//!
-//! impl<C: LocalMessenger<LampApi, Switch>> LocalHandle<Press, C> for Button {
-//!     async fn handle(&mut self, _: Press, cx: &mut C) -> Result<(), NoReply> {
-//!         let on = !self.on;
-//!         cx.send(&GrainId::new(1), Switch { on })
-//!             .await
-//!             .map_err(|_undelivered| NoReply)?;
-//!         self.on = on;
-//!         Ok(())
-//!     }
-//! }
-//! ```
+//! A grain that serves only its own silo, such as a bus, is reached by
+//! reference from the grains of that silo: see
+//! [capabilities](crate::placement#capabilities). A client has no such
+//! reference, and asks it with its `request_local`.
 //!
 //! # Waiting for a reply
 //!
-//! `call` gives a future of the reply once teatro has taken charge of the
-//! message. Await it in the same turn, or drop it to ignore the reply. The
-//! reply leaves once the turn of the other grain is over and its state is
-//! saved, unless that turn [chose otherwise](crate::persistence). The page of
-//! [stateless grains](crate::grain#stateless-grains) has an example.
+//! The method of a message, such as `cx.grain::<LampApi>(1_u8).lit().await`,
+//! hands the message over and awaits the reply. To do the two apart,
+//! `request` takes the message and gives a future of the reply once teatro has
+//! taken charge of it. Await it in the same turn, or drop it to ignore the
+//! reply. The reply leaves once the turn of the other grain is over and its
+//! state is saved, unless that turn [chose otherwise](crate::persistence). The
+//! page of [stateless grains](crate::grain#stateless-grains) has an example.
 //!
 //! Wait for other grains in stateless grains and in clients, not in a write
 //! turn of a virtual or pinned grain. A [capability](crate::placement#capabilities)
@@ -141,6 +116,52 @@
 //!   executor, and the renewals of the silo's lease: a silo in a cluster can
 //!   lose its lease that way. Keep such work shorter than the lease, or cut it
 //!   into pieces.
+//!
+//! # Sending one way
+//!
+//! `post` returns once teatro has taken charge of the message: `Ok` means that
+//! it reached the mailbox of its grain, was taken by the link, the connection
+//! to another silo, or is kept by a
+//! [persistent channel](crate::persistence#persistent-channels). It does not
+//! mean that it was handled, and the sender does not hear if that fails. If the
+//! message is lost before its turn, the silo that gave it up hears of it in
+//! `Silo::undelivered` of teatro-silo, unless a crash took it or a drain was
+//! cut short while it still waited to be sent again.
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, Virtual};
+//! # use teatro::placement::Anywhere;
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait LampApi {
+//! #     fn switch(on: bool);
+//! # }
+//! # #[teatro::interface(name = "doc.button", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait ButtonApi {
+//! #     fn press();
+//! # }
+//! # impl Grain for Button { type Interface = ButtonApi; type Error = NoReply; }
+//! # impl Virtual for Button {}
+//! use teatro::grain::LocalHandle;
+//! use teatro::messaging::{LocalMessenger, NoReply};
+//!
+//! #[derive(Default, LocalDispatch)]
+//! pub struct Button {
+//!     on: bool,
+//! }
+//!
+//! impl<C: LocalMessenger<LampApi, Switch>> LocalHandle<Press, C> for Button {
+//!     async fn handle(&mut self, _: Press, cx: &mut C) -> Result<(), NoReply> {
+//!         let on = !self.on;
+//!         cx.grain::<LampApi>(1_u8)
+//!             .post(Switch { on })
+//!             .await
+//!             .map_err(|_undelivered| NoReply)?;
+//!         self.on = on;
+//!         Ok(())
+//!     }
+//! }
+//! ```
 //!
 //! # Getting the outcome later
 //!
@@ -246,9 +267,11 @@
 //! for a silo to host it during a drain, or for the link to another silo to
 //! answer. Together these waits last up to the response timeout, counted from
 //! when the message was sent, and the turn that sends waits with them. With
-//! `call` its error is [`CallError::Refused`]. With `send`
-//! and `call_into` it can be [`CallError::NoReply`]: the link to another silo
-//! never said whether it took the message, and may still deliver it.
+//! `call` and `request` its error is [`CallError::Refused`]. The method of a
+//! message gives that error alone, without the message: use `request` to get
+//! it back. With `send`, `post` and `call_into` it can be
+//! [`CallError::NoReply`]: the link to another silo never said whether it took
+//! the message, and may still deliver it.
 //!
 //! A message that must take effect once although it is sent twice needs an id
 //! of your own, by which its receiver recognises it.

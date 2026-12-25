@@ -80,8 +80,11 @@
 //! # Calling grains from outside
 //!
 //! Code that is no grain, such as `main` or a web server, uses a [`Client`].
-//! `post_local` sends one way. `request_local` sends a request and gives back
-//! an [`Awaiting`], whose `reply` waits for the answer:
+//! It reaches a grain by reference, with `client.grain`, and the method of a
+//! message waits for the answer: see [`messaging`](teatro::messaging). The
+//! future of such a call is not `Send`. Where it has to be, as in most web
+//! servers on several threads, use the client's own `request`, described below
+//! the example.
 //!
 //! ```
 //! # use teatro::LocalDispatch;
@@ -94,7 +97,6 @@
 //! # use teatro_silo::host::{Host, Stored};
 //! # use teatro_silo::silo::{Silo, SiloConfig};
 //! # use teatro_tokio::TokioLocal;
-//! use teatro::grain::GrainId;
 //! use teatro::messaging::CallError;
 //! use teatro_silo::silo::Client;
 //! #
@@ -137,15 +139,17 @@
 //! # });
 //!
 //! async fn is_lit(node: &'static Node, key: u8) -> Result<bool, CallError> {
-//!     let lamp = GrainId::<LampApi>::new(key);
-//!     let asked = Client::new(node).request_local(&lamp, Lit).await;
-//!     asked.map_err(|undelivered| undelivered.error())?.reply().await
+//!     Client::new(node).grain::<LampApi>(key).lit().await
 //! }
 //! ```
 //!
-//! `post` and `request` do the same with futures that may move between
-//! threads. The `deliver_*` methods are for grains on this silo only, and go
-//! past the grain's persistent channel. What the errors mean is on the page of
+//! The client also has methods of its own, which take a
+//! [`GrainId`](teatro::grain::GrainId) and a message. `Client::post_local`
+//! sends one way, and `Client::request_local` sends a request and gives back an
+//! [`Awaiting`], whose `reply` waits for the answer. `Client::post` and
+//! `Client::request` do the same with futures that may move between threads.
+//! The `deliver_*` methods are for grains on this silo only, and go past the
+//! grain's persistent channel. What the errors mean is on the page of
 //! [`messaging`](teatro::messaging#what-a-failure-means).
 //!
 //! # Grains with several interfaces

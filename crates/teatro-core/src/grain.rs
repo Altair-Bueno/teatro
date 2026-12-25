@@ -106,7 +106,7 @@
 //! #     fn lit() -> bool;
 //! # }
 //! use teatro::LocalDispatch;
-//! use teatro::grain::{Grain, GrainId, LocalQuery, Stateless};
+//! use teatro::grain::{Grain, LocalQuery, Stateless};
 //! use teatro::interface;
 //! use teatro::messaging::{LocalCaller, NoReply};
 //! use teatro::placement::Worker;
@@ -129,8 +129,7 @@
 //!
 //! impl<C: LocalCaller<LampApi, Lit>> LocalQuery<IsLit, C> for Desk {
 //!     async fn query(&self, IsLit { lamp }: IsLit, cx: &mut C) -> Result<bool, NoReply> {
-//!         let reply = cx.call(&GrainId::new(lamp), Lit).await;
-//!         Ok(reply.map_err(|_undelivered| NoReply)?.await?)
+//!         Ok(cx.grain::<LampApi>(lamp).lit().await?)
 //!     }
 //! }
 //! ```

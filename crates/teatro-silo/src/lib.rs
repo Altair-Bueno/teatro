@@ -10,7 +10,7 @@
 //! A lamp that remembers whether it is lit, for as long as the silo runs:
 //!
 //! ```
-//! use teatro::grain::{Grain, GrainId, LocalHandle, LocalQuery, Virtual};
+//! use teatro::grain::{Grain, LocalHandle, LocalQuery, Virtual};
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
 //! use teatro::system::spawn::SpawnApi;
@@ -93,12 +93,10 @@
 //!         .run_until(async {
 //!             let running = boot.start(node)?;
 //!             let client = Client::new(node);
-//!             let lamp = GrainId::<LampApi>::new(1);
+//!             let mut lamp = client.grain::<LampApi>(1_u8);
 //!
-//!             let switched = client.request_local(&lamp, Switch { on: true }).await;
-//!             switched.map_err(|undelivered| undelivered.error())?.reply().await?;
-//!             let lit = client.request_local(&lamp, Lit).await;
-//!             assert!(lit.map_err(|undelivered| undelivered.error())?.reply().await?);
+//!             lamp.switch(true).await?;
+//!             assert!(lamp.lit().await?);
 //!
 //!             assert!(running.drain(DrainConfig::default()).await.is_clean());
 //!             Ok(())
