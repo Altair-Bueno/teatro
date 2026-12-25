@@ -1,6 +1,5 @@
 //! The messaging traits of [`Cx`] and [`Client`].
 
-use alloc::boxed::Box;
 use core::future::Future;
 use core::hash::Hash;
 
@@ -35,10 +34,10 @@ use crate::cluster::Awaits;
 use crate::cluster::CodecOf;
 use crate::cluster::Replies;
 use crate::cluster::Sends;
+use crate::context::Awaiting;
 use crate::context::Client;
 use crate::context::Cx;
-use crate::context::LocalPending;
-use crate::context::SendPending;
+use crate::context::Pending;
 use crate::context::awaiting::ask;
 use crate::context::outcome::EncodeReply;
 use crate::context::outcome::reply_into;
@@ -91,7 +90,7 @@ macro_rules! messaging {
             J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>, Key: Hash>,
             M: Message<Reply: Send>,
         {
-            type Pending = LocalPending<M::Reply>;
+            type Pending = Pending<S, M::Reply>;
 
             fn call(
                 &mut self,
@@ -99,11 +98,7 @@ macro_rules! messaging {
                 msg: M,
             ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>> {
                 let called = Delivery::<Local>::call::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg);
-                async move {
-                    called
-                        .await
-                        .map(|awaiting| -> Self::Pending { Box::pin(awaiting.reply()) })
-                }
+                async move { called.await.map(Awaiting::reply) }
             }
         }
 
@@ -115,7 +110,7 @@ macro_rules! messaging {
             S: SharedRoute<J>,
             J::Key: Send,
         {
-            type Pending = SendPending<M::Reply>;
+            type Pending = Pending<S, M::Reply>;
 
             fn call(
                 &mut self,
@@ -123,11 +118,7 @@ macro_rules! messaging {
                 msg: M,
             ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>> + Send {
                 let called = Delivery::<Shared>::call::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg);
-                async move {
-                    called
-                        .await
-                        .map(|awaiting| -> Self::Pending { Box::pin(awaiting.reply()) })
-                }
+                async move { called.await.map(Awaiting::reply) }
             }
         }
 

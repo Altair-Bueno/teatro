@@ -542,13 +542,11 @@ pub use silo::Cx;
 #[doc(hidden)]
 pub use silo::Declined;
 #[doc(hidden)]
-pub use silo::LocalPending;
+pub use silo::Pending;
 #[doc(hidden)]
 pub use silo::Responder;
 #[doc(hidden)]
 pub use silo::Route;
-#[doc(hidden)]
-pub use silo::SendPending;
 #[doc(hidden)]
 pub use silo::Silo;
 #[doc(hidden)]

@@ -400,9 +400,8 @@ pub use crate::context::Awaiting;
 pub use crate::context::Client;
 pub use crate::context::Cx;
 pub use crate::context::Declined;
-pub use crate::context::LocalPending;
+pub use crate::context::Pending;
 pub use crate::context::Responder;
-pub use crate::context::SendPending;
 use crate::host::Host;
 
 /// A deployment: the grains and capabilities one silo hosts, declared as a

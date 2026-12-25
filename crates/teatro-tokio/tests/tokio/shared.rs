@@ -9,6 +9,7 @@ use core::future::Future;
 use core::future::ready;
 use core::num::NonZeroU32;
 use core::num::NonZeroUsize;
+use core::pin::Pin;
 use core::time::Duration;
 
 use futures_util::future::join_all;
@@ -23,6 +24,7 @@ use teatro::GrainId;
 use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
+use teatro::LocalCaller;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Query;
@@ -272,6 +274,23 @@ async fn stateless_grains_call_virtual_ones_at_once_and_lose_nothing() {
             Ok(ROUNDS)
         );
     }
+}
+
+/// Have the counter `key` count `n` more, in code that promises no `Send`.
+async fn add_locally<C>(mut cx: C, key: u32, n: u32) -> Result<Counted, CallError>
+where
+    C: LocalCaller<CounterApi, Add>,
+{
+    let called = cx.call(&GrainId::new(key), Add { n }).await;
+    called.map_err(|undelivered| undelivered.error())?.await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replies_awaited_by_code_without_send_bounds_may_change_threads() {
+    let added = add_locally(Client::new(counting(None)), 1, 2);
+    let added: Pin<Box<dyn Future<Output = Result<Counted, CallError>> + Send>> = Box::pin(added);
+    let added = tokio::spawn(added).await.unwrap();
+    assert_eq!(added, Ok(Counted { total: 2, turns: 1 }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

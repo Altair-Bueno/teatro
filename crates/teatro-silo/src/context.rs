@@ -10,8 +10,7 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 pub use awaiting::Awaiting;
-pub use awaiting::LocalPending;
-pub use awaiting::SendPending;
+pub use awaiting::Pending;
 pub(crate) use awaiting::ask;
 use derive_where::derive_where;
 pub use frames::Declined;
