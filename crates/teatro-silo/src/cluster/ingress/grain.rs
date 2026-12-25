@@ -365,10 +365,7 @@ where
             requests,
             silo,
         } = self;
-        fatal("the ingress", async move {
-            let Some(silo) = &silo.hold() else { return };
-            desk.run(silo, requests).await;
-        })
+        fatal("the ingress", desk.run(silo, requests))
     }
 }
 
@@ -384,10 +381,10 @@ impl<F: Joins<S>, S: Silo> Job<F> for Renewing<F, S> {
             left,
             silo,
         } = self;
-        fatal("the lease renewal", async move {
-            let Some(silo) = &silo.hold() else { return };
-            membership.run(silo, fences, alarms, withdrawn, left).await;
-        })
+        fatal(
+            "the lease renewal",
+            membership.run(silo, fences, alarms, withdrawn, left),
+        )
     }
 }
 
@@ -803,7 +800,11 @@ where
     /// once its turn here ends. The replies that found no task wait
     /// for room at their links [beside] all of this, and hold up
     /// none of it.
-    async fn run(self, silo: &Held<S>, mut requests: Requests<S>) {
+    async fn run(self, silo: Waiting<S>, requests: Requests<S>) {
+        let Some(silo) = silo.hold() else { return };
+        let silo = &silo;
+        // Dropped before the silo, which what is left in them needs.
+        let mut requests = requests;
         let mut responding = FuturesUnordered::<F::Boxed<()>>::new();
         while let Some((envelope, passage)) = beside(
             &mut responding,

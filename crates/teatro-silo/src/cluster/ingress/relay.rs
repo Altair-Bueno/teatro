@@ -225,10 +225,7 @@ impl<F: Joins<S>, S: Silo> Job<F> for Relaying<S> {
             silo,
         } = self;
         let going = (attempt, times, learns);
-        async move {
-            let Some(silo) = &silo.hold() else { return };
-            Relay::<F, S>::relayed(silo, from, frame, receipt, going, held).await;
-        }
+        Relay::<F, S>::relayed(silo, from, frame, receipt, going, held)
     }
 }
 
@@ -419,13 +416,17 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         ),
     ))]
     async fn relayed(
-        silo: &Held<S>,
+        silo: Waiting<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
         (attempt, times, learns): (Attempt, Times, Option<Relocate<S>>),
         held: Hold<S>,
     ) {
+        let Some(silo) = silo.hold() else { return };
+        let silo = &silo;
+        // Dropped before the silo, which hears of a frame that is given up.
+        let (receipt, held) = (receipt, held);
         if times.over(silo.binding().now()) {
             return Self::overdue(silo, from, frame, (attempt, times), (receipt, held)).await;
         }

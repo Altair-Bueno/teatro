@@ -39,6 +39,7 @@ use crate::context::Called;
 use crate::delivery;
 use crate::delivery::Delivery;
 use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::DeadlineReceiver;
 use crate::host::Done;
@@ -537,12 +538,14 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
     /// renews a lease left to lapse only makes it last longer.
     pub(super) async fn run(
         self,
-        silo: &Held<S>,
+        silo: Waiting<S>,
         fences: Vec<Fence<S>>,
         (mut alarms, mut outlasting): (Finished<S>, Finished<S>),
         mut withdrawn: Stop<S>,
         (mut left, mut windows): (Stop<S>, DeadlineReceiver<S>),
     ) {
+        let Some(silo) = silo.hold() else { return };
+        let silo = &silo;
         let (done, confirmed) = self
             .attend(silo, &fences, &mut alarms, &mut withdrawn, &mut left)
             .await;

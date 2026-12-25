@@ -103,10 +103,7 @@ impl<F: Runs<G, S>, G: Pinned, S: Silo> Job<F> for PinnedLoop<G, S> {
             backlog,
             silo,
         } = self;
-        fatal(name, async move {
-            let Some(silo) = silo.hold() else { return };
-            run_pinned::<F, G, S>(&silo, key, grain, backlog).await;
-        })
+        fatal(name, run_pinned::<F, G, S>(silo, key, grain, backlog))
     }
 }
 
@@ -128,10 +125,10 @@ impl<F: Runs<G, S>, G: Pinned + Default, S: Silo> Job<F> for PoolLoop<G, S> {
             backlog,
             silo,
         } = self;
-        fatal(Of::<G>::NAME, async move {
-            let Some(silo) = silo.hold() else { return };
-            run_pool::<F, G, S>(&silo, key, members, backlog).await;
-        })
+        fatal(
+            Of::<G>::NAME,
+            run_pool::<F, G, S>(silo, key, members, backlog),
+        )
     }
 }
 
@@ -205,15 +202,19 @@ where
 }
 
 async fn run_pinned<F, G, S>(
-    silo: &Held<S>,
+    silo: Waiting<S>,
     key: Option<Key<G>>,
-    mut grain: G,
-    mut backlog: Requests<G, S>,
+    grain: G,
+    backlog: Requests<G, S>,
 ) where
     F: Runs<G, S>,
     G: Pinned,
     S: Silo,
 {
+    let Some(silo) = silo.hold() else { return };
+    let silo = &silo;
+    // Dropped before the silo, which what is left in the backlog needs.
+    let (mut grain, mut backlog) = (grain, backlog);
     let mut cx = None;
     let mut held = key.and_then(|key| {
         fatal_call(Of::<G>::NAME, F::activated).map(|request| {
@@ -268,15 +269,19 @@ async fn run_pinned<F, G, S>(
 /// when no silo can reach it: the host was dropped before a silo was started
 /// with it, or its key was given twice and the later pool took its place.
 async fn run_pool<F, G, S>(
-    silo: &Held<S>,
+    silo: Waiting<S>,
     key: Key<G>,
     members: NonZeroUsize,
-    mut backlog: Requests<G, S>,
+    backlog: Requests<G, S>,
 ) where
     F: Runs<G, S>,
     G: Grain + Default,
     S: Silo,
 {
+    let Some(silo) = silo.hold() else { return };
+    let silo = &silo;
+    // Dropped before the silo, which what is left in it needs.
+    let mut backlog = backlog;
     let mut idle = Vec::new();
     let mut busy = FuturesUnordered::new();
     loop {
@@ -789,5 +794,56 @@ pub(super) mod local {
         Blocker: Pools<S, Local>,
     {
         pool::<Blocker, S>(boot, config, [()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teatro::Dispatch;
+    use teatro::Grain;
+    use teatro::NoReply;
+    use teatro::Pinned;
+    use teatro::Worker;
+
+    use super::PinnedLoop;
+    use crate::cluster::Probe;
+    use crate::flavor::Job;
+    use crate::flavor::Local;
+
+    #[teatro::interface(name = "test.pinned.ballast", version = 1, key = (), placement = Worker)]
+    trait BallastApi {}
+
+    /// A grain of `N` bytes.
+    #[derive(Dispatch)]
+    struct Ballast<const N: usize>([u8; N]);
+
+    impl<const N: usize> Default for Ballast<N> {
+        fn default() -> Self {
+            Self([0; N])
+        }
+    }
+
+    impl<const N: usize> Grain for Ballast<N> {
+        type Interface = BallastApi;
+        type Error = NoReply;
+    }
+
+    impl<const N: usize> Pinned for Ballast<N> {}
+
+    /// The size of what `run` returns.
+    fn size<T, R>(_run: impl FnOnce(T) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    const BALLAST: usize = 4096;
+
+    /// The compiler gives a grain that a future takes in and keeps two places
+    /// there. Each future around that one would add another, for as long as the
+    /// silo runs.
+    #[test]
+    fn the_task_of_a_pinned_grain_has_no_third_place_for_it() {
+        let small = size(<PinnedLoop<Ballast<0>, Probe> as Job<Local>>::run);
+        let large = size(<PinnedLoop<Ballast<BALLAST>, Probe> as Job<Local>>::run);
+        assert!(large - small <= 2 * BALLAST, "{large} and {small} bytes");
     }
 }

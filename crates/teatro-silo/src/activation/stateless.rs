@@ -80,10 +80,10 @@ where
             ending,
             silo,
         } = self;
-        fatal(Of::<G>::NAME, async move {
-            let Some(silo) = silo.hold() else { return };
-            run_stateless::<F, G, S>(&silo, unread, ending).await;
-        })
+        fatal(
+            Of::<G>::NAME,
+            run_stateless::<F, G, S>(silo, unread, ending),
+        )
     }
 }
 
@@ -135,14 +135,18 @@ where
 /// through `ending`, unless somebody awaits its reply: who waits on this silo
 /// learns of a loss, and the drain waits for replies to other silos already.
 async fn run_stateless<F, G, S>(
-    silo: &Held<S>,
-    mut unread: Unread<Of<G>, S, Mail<Of<G>, S>>,
+    silo: Waiting<S>,
+    unread: Unread<Of<G>, S, Mail<Of<G>, S>>,
     ending: Ending<S>,
 ) where
     F: Runs<G, S, Mailbox = Mail<Of<G>, S>>,
     G: Stateless,
     S: Route<Of<G>>,
 {
+    let Some(silo) = silo.hold() else { return };
+    let silo = &silo;
+    // Dropped before the silo, which what is left unread needs.
+    let (mut unread, ending) = (unread, ending);
     let Some(envelope) = ChannelsOf::<S>::recv(&mut unread.inbox).await else {
         return;
     };
