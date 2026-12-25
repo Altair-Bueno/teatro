@@ -159,10 +159,15 @@ where
     ) {
         self.outcome = outcome.and_then(|reply| Ok(downcast(reply)?));
         let wanted = self.reply.wanted;
-        let carry = |outcome, underway| {
+        let carry = |outcome: Box<dyn Carried<S, K>>, underway| {
+            // Made here, where the turn that ended is still the current span.
+            #[cfg(feature = "tracing")]
+            let span = crate::trace::detached::<K, S>(silo, outcome.reply_to(), outcome.name());
             F::task(Bringing {
                 outcome,
                 underway,
+                #[cfg(feature = "tracing")]
+                span,
                 silo: silo.waiting(),
             })
         };
@@ -320,6 +325,8 @@ where
 pub(crate) struct Bringing<S: Silo, K: GrainInterface> {
     outcome: Box<dyn Carried<S, K>>,
     underway: Underway<S>,
+    #[cfg(feature = "tracing")]
+    span: tracing::Span,
     silo: Waiting<S>,
 }
 
@@ -337,13 +344,13 @@ where
         let Self {
             outcome,
             underway,
+            #[cfg(feature = "tracing")]
+            span,
             silo,
         } = self;
         let Some(silo) = silo.hold() else { return };
         let silo = &silo;
         let to = outcome.reply_to().clone();
-        #[cfg(feature = "tracing")]
-        let span = crate::trace::detached::<K, S>(silo, &to, outcome.name());
         let need = need_for(underway.wanted());
         let sending = async move {
             let sent = Delivery::<F>::deliver_told::<K, S, _>(silo, to, outcome, need, |_, msg| {
