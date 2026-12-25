@@ -79,11 +79,11 @@
 //! write turn fails: change it only once you know the outcome. To skip or delay
 //! a save, see [`persistence`](crate::persistence).
 //!
-//! Every virtual grain has a store. teatro-silo hosts the two together with
-//! `host_stored`. With `host_virtual` you host and route the store yourself,
-//! for example to share it. The state follows a grain to another silo only if
-//! both use the same stored data. `MemoryStores` keeps it in the memory of one
-//! silo, so there it ends with the silo.
+//! Every virtual grain has a store. A `stored` field of teatro-silo's `silo!`
+//! hosts the two together. With a `virtual` field, another field hosts the
+//! store, for example to share it. The state follows a grain to another silo
+//! only if both use the same stored data. `MemoryStores` keeps it in the memory
+//! of one silo, so there it ends with the silo.
 //!
 //! # Stateless grains
 //!
@@ -176,18 +176,19 @@
 //!
 //! You choose how many there are as you host it:
 //!
-//! - `pin` takes one grain per key, such as one per bus.
-//! - `pin_all` takes one grain that serves every key, such as a database.
-//! - `pool` runs up to `PoolConfig::members` of them per key, for work that
+//! - A grain for each key, such as one per bus: a `pinned` field `by`
+//!   `part::Keyed`.
+//! - One grain that serves every key, such as a database: a `pinned` field.
+//! - A `pool` of up to `PoolConfig::members` grains per key, for work that
 //!   takes long. It builds them with [`Default`]. Each serves one request at a
 //!   time, and an idle one takes the next, so two requests need not reach the
 //!   same member.
 //!
 //! # Hosting them
 //!
-//! With teatro-silo, a silo has one field per interface and names it in
-//! `routes!`. The functions of `teatro_silo::local` host grains that stay on
-//! one thread, and those of `teatro_silo::shared` the others.
+//! With teatro-silo, `silo!` declares a silo with one field per interface, and
+//! each field says how its grain is hosted. You fill it with a part of
+//! `teatro_silo::part`, which holds the settings.
 //!
 //! ```
 //! # use teatro::Dispatch;
@@ -220,56 +221,27 @@
 //! # impl Pinned for Signer {}
 //! use std::num::NonZeroUsize;
 //!
-//! use teatro::system::spawn::SpawnApi;
-//! use teatro_silo::{Boot, Host, HostConfig, LocalTask, MemoryStores, PoolConfig};
-//! use teatro_silo::{Silo, SiloConfig, Standalone, Stored, StoredConfig, local};
+//! use teatro_silo::MemoryStores;
+//! use teatro_silo::part::{Keyed, Pool, Stored};
 //! use teatro_tokio::TokioLocal;
 //!
-//! struct Node {
-//!     binding: TokioLocal,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<LocalTask>, Self>,
-//!     lamps: Stored<Lamp, Self>,
-//!     desks: Host<DeskApi, Self>,
-//!     buses: Host<BusApi, Self>,
-//!     signers: Host<SignerApi, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = TokioLocal;
-//!     type Flavor = teatro_silo::binding::Local;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &TokioLocal {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     struct Node on TokioLocal {
+//!         lamps: stored LampApi => Lamp in MemoryStores,
+//!         desks: stateless DeskApi => Desk,
+//!         buses: pinned BusApi => Bus by Keyed<Bus>,
+//!         signers: pool SignerApi => Signer,
 //!     }
 //! }
 //!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<LocalTask> => spawner,
-//!     stored LampApi = Lamp => lamps,
-//!     DeskApi => desks,
-//!     BusApi => buses,
-//!     SignerApi => signers,
-//! });
-//!
-//! fn node(boot: &mut Boot<Node>, binding: TokioLocal) -> Node {
-//!     let config = HostConfig::default;
-//!     let four = PoolConfig::builder().members(NonZeroUsize::new(4).unwrap()).build();
+//! fn node() -> Node {
+//!     let four = NonZeroUsize::new(4).unwrap();
 //!     Node {
-//!         binding,
-//!         config: SiloConfig::default(),
-//!         // Starts the activations of the virtual and stateless grains.
-//!         spawner: local::spawner(boot, config()),
 //!         // `MemoryStores` needs a grain that is `Clone`.
-//!         lamps: local::host_stored(boot, StoredConfig::default(), MemoryStores),
-//!         desks: local::host_stateless::<Desk, _>(boot, config()),
-//!         buses: local::pin(boot, config(), [(1, Bus::default()), (2, Bus::default())]),
-//!         signers: local::pool::<Signer, _>(boot, four, [()]),
+//!         lamps: Stored::new(MemoryStores),
+//!         desks: teatro_silo::part::Stateless::default(),
+//!         buses: Keyed::new([(1, Bus::default()), (2, Bus::default())]),
+//!         signers: Pool::new(four, [()]),
 //!     }
 //! }
 //! ```
@@ -311,16 +283,18 @@
 //! }
 //! ```
 //!
-//! The route of a grain that derives [`Interfaces`] names it with `as`, such as
-//! `stored LampApi as Lamp => lamps`. Virtual grains, those hosted with `pin`
-//! and the members of a pool get `Activated`. Stateless grains and those hosted
-//! with `pin_all` do not.
+//! A `stored`, `virtual` or `stateless` field of a grain that derives
+//! [`Interfaces`] names it with `as`, such as
+//! `stored LampApi as Lamp in MemoryStores`. A `pinned` or `pool` field takes
+//! `=>` all the same. Virtual grains, pinned grains for
+//! each key and the members of a pool get `Activated`. Stateless grains and one
+//! pinned grain for every key do not.
 //!
 //! It is a write turn like any other, so a virtual grain is saved after it. If
-//! it fails, a virtual grain, or one hosted with `pin`, takes its messages all
-//! the same. A member of a pool is dropped, and the request it was started for
-//! is refused. It does not wake a grain: one that must act after its silo
-//! restarts sets a reminder, whose delivery activates it.
+//! it fails, a virtual grain, or a pinned one of its own key, takes its
+//! messages all the same. A member of a pool is dropped, and the request it was
+//! started for is refused. It does not wake a grain: one that must act after
+//! its silo restarts sets a reminder, whose delivery activates it.
 //!
 //! # Rules all grains share
 //!
