@@ -79,12 +79,14 @@ duplicate! {
             /// replies and the mailboxes of the grains it runs for itself
             /// are `Send`.
             ///
-            /// Every silo that is [`Sync`] and whose binding has `Send`
-            /// sleeps, and channels that implement [`SendChannels`] with `Send`
-            /// ends for `Send` values, and `Sync` senders where the engine
-            /// shares them, is one: there is nothing to implement. Code generic
-            /// over the silo asks for [`SharedRoute`] instead where it sends to
-            /// grains of an interface.
+            /// Every silo that is [`Send`] and [`Sync`], and whose binding has
+            /// `Send` sleeps, [`Handles`](crate::Handles) that are `Send` and
+            /// `Sync` for such a silo, and channels that implement
+            /// [`SendChannels`] with `Send` ends for `Send` values, and `Sync`
+            /// senders where the engine shares them, is one: there is nothing
+            /// to implement. Code generic over the silo asks for
+            /// [`SharedRoute`] instead where it sends to grains of an
+            /// interface.
             pub trait SharedSilo
         ] [Self];
         [impl<S> SharedSilo for S where S] [S];
