@@ -6,7 +6,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString as _;
 use alloc::vec::Vec;
-use core::hash::Hash;
 use core::ops::ControlFlow;
 use core::time::Duration;
 use std::io;
@@ -14,47 +13,28 @@ use std::io;
 use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
-use cloud_to_things_api::Attend;
 use cloud_to_things_api::ClimateApi;
 use cloud_to_things_api::DeviceApi;
 use cloud_to_things_api::DeviceId;
-use cloud_to_things_api::Follow;
 use cloud_to_things_api::GatewayApi;
-use cloud_to_things_api::GetClimate;
-use cloud_to_things_api::GetDevicePower;
-use cloud_to_things_api::GetLostCommands;
-use cloud_to_things_api::GetPower;
-use cloud_to_things_api::GetReading;
 use cloud_to_things_api::InstallationApi;
 use cloud_to_things_api::InstallationId;
-use cloud_to_things_api::PostPower;
 use cloud_to_things_api::Power;
 use cloud_to_things_api::Reading;
-use cloud_to_things_api::RefreshPower;
 use cloud_to_things_api::SensorApi;
-use cloud_to_things_api::StartSampling;
-use cloud_to_things_api::StopSampling;
 use cloud_to_things_api::SupportApi;
-use cloud_to_things_api::Unfollow;
-use teatro::Accepts;
 use teatro::CallError;
-use teatro::GrainInterface;
-use teatro::Message;
 use teatro::Refusal;
-use teatro_silo::Awaits;
 use teatro_silo::Client;
 use teatro_silo::Route;
-use teatro_silo::Sends;
 use teatro_silo::Silo;
 use teatro_tonic::Peer;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::Exit;
-use crate::ask;
 use crate::edges::EdgeSpec;
 use crate::edges::Edges;
 use crate::fleet::FleetApi;
-use crate::fleet::GetSilos;
 use crate::wire::Hvac;
 
 /// A silo that reaches the grains of its devices.
@@ -252,14 +232,9 @@ fn celsius(reading: Reading) -> String {
     format!("{} C (reading {})", reading.celsius, reading.revision)
 }
 
-/// Ask a grain for something it answers without a value.
-async fn tell<I, M, S>(client: Client<S>, key: I::Key, msg: M) -> Result<String, CallError>
-where
-    S: Route<I>,
-    I: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, I, M> + Awaits<S, I, M>>,
-    M: Message<Reply = ()>,
-{
-    ask(client, key, msg).await.map(|()| "done".to_owned())
+/// What a grain's answer without a value shows.
+fn acknowledged((): ()) -> String {
+    "done".to_owned()
 }
 
 /// What became of a change of the edges.
@@ -273,22 +248,29 @@ async fn run_device<S: Wired>(
 ) -> Result<Next, CallError> {
     Ok(Next::Continue(match command {
         DeviceCommand::Power { device } => known(
-            ask::<DeviceApi, _, _>(client, DeviceId(device), GetPower).await?,
+            client
+                .grain::<DeviceApi>(DeviceId(device))
+                .get_power()
+                .await?,
             |power| format!("{power:?}"),
         ),
         DeviceCommand::Reading { device } => known(
-            ask::<SensorApi, _, _>(client, DeviceId(device), GetReading).await?,
+            client
+                .grain::<SensorApi>(DeviceId(device))
+                .get_reading()
+                .await?,
             celsius,
         ),
-        DeviceCommand::Sample { device, every } => {
-            let start = StartSampling {
-                every: Duration::from_millis(every.max(1)),
-            };
-            tell::<SensorApi, _, _>(client, DeviceId(device), start).await?
-        }
-        DeviceCommand::Stop { device } => {
-            tell::<SensorApi, _, _>(client, DeviceId(device), StopSampling).await?
-        }
+        DeviceCommand::Sample { device, every } => client
+            .grain::<SensorApi>(DeviceId(device))
+            .start_sampling(Duration::from_millis(every.max(1)))
+            .await
+            .map(acknowledged)?,
+        DeviceCommand::Stop { device } => client
+            .grain::<SensorApi>(DeviceId(device))
+            .stop_sampling()
+            .await
+            .map(acknowledged)?,
         DeviceCommand::Quit => return Ok(Next::Break(Exit::ShutDown)),
         DeviceCommand::Crash => return Ok(Next::Break(Exit::Crash)),
     }))
@@ -306,64 +288,59 @@ async fn run_cloud<S: Operated>(
             device,
             power,
             installation,
-        } => {
-            let post = PostPower {
-                device: DeviceId(device),
-                power: power.into(),
-            };
-            tell::<GatewayApi, _, _>(client, InstallationId(installation), post).await?
-        }
+        } => client
+            .grain::<GatewayApi>(InstallationId(installation))
+            .post_power(DeviceId(device), power.into())
+            .await
+            .map(acknowledged)?,
         CloudCommand::Known {
             device,
             installation,
-        } => {
-            let get = GetDevicePower {
-                device: DeviceId(device),
-            };
-            known(
-                ask::<InstallationApi, _, _>(client, InstallationId(installation), get).await?,
-                |power| format!("{power:?}"),
-            )
-        }
+        } => known(
+            client
+                .grain::<InstallationApi>(InstallationId(installation))
+                .get_device_power(DeviceId(device))
+                .await?,
+            |power| format!("{power:?}"),
+        ),
         CloudCommand::Refresh {
             device,
             installation,
-        } => {
-            let refresh = RefreshPower {
-                device: DeviceId(device),
-            };
-            tell::<InstallationApi, _, _>(client, InstallationId(installation), refresh).await?
-        }
+        } => client
+            .grain::<InstallationApi>(InstallationId(installation))
+            .refresh_power(DeviceId(device))
+            .await
+            .map(acknowledged)?,
         CloudCommand::Climate { installation } => listed(
-            ask::<ClimateApi, _, _>(client, InstallationId(installation), GetClimate).await?,
+            client
+                .grain::<ClimateApi>(InstallationId(installation))
+                .get_climate()
+                .await?,
             |(DeviceId(device), reading)| format!("device {device}: {}", celsius(reading)),
         ),
         CloudCommand::Follow {
             device,
             installation,
-        } => {
-            let follow = Follow {
-                device: DeviceId(device),
-            };
-            tell::<ClimateApi, _, _>(client, InstallationId(installation), follow).await?
-        }
+        } => client
+            .grain::<ClimateApi>(InstallationId(installation))
+            .follow(DeviceId(device))
+            .await
+            .map(acknowledged)?,
         CloudCommand::Unfollow {
             device,
             installation,
-        } => {
-            let unfollow = Unfollow {
-                device: DeviceId(device),
-            };
-            tell::<ClimateApi, _, _>(client, InstallationId(installation), unfollow).await?
-        }
-        CloudCommand::Attend { device } => {
-            let attend = Attend {
-                device: DeviceId(device),
-            };
-            tell::<SupportApi, _, _>(client, (), attend).await?
-        }
+        } => client
+            .grain::<ClimateApi>(InstallationId(installation))
+            .unfollow(DeviceId(device))
+            .await
+            .map(acknowledged)?,
+        CloudCommand::Attend { device } => client
+            .grain::<SupportApi>(())
+            .attend(DeviceId(device))
+            .await
+            .map(acknowledged)?,
         CloudCommand::Lost => listed(
-            ask::<SupportApi, _, _>(client, (), GetLostCommands).await?,
+            client.grain::<SupportApi>(()).get_lost_commands().await?,
             |letter| {
                 format!(
                     "device {} did not receive {:?} from installation {}",
@@ -373,7 +350,7 @@ async fn run_cloud<S: Operated>(
         ),
         CloudCommand::Edge { edge } => done(edges.set_edge(edge).await),
         CloudCommand::RemoveEdge { name } => done(edges.remove_edge(&name).await),
-        CloudCommand::Silos => listed(ask::<FleetApi, _, _>(client, (), GetSilos).await?, |silo| {
+        CloudCommand::Silos => listed(client.grain::<FleetApi>(()).get_silos().await?, |silo| {
             let here = if silo == *me { " (this silo)" } else { "" };
             format!("{}{here}", silo.endpoint)
         }),

@@ -38,25 +38,15 @@ pub mod reexports {
 
 use core::error::Error;
 use core::fmt;
-use core::hash::Hash;
 use core::net::Ipv4Addr;
 use core::net::SocketAddr;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use cloud_to_things_api::Timestamp;
-use teatro::Accepts;
-use teatro::CallError;
-use teatro::GrainId;
-use teatro::GrainInterface;
-use teatro::Message;
 use teatro_etcd::EtcdConfig;
-use teatro_silo::Awaits;
-use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::HostConfig;
-use teatro_silo::Route;
-use teatro_silo::Sends;
 use teatro_silo::SiloConfig;
 use teatro_tonic::TonicConfig;
 
@@ -177,25 +167,6 @@ impl From<teatro_silo::NotStarted> for StartError {
     fn from(error: teatro_silo::NotStarted) -> Self {
         Self::NotStarted(error)
     }
-}
-
-/// Ask the grain `key` of `I`, wherever it lives, as a client of a silo.
-///
-/// # Errors
-///
-/// When no silo took the message, or no reply came.
-pub async fn ask<I, M, S>(client: Client<S>, key: I::Key, msg: M) -> Result<M::Reply, CallError>
-where
-    S: Route<I>,
-    I: Accepts<M> + GrainInterface<Key: Hash, Placement: Sends<S, I, M> + Awaits<S, I, M>>,
-    M: Message<Reply: Send>,
-{
-    client
-        .request_local(&GrainId::<I>::new(key), msg)
-        .await
-        .map_err(|undelivered| undelivered.error())?
-        .reply()
-        .await
 }
 
 /// The time since the Unix epoch, as this host tells it.

@@ -36,7 +36,6 @@ use cloud_to_things_runtime::Exit;
 use cloud_to_things_runtime::StartError;
 use cloud_to_things_runtime::certificates::CLOUD_IDENTITY;
 use cloud_to_things_runtime::silo;
-use teatro::GrainId;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
 use teatro::system::TopicApi;
@@ -171,9 +170,9 @@ impl EdgeSilo {
         let every = devices.sample_every;
         let edge = Self::boot(binding, deployment, border, devices, database, units).await?;
         for device in wired {
-            let sensor = GrainId::<SensorApi>::new(device);
             let start = StartSampling { every };
-            let _the_sensor_is_wired_here = edge.client().post_local(&sensor, start).await;
+            let client = edge.client();
+            let _the_sensor_is_wired_here = client.grain::<SensorApi>(device).post(start).await;
         }
         Ok(edge)
     }
@@ -372,18 +371,12 @@ mod tests {
             .within(DEADLINE)
             .every(Duration::from_millis(20))
             .build();
-        let sensor = &GrainId::<SensorApi>::new(DEVICE);
         let wanted = &wanted;
         patience
             .eventually(|| async move {
-                let asked = edge.client().request_local(sensor, GetReading).await;
-                match asked {
-                    Ok(asked) => asked
-                        .reply()
-                        .await
-                        .is_ok_and(|read| read.is_some_and(wanted)),
-                    Err(_) => false,
-                }
+                let client = edge.client();
+                let read = client.grain::<SensorApi>(DEVICE).get_reading().await;
+                read.is_ok_and(|read| read.is_some_and(wanted))
             })
             .await
     }
@@ -404,45 +397,44 @@ mod tests {
             .sample_every(Duration::from_millis(50))
             .build();
         let binding = TokioLocal::current().unwrap();
-        binding
-            .run_until(async {
-                let (units, mut switched) = unit(BEFORE);
-                let edge = EdgeSilo::start(
-                    &binding,
-                    &deployment,
-                    border(&authority),
-                    devices,
-                    database,
-                    units,
-                )
-                .await
-                .unwrap();
-                assert!(reads(&edge, |read| read.celsius == BEFORE).await);
-                let device = GrainId::<DeviceApi>::new(DEVICE);
-                let on = SetPower { power: Power::On };
-                assert!(edge.client().post_local(&device, on).await.is_ok());
-                let first = timeout(DEADLINE, switched.recv()).await;
-                assert_eq!(first, Ok(Some(Power::On)));
-                assert!(edge.end(Exit::ShutDown).await.is_clean());
+        let run = binding.run_until(async {
+            let (units, mut switched) = unit(BEFORE);
+            let edge = EdgeSilo::start(
+                &binding,
+                &deployment,
+                border(&authority),
+                devices,
+                database,
+                units,
+            )
+            .await
+            .unwrap();
+            assert!(reads(&edge, |read| read.celsius == BEFORE).await);
+            let on = SetPower { power: Power::On };
+            let client = edge.client();
+            assert!(client.grain::<DeviceApi>(DEVICE).post(on).await.is_ok());
+            let first = timeout(DEADLINE, switched.recv()).await;
+            assert_eq!(first, Ok(Some(Power::On)));
+            assert!(edge.end(Exit::ShutDown).await.is_clean());
 
-                // Nothing is asked of the second silo's grains but readings.
-                let (units, mut switched) = unit(10);
-                let edge = EdgeSilo::boot(
-                    &binding,
-                    &deployment,
-                    border(&authority),
-                    devices,
-                    database,
-                    units,
-                )
-                .await
-                .unwrap();
-                let restored = timeout(DEADLINE, switched.recv()).await;
-                assert_eq!(restored, Ok(Some(Power::On)), "no read back");
-                let sampled = reads(&edge, |read| read.celsius != BEFORE).await;
-                assert!(sampled, "sampling stopped");
-                assert!(edge.end(Exit::ShutDown).await.is_clean());
-            })
-            .await;
+            // Nothing is asked of the second silo's grains but readings.
+            let (units, mut switched) = unit(10);
+            let edge = EdgeSilo::boot(
+                &binding,
+                &deployment,
+                border(&authority),
+                devices,
+                database,
+                units,
+            )
+            .await
+            .unwrap();
+            let restored = timeout(DEADLINE, switched.recv()).await;
+            assert_eq!(restored, Ok(Some(Power::On)), "no read back");
+            let sampled = reads(&edge, |read| read.celsius != BEFORE).await;
+            assert!(sampled, "sampling stopped");
+            assert!(edge.end(Exit::ShutDown).await.is_clean());
+        });
+        Box::pin(run).await;
     }
 }

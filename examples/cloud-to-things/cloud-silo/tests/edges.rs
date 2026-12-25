@@ -12,16 +12,10 @@ use cloud_to_things_api::ClimateApi;
 use cloud_to_things_api::DeviceApi;
 use cloud_to_things_api::DeviceId;
 use cloud_to_things_api::GatewayApi;
-use cloud_to_things_api::GetClimate;
-use cloud_to_things_api::GetDevicePower;
-use cloud_to_things_api::GetLostCommands;
-use cloud_to_things_api::GetPower;
 use cloud_to_things_api::InstallationApi;
 use cloud_to_things_api::InstallationId;
-use cloud_to_things_api::PostPower;
 use cloud_to_things_api::Power;
 use cloud_to_things_api::Reading;
-use cloud_to_things_api::RefreshPower;
 use cloud_to_things_api::SetPower;
 use cloud_to_things_api::SupportApi;
 use cloud_to_things_api::Telemetry;
@@ -34,7 +28,6 @@ use cloud_to_things_runtime::Deployment;
 use cloud_to_things_runtime::EdgeDeployment;
 use cloud_to_things_runtime::Exit;
 use cloud_to_things_runtime::access::Access;
-use cloud_to_things_runtime::ask;
 use cloud_to_things_runtime::certificates::Authority;
 use cloud_to_things_runtime::certificates::CLOUD_IDENTITY;
 use cloud_to_things_runtime::certificates::Certified;
@@ -278,15 +271,16 @@ impl World {
     async fn lets_in(&self, name: &str) -> bool {
         let identity = Identity(edge_identity(name).into_bytes());
         let find = FindAttributes { identity };
-        let client = self.cloud.client();
-        let found = ask::<AttributesApi<Publishers>, _, _>(client, (), find).await;
-        found.unwrap().is_some()
+        let held = GrainId::<AttributesApi<Publishers>>::new(());
+        let asked = self.cloud.client().request_local(&held, find).await;
+        asked.unwrap().reply().await.unwrap().is_some()
     }
 
     /// The power of `device`, asked from the cloud.
     async fn power(&self, device: u64) -> Result<Option<Power>, CallError> {
-        let asked = ask::<DeviceApi, _, _>(self.cloud.client(), DeviceId(device), GetPower);
-        timeout(DEADLINE, asked).await.unwrap()
+        let client = self.cloud.client();
+        let mut grain = client.grain::<DeviceApi>(DeviceId(device));
+        timeout(DEADLINE, grain.get_power()).await.unwrap()
     }
 
     async fn reaches(&self, device: u64) -> bool {
@@ -294,18 +288,16 @@ impl World {
     }
 
     async fn post(&self, device: u64, power: Power) -> Result<(), CallError> {
-        let post = PostPower {
-            device: DeviceId(device),
-            power,
-        };
-        let posted = ask::<GatewayApi, _, _>(self.cloud.client(), InstallationId(1), post);
+        let client = self.cloud.client();
+        let mut gateway = client.grain::<GatewayApi>(InstallationId(1));
+        let posted = gateway.post_power(DeviceId(device), power);
         timeout(DEADLINE, posted).await.unwrap()
     }
 
     async fn climate(&self) -> Vec<(DeviceId, Reading)> {
-        ask::<ClimateApi, _, _>(self.cloud.client(), InstallationId(1), GetClimate)
-            .await
-            .unwrap_or_default()
+        let client = self.cloud.client();
+        let mut climate = client.grain::<ClimateApi>(InstallationId(1));
+        climate.get_climate().await.unwrap_or_default()
     }
 
     /// Whether the climate hears `celsius` of `device`, published by `edge`.
@@ -363,9 +355,9 @@ async fn refused(edge: &mut Edge) -> Undeliverable<Peer> {
 
 /// Publish `reading` as a grain of `edge` would, on the stream of `device`.
 async fn publish(edge: &Edge, device: u64, reading: Reading) {
-    let stream = GrainId::<TopicApi<Telemetry>>::new(DeviceId(device));
     let client = edge.silo.client();
-    assert!(client.post_local(&stream, Publish(reading)).await.is_ok());
+    let mut stream = client.grain::<TopicApi<Telemetry>>(DeviceId(device));
+    assert!(stream.post(Publish(reading)).await.is_ok());
 }
 
 /// Run `scenario` with a cloud and the edges of devices 1 and 2.
@@ -427,23 +419,17 @@ async fn the_cloud_reaches_the_devices_of_its_edges_and_hears_them(
         assert_eq!(world.power(1).await, Ok(Some(Power::On)));
 
         // Behind the installation's back, so that only an outcome tells it.
-        let device = GrainId::<DeviceApi>::new(DeviceId(1));
         let off = SetPower { power: Power::Off };
-        assert!(world.cloud.client().post_local(&device, off).await.is_ok());
-        assert_eq!(switched(&mut world.one).await, Power::Off);
-        let refresh = RefreshPower {
-            device: DeviceId(1),
-        };
         let client = world.cloud.client();
-        let refreshed = ask::<InstallationApi, _, _>(client, InstallationId(1), refresh).await;
-        assert_eq!(refreshed, Ok(()));
+        let mut device = client.grain::<DeviceApi>(DeviceId(1));
+        assert!(device.post(off).await.is_ok());
+        assert_eq!(switched(&mut world.one).await, Power::Off);
+        let mut installation = client.grain::<InstallationApi>(InstallationId(1));
+        assert_eq!(installation.refresh_power(DeviceId(1)).await, Ok(()));
         let known = eventually(|| async {
-            let get = GetDevicePower {
-                device: DeviceId(1),
-            };
             let client = world.cloud.client();
-            let known = ask::<InstallationApi, _, _>(client, InstallationId(1), get).await;
-            known == Ok(Some(Power::Off))
+            let mut installation = client.grain::<InstallationApi>(InstallationId(1));
+            installation.get_device_power(DeviceId(1)).await == Ok(Some(Power::Off))
         });
         assert!(known.await);
 
@@ -544,13 +530,11 @@ async fn intrude(
 ) {
     let (silo, _running) = intruder(certified, cloud, edge);
     let client = teatro_silo::Client::new(silo);
-    let get = GetDevicePower {
-        device: DeviceId(1),
-    };
-    let installation = ask::<InstallationApi, _, _>(client, InstallationId(1), get);
-    let installation = timeout(DEADLINE, installation).await.unwrap();
-    let device = ask::<DeviceApi, _, _>(client, DeviceId(edge.0), GetPower);
-    let device = timeout(DEADLINE, device).await.unwrap();
+    let mut installation = client.grain::<InstallationApi>(InstallationId(1));
+    let known = installation.get_device_power(DeviceId(1));
+    let installation = timeout(DEADLINE, known).await.unwrap();
+    let mut device = client.grain::<DeviceApi>(DeviceId(edge.0));
+    let device = timeout(DEADLINE, device.get_power()).await.unwrap();
     (installation, device)
 }
 
@@ -638,7 +622,7 @@ async fn an_edge_that_is_gone_loses_commands_loudly_and_works_again_once_back(
         let lost = eventually(|| async {
             let _the_installation_fails = world.post(1, Power::On).await;
             let client = world.cloud.client();
-            let lost = ask::<SupportApi, _, _>(client, (), GetLostCommands).await;
+            let lost = client.grain::<SupportApi>(()).get_lost_commands().await;
             lost.is_ok_and(|lost| lost.iter().any(|letter| letter.device == DeviceId(1)))
         });
         assert!(lost.await);

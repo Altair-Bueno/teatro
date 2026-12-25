@@ -30,13 +30,11 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use bytes::Bytes;
-use cloud_to_things_api::Attend;
 use cloud_to_things_api::ClimateApi;
 use cloud_to_things_api::CommandLost;
 use cloud_to_things_api::DeadLetters;
 use cloud_to_things_api::DeviceApi;
 use cloud_to_things_api::DeviceId;
-use cloud_to_things_api::Follow;
 use cloud_to_things_api::GatewayApi;
 use cloud_to_things_api::InstallationApi;
 use cloud_to_things_api::SensorApi;
@@ -49,14 +47,12 @@ use cloud_to_things_cloud::installation::Installation;
 use cloud_to_things_cloud::support::Support;
 use cloud_to_things_runtime::Deployment;
 use cloud_to_things_runtime::StartError;
-use cloud_to_things_runtime::ask;
 use cloud_to_things_runtime::certificates::edge_identity;
 use cloud_to_things_runtime::edges::EdgeSpec;
 use cloud_to_things_runtime::edges::Edges;
 use cloud_to_things_runtime::edges::Intended;
 use cloud_to_things_runtime::fleet::FleetApi;
 use cloud_to_things_runtime::fleet::SiloSeen;
-use cloud_to_things_runtime::fleet::Watch;
 use cloud_to_things_runtime::silo;
 use teatro::GrainId;
 use teatro::system::DEFAULT_FRAME_LIMIT;
@@ -295,7 +291,9 @@ impl CloudSilo {
         let retry = deployment.cluster.renew_every;
         tasks.spawn(async move {
             let client = Client::new(silo);
-            while !watched(client).await {
+            // Presence is published only once the fleet took note to follow
+            // the silos, or nobody would hear of the first silos of a cluster.
+            while client.grain::<FleetApi>(()).watch().await.is_err() {
                 sleep(retry).await;
             }
             Box::pin(publisher.publish(client)).await;
@@ -347,12 +345,12 @@ impl CloudSilo {
         let retry = self.retry;
         for &(device, installation) in &edge.devices {
             self.chores.spawn(async move {
-                while ask::<ClimateApi, _, _>(client, installation, Follow { device })
+                while client
+                    .grain::<ClimateApi>(installation)
+                    .follow(device)
                     .await
                     .is_err()
-                    || ask::<SupportApi, _, _>(client, (), Attend { device })
-                        .await
-                        .is_err()
+                    || client.grain::<SupportApi>(()).attend(device).await.is_err()
                 {
                     sleep(retry).await;
                 }
@@ -535,13 +533,4 @@ fn assemble(
         sessions: pin_sessions::<Publishers, _>(boot, config(), router, &Arc::new(exports)),
         table: shared::pin_all(boot, config(), RouteTable::new(routes(edges, key_size))),
     }))
-}
-
-/// Whether the fleet took note to follow the silos. Presence is published
-/// only after that, or nobody would hear of the first silos of a cluster.
-async fn watched(client: Client<Cloud>) -> bool {
-    match client.request(&GrainId::<FleetApi>::new(()), Watch).await {
-        Ok(awaiting) => awaiting.reply().await.is_ok(),
-        Err(_undelivered) => false,
-    }
 }
