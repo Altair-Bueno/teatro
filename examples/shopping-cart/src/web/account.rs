@@ -51,9 +51,9 @@ fn username(typed: &str) -> Option<String> {
 /// Run `work` on a thread that may block, as hashing takes long on purpose.
 /// Hashing and verifying both go through here.
 //
-// This is tokio's `spawn_blocking`, with no limit of its own on how much runs
-// at once: the silo's `blocking` belongs to the context of a grain, which a
-// web handler does not have.
+// This is tokio's `spawn_blocking`, which bounds only how many threads run
+// such work, 512 by default. The silo's `blocking`, which a `Client` has too,
+// would take a limit of its own, but this silo hosts no pool for it.
 async fn hashing<T: Send + 'static>(
     work: impl FnOnce(&Argon2<'_>) -> password_hash::Result<T> + Send + 'static,
 ) -> Result<T, Box<dyn Error + Send + Sync>> {
