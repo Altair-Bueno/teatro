@@ -145,6 +145,12 @@
 //!     AttributesApi<Plant> => attributes,
 //!     SessionsApi<TokioChannels, Plant> => sessions,
 //! });
+//! teatro_silo::tasks!(Edge {
+//!     virtual Counter,
+//!     pinned CertificateAuthenticator<Plant>,
+//!     pinned RulePolicy<Plant>,
+//!     pinned AttributeTable<Plant>,
+//! });
 //!
 //! fn policy() -> RulePolicy<Plant> {
 //!     let anybody = Rule {

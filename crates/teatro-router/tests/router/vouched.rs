@@ -177,8 +177,8 @@ fn watched() -> (Started, mpsc::UnboundedReceiver<Context>) {
     let (told, contexts) = mpsc::unbounded_channel();
     let border = start(RouterConfig::default(), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), Fronted),
-            shared::pin_all(boot, HostConfig::default(), Watching(told)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Fronted),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Watching(told)),
         )
     });
     (border, contexts)
@@ -358,6 +358,11 @@ teatro_silo::routes!(Noting {
     AuthorizeApi<Plant> => authorize,
     SessionsApi<TokioChannels, Plant> => sessions,
 });
+teatro_silo::tasks!(Noting {
+    pinned Counters,
+    pinned Fronted,
+    pinned ByNames,
+});
 
 #[tokio::test(start_paused = true)]
 async fn a_policy_reads_the_names_of_a_call_a_send_and_a_published_topic() {
@@ -441,8 +446,8 @@ async fn a_policy_reads_the_names_of_a_call_a_send_and_a_published_topic() {
 fn exported_to(permit: PermitExported<Plant>) -> Started {
     start(RouterConfig::default(), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), permit),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), permit),
         )
     })
 }

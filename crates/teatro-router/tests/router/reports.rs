@@ -27,7 +27,6 @@ use teatro_silo::Channels;
 use teatro_silo::DrainConfig;
 use teatro_silo::HostConfig;
 use teatro_silo::Silo as _;
-use teatro_silo::shared;
 use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -121,8 +120,8 @@ impl Cramped {
         let hosted = HostConfig::builder().mailbox(Capacity::ONE).build();
         let (border, waits) = start_still(router, hosted, |boot| {
             (
-                shared::pin_all(boot, HostConfig::default(), Known(asked)),
-                shared::pin_all(boot, HostConfig::default(), Permitting(decide)),
+                teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Known(asked)),
+                teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Permitting(decide)),
             )
         });
         let cramped = Self {

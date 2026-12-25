@@ -190,9 +190,11 @@ impl Drive for Tokio {
 }
 
 macro_rules! scenarios {
-    ($name:ident, $flavour:ident, $binding:ty, $request:ident) => {
+    ($name:ident, $flavour:ident, $binding:ty, $request:ident $(, $tasks:item)?) => {
         mod $name {
             use super::*;
+
+            $($tasks)?
 
             struct Node {
                 binding: $binding,
@@ -404,4 +406,15 @@ macro_rules! scenarios {
 }
 
 scenarios!(on_one_thread, local, TokioLocal, request_local);
-scenarios!(on_any_thread, shared, Tokio, request);
+scenarios!(
+    on_any_thread,
+    shared,
+    Tokio,
+    request,
+    teatro_silo::tasks!(Node {
+        pinned Beyond<Domain>,
+        pinned Alone<Vec<u8>, Peer>,
+        pinned RouteTable<Peer>,
+        pinned Mute,
+    });
+);

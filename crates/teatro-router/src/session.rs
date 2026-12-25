@@ -942,7 +942,7 @@ where
             join_all(drained).await;
         }
     });
-    shared::pin(boot, hosted, shards)
+    shared::pin_by(boot, hosted, shards, |job| Box::pin(job.run()))
 }
 
 /// Have the sessions of `who` at the border `B` of the silo `silo`

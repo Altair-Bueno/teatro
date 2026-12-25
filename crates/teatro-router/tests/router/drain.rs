@@ -18,7 +18,6 @@ use teatro_router::front::Refusal;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::HostConfig;
-use teatro_silo::shared;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -52,8 +51,8 @@ fn asking() -> Asking {
     let (decide, may) = mpsc::unbounded_channel();
     let border = start(RouterConfig::default(), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), Known(asked)),
-            shared::pin_all(boot, HostConfig::default(), Permitting(decide)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Known(asked)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Permitting(decide)),
         )
     });
     Asking { border, who, may }

@@ -135,6 +135,12 @@
 //!     AttributesApi<Plant> => attributes,
 //!     SessionsApi<TokioChannels, Plant> => sessions,
 //! });
+//! teatro_silo::tasks!(Edge {
+//!     virtual Counter,
+//!     pinned TokenAuthenticator<Plant>,
+//!     pinned GrantsFromSubject<Plant>,
+//!     pinned AttributeTable<Plant>,
+//! });
 //!
 //! fn authenticator(
 //!     secret: &[u8],

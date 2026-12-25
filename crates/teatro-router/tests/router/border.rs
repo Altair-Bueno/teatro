@@ -26,7 +26,6 @@ use teatro_silo::Channels;
 use teatro_silo::FrameSize;
 use teatro_silo::HostConfig;
 use teatro_silo::SiloConfig;
-use teatro_silo::shared;
 use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -65,8 +64,12 @@ use crate::silo::until_seen;
 pub(crate) fn border(router: RouterConfig) -> Started {
     start(router, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(
+                boot,
+                HostConfig::default(),
+                GrantsFromSubject::new()
+            ),
         )
     })
 }
@@ -76,8 +79,12 @@ pub(crate) fn steered(router: RouterConfig) -> (Started, mpsc::UnboundedReceiver
     let (asked, questions) = mpsc::unbounded_channel();
     let border = start(router, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), Steered(asked)),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Steered(asked)),
+            teatro_router_fixtures::pin_plug!(
+                boot,
+                HostConfig::default(),
+                GrantsFromSubject::new()
+            ),
         )
     });
     (border, questions)
@@ -196,8 +203,8 @@ async fn attempts_are_refused_though_every_message_is_permitted() {
     let (asked, _questions) = mpsc::unbounded_channel();
     let mut border = start(RouterConfig::default(), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), Permitting(asked)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Permitting(asked)),
         )
     });
     assert_eq!(
@@ -538,8 +545,8 @@ fn every(router: RouterConfig) -> (Started, mpsc::UnboundedReceiver<Question>) {
     let (asked, questions) = mpsc::unbounded_channel();
     let border = start(router, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), Every(asked)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Every(asked)),
         )
     });
     (border, questions)
@@ -642,8 +649,12 @@ async fn a_challenge_reaches_the_peer_with_and_without_a_key() {
     for keyed in [false, true] {
         let mut border = start(RouterConfig::default(), |boot| {
             (
-                shared::pin_all(boot, HostConfig::default(), table()),
-                shared::pin_all(boot, HostConfig::default(), Challenging { keyed }),
+                teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+                teatro_router_fixtures::pin_plug!(
+                    boot,
+                    HostConfig::default(),
+                    Challenging { keyed }
+                ),
             )
         });
         assert_eq!(
@@ -885,8 +896,12 @@ async fn a_session_kept_for_its_old_credentials_still_owes_once_closed() {
 pub(crate) fn breaking(router: RouterConfig, breaks: Breaks) -> Started {
     start_breaking(router, breaks, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(
+                boot,
+                HostConfig::default(),
+                GrantsFromSubject::new()
+            ),
         )
     })
 }
@@ -968,8 +983,12 @@ async fn a_call_the_border_silo_cannot_take_is_told_apart_from_no_reply() {
         .build();
     let mut border = start_with(RouterConfig::default(), hosted, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(
+                boot,
+                HostConfig::default(),
+                GrantsFromSubject::new()
+            ),
         )
     });
     let held = border.post("a", Some("alice"), call(7, &Hold)).await;
@@ -996,8 +1015,8 @@ async fn an_authoriser_that_never_answers_denies() {
         .build();
     let mut border = start(config, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), Mute),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Mute),
         )
     });
     assert_eq!(
@@ -1101,8 +1120,8 @@ async fn a_session_waiting_for_a_decision_is_not_idle() {
         .build();
     let border = start(config, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), Mute),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Mute),
         )
     });
     let held = border.post("a", Some("alice"), call(7, &Get)).await;
@@ -1320,8 +1339,8 @@ async fn a_session_that_closes_ends_the_decision_it_asks() {
     let (asked, mut questions) = mpsc::unbounded_channel();
     let border = start(crowded(1), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), Permitting(asked)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Permitting(asked)),
         )
     });
     let idle = tasks();
@@ -1343,8 +1362,8 @@ async fn a_session_that_closes_ends_the_decision_about_a_message() {
     let (asked, mut questions) = mpsc::unbounded_channel();
     let border = start(RouterConfig::default(), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), PerKey(asked)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), PerKey(asked)),
         )
     });
     let idle = tasks();
@@ -1364,8 +1383,12 @@ async fn a_session_that_closes_ends_its_refresh() {
     let (asked, mut questions) = mpsc::unbounded_channel();
     let border = start(crowded(1), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), Known(asked)),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Known(asked)),
+            teatro_router_fixtures::pin_plug!(
+                boot,
+                HostConfig::default(),
+                GrantsFromSubject::new()
+            ),
         )
     });
     let idle = tasks();
@@ -1389,8 +1412,8 @@ async fn a_refresh_ends_the_decisions_it_asks_again() {
     let (asked, mut questions) = mpsc::unbounded_channel();
     let border = start(crowded(1), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), Permitting(asked)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), table()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Permitting(asked)),
         )
     });
     let idle = tasks();

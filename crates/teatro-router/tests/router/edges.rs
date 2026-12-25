@@ -953,6 +953,17 @@ teatro_silo::routes!(Cloud {
     SessionsApi<TokioChannels, Plant> => sessions,
     RoutesApi<Peer> => table,
 });
+teatro_silo::tasks!(Cloud {
+    virtual Twin,
+    virtual Listening,
+    pinned TonicLink,
+    pinned Beyond<Alone<Bytes, Peer>>,
+    pinned Depots,
+    pinned CertificateAuthenticator<Plant>,
+    pinned AttributeTable<Plant>,
+    pinned RulePolicy<Plant>,
+    pinned RouteTable<Peer>,
+});
 
 /// Whether a cloud activates devices that no route names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

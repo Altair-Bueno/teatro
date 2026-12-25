@@ -142,6 +142,11 @@ teatro_silo::routes!(Two {
     SessionsApi<TokioChannels, A> => sessions_a,
     SessionsApi<TokioChannels, B> => sessions_b,
 });
+teatro_silo::tasks!(Two {
+    pinned Counters,
+    pinned AttributeTable<A>,
+    pinned AttributeTable<B>,
+});
 
 /// An authentication plug that takes whoever asks for this subject.
 #[derive(Dispatch)]
@@ -172,8 +177,8 @@ type Plugs<K> = (Host<AuthenticateApi<K>, Two>, Host<AuthorizeApi<K>, Two>);
 fn says<K: 'static>(boot: &mut Boot<Two>, subject: Subject) -> Plugs<K> {
     let config = HostConfig::default;
     (
-        shared::pin_all(boot, config(), Says(subject, PhantomData)),
-        shared::pin_all(boot, config(), GrantsFromSubject::new()),
+        teatro_router_fixtures::pin_plug!(boot, config(), Says(subject, PhantomData)),
+        teatro_router_fixtures::pin_plug!(boot, config(), GrantsFromSubject::new()),
     )
 }
 
@@ -185,8 +190,8 @@ where
     let config = HostConfig::default;
     let policy = RulePolicyConfig::builder().rules(rules).build();
     (
-        shared::pin_all(boot, config(), CertificateAuthenticator::default()),
-        shared::pin_all(boot, config(), RulePolicy::new(policy)),
+        teatro_router_fixtures::pin_plug!(boot, config(), CertificateAuthenticator::default()),
+        teatro_router_fixtures::pin_plug!(boot, config(), RulePolicy::new(policy)),
     )
 }
 

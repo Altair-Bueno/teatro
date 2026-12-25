@@ -96,6 +96,11 @@
 //!     AuthorizeApi<Plant> => authorize,
 //!     AttributesApi<Plant> => attributes,
 //! });
+//! teatro_silo::tasks!(Edge {
+//!     pinned CertificateAuthenticator<Plant>,
+//!     pinned RulePolicy<Plant>,
+//!     pinned AttributeTable<Plant>,
+//! });
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -56,7 +56,6 @@ use teatro_silo::Capacity;
 use teatro_silo::DrainConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::shared;
 use teatro_tonic::Listener;
 use teatro_tonic::OutsideConfig;
 use teatro_tonic::Peer;
@@ -70,7 +69,7 @@ const NOWHERE: &str = "https://outside.test:1";
 /// The authentication plug for the certificates that TLS verified.
 fn by_certificate(boot: &mut Boot<Edge>) -> Host<AuthenticateApi<Plant>, Edge> {
     let plug = CertificateAuthenticator::default();
-    shared::pin_all(boot, HostConfig::default(), plug)
+    teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), plug)
 }
 
 /// A border of the domain, served over gRPC.
@@ -211,12 +210,16 @@ async fn a_challenged_peer_hears_that_its_message_was_refused() {
     for keyed in [false, true] {
         let border = start(router, |boot| {
             (
-                shared::pin_all(
+                teatro_router_fixtures::pin_plug!(
                     boot,
                     HostConfig::default(),
-                    CertificateAuthenticator::default(),
+                    CertificateAuthenticator::default()
                 ),
-                shared::pin_all(boot, HostConfig::default(), Challenging { keyed }),
+                teatro_router_fixtures::pin_plug!(
+                    boot,
+                    HostConfig::default(),
+                    Challenging { keyed }
+                ),
             )
         });
         let mut gate = Gate::serving(Arc::new(authority()), router, border);

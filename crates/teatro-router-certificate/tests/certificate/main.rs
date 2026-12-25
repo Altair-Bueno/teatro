@@ -78,7 +78,7 @@ const ALTERNATIVE_NAMES: &[u64] = &[2, 5, 29, 17];
 /// The plug under test, with its default settings.
 fn by_certificate(boot: &mut Boot<Edge>) -> Host<AuthenticateApi<Plant>, Edge> {
     let plug = CertificateAuthenticator::default();
-    shared::pin_all(boot, HostConfig::default(), plug)
+    teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), plug)
 }
 
 fn border_with(router: RouterConfig, rules: Vec<Rule>) -> Started {
@@ -380,7 +380,7 @@ async fn the_hosted_authenticator_trusts_the_fronts_it_was_configured_with() {
         |boot| shared::pin_all(boot, HostConfig::default(), known()),
         |boot| {
             (
-                shared::pin_all(boot, HostConfig::default(), behind_a_proxy()),
+                teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), behind_a_proxy()),
                 shared::pin_all(boot, HostConfig::default(), policy),
             )
         },
@@ -588,7 +588,7 @@ async fn nobody_gets_in_while_the_table_does_not_answer() {
     let mut border = border_knowing(
         RouterConfig::default(),
         vec![everyone],
-        |boot| shared::pin_all(boot, HostConfig::default(), Silent),
+        |boot| teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Silent),
         by_certificate,
     );
     assert_eq!(

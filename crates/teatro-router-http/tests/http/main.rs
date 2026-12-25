@@ -49,7 +49,6 @@ use teatro_router_token::TokenKey;
 use teatro_silo::Capacity;
 use teatro_silo::DrainConfig;
 use teatro_silo::HostConfig;
-use teatro_silo::shared;
 use tower::ServiceExt as _;
 
 const SECRET: &[u8] = b"a key only the issuer and the border know";
@@ -90,8 +89,16 @@ fn border(router: RouterConfig) -> (Started, Router) {
 fn border_with(router: RouterConfig, hosted: HostConfig) -> (Started, Router) {
     let started = start_with(router, hosted, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), authenticator(Duration::ZERO)),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
+            teatro_router_fixtures::pin_plug!(
+                boot,
+                HostConfig::default(),
+                authenticator(Duration::ZERO)
+            ),
+            teatro_router_fixtures::pin_plug!(
+                boot,
+                HostConfig::default(),
+                GrantsFromSubject::new()
+            ),
         )
     });
     let http = front::<Plant, _>(
@@ -222,8 +229,16 @@ async fn a_challenged_request_asks_for_a_stronger_authentication() {
     for keyed in [false, true] {
         let started = start_with(router, HostConfig::default(), |boot| {
             (
-                shared::pin_all(boot, HostConfig::default(), authenticator(Duration::ZERO)),
-                shared::pin_all(boot, HostConfig::default(), Challenging { keyed }),
+                teatro_router_fixtures::pin_plug!(
+                    boot,
+                    HostConfig::default(),
+                    authenticator(Duration::ZERO)
+                ),
+                teatro_router_fixtures::pin_plug!(
+                    boot,
+                    HostConfig::default(),
+                    Challenging { keyed }
+                ),
             )
         });
         let http = front::<Plant, _>(

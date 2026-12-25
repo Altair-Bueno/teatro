@@ -326,6 +326,11 @@ teatro_silo::routes!(Far {
     CounterApi => counters,
     AskerApi => askers,
 });
+teatro_silo::tasks!(Far {
+    pinned TonicLink,
+    pinned Borders,
+    pinned Asker,
+});
 
 /// A started silo outside.
 pub struct Outsider {

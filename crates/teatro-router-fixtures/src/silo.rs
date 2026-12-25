@@ -39,6 +39,7 @@ use teatro_router::authenticate::Credentials;
 use teatro_router::authorize::AttributeTable;
 use teatro_router::authorize::AttributesApi;
 use teatro_router::authorize::AuthorizeApi;
+use teatro_router::authorize::RulePolicy;
 use teatro_router::border::Exports;
 use teatro_router::border::RouterConfig;
 use teatro_router::border::SessionsApi;
@@ -360,6 +361,24 @@ route!(
     AttributesApi<Plant> => attributes,
     SessionsApi<TokioChannels, Plant> => sessions,
 );
+
+teatro_silo::tasks!(Edge {
+    pinned Counters,
+    pinned AttributeTable<Plant>,
+    pinned RulePolicy<Plant>,
+});
+
+/// [`shared::pin_all`] for a plug that [`Edge`] does not list, such as one of a
+/// test program. A macro, as the compiler sees that the plug's task is `Send`
+/// only where the plug is named.
+#[macro_export]
+macro_rules! pin_plug {
+    ($boot:expr, $config:expr, $plug:expr $(,)?) => {
+        ::teatro_silo::shared::pin_all_by($boot, $config, $plug, |job| {
+            ::std::boxed::Box::pin(job.run())
+        })
+    };
+}
 
 /// What a codec that panics does so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

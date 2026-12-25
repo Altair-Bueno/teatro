@@ -195,6 +195,14 @@ teatro_silo::routes!(Node {
     AuthorizeApi<Plant> => authorize,
     SessionsApi<TokioChannels, Plant> => sessions,
 });
+teatro_silo::tasks!(Node {
+    virtual Tally,
+    pinned KitClaims,
+    pinned KitLink<Tokio>,
+    pinned KitDirectory,
+    pinned Anyone,
+    pinned GrantsFromSubject<Plant>,
+});
 
 type Frames = KitFrames<Tokio>;
 type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;

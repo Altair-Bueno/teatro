@@ -82,6 +82,11 @@
 //! #     AuthorizeApi<Home> => authorize,
 //! #     SessionsApi<TokioChannels, Home> => sessions,
 //! # });
+//! # teatro_silo::tasks!(Node {
+//! #     stateless Thermometer,
+//! #     pinned TokenAuthenticator<Home>,
+//! #     pinned GrantsFromSubject<Home>,
+//! # });
 //!
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() {

@@ -22,7 +22,6 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::DrainConfig;
 use teatro_silo::HostConfig;
-use teatro_silo::shared;
 use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -476,8 +475,8 @@ fn deciding() -> (Peers, mpsc::UnboundedReceiver<oneshot::Sender<Decision>>) {
     };
     let border = start(config, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), Steered(asked)),
-            shared::pin_all(boot, HostConfig::default(), Permitting(decide)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Steered(asked)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Permitting(decide)),
         )
     });
     (Peers { border, questions }, decisions)
@@ -634,8 +633,8 @@ async fn a_frame_decided_alone_authenticates_again() {
     let (decide, mut decisions) = mpsc::unbounded_channel();
     let border = start(router(), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), Steered(asked)),
-            shared::pin_all(boot, HostConfig::default(), PerKey(decide)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Steered(asked)),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), PerKey(decide)),
         )
     });
     let mut peers = Peers { border, questions };
@@ -708,8 +707,12 @@ async fn a_session_that_closes_ends_its_authentication() {
 async fn a_frame_posted_right_after_the_word_is_held() {
     let border = start(router(), |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), crate::plugs::table()),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
+            teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), crate::plugs::table()),
+            teatro_router_fixtures::pin_plug!(
+                boot,
+                HostConfig::default(),
+                GrantsFromSubject::new()
+            ),
         )
     });
     let served = border.submit("s", Some("alice"), get()).await;

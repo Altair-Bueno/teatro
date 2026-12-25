@@ -28,7 +28,6 @@ use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::HostConfig;
 use teatro_silo::SendTask;
-use teatro_silo::shared;
 use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -89,8 +88,8 @@ impl Bus {
         let (check, checks) = mpsc::unbounded_channel();
         let border = start(router, |boot| {
             (
-                shared::pin_all(boot, HostConfig::default(), Steered(ask)),
-                shared::pin_all(boot, HostConfig::default(), Polkit(check)),
+                teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Steered(ask)),
+                teatro_router_fixtures::pin_plug!(boot, HostConfig::default(), Polkit(check)),
             )
         });
         Self {
