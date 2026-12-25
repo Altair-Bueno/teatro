@@ -1,0 +1,116 @@
+# The crates share one version, one changelog, one tag and one GitHub release.
+# The last three hang on `teatro`, which every release of the others goes with.
+
+[workspace]
+changelog_path = "./CHANGELOG.md"
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
+# .github/workflows/release-plz.yml knows the release pull request by this.
+pr_name = "chore: release v{{ version }}"
+
+[[package]]
+name = "teatro"
+version_group = "teatro"
+changelog_update = true
+changelog_include = [
+  "teatro-conformance",
+  "teatro-core",
+  "teatro-embassy",
+  "teatro-etcd",
+  "teatro-macros",
+  "teatro-nats",
+  "teatro-postcard",
+  "teatro-router",
+  "teatro-router-certificate",
+  "teatro-router-http",
+  "teatro-router-token",
+  "teatro-router-tonic",
+  "teatro-serde",
+  "teatro-silo",
+  "teatro-system",
+  "teatro-test",
+  "teatro-tokio",
+  "teatro-tonic",
+  "teatro-turso",
+]
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_release_name = "v{{ version }}"
+
+[[package]]
+name = "teatro-conformance"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-core"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-embassy"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-etcd"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-macros"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-nats"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-postcard"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-router"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-router-certificate"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-router-http"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-router-token"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-router-tonic"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-serde"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-silo"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-system"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-test"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-tokio"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-tonic"
+version_group = "teatro"
+
+[[package]]
+name = "teatro-turso"
+version_group = "teatro"
