@@ -97,7 +97,8 @@
 //! the process; after any other, see [what it reports](#what-a-drain-reports).
 //!
 //! Without a [window](DrainConfig::window) a drain waits for every activation
-//! to end. If something stops the process after a while, as systemd and
+//! to end, but only for a while for those that [outcomes](#outcomes-of-calls)
+//! started. If something stops the process after a while, as systemd and
 //! Kubernetes do, give a window longer than your slowest turn and shorter than
 //! that.
 //!
@@ -106,7 +107,7 @@
 //! | Setting | Default | What it bounds |
 //! |---|---|---|
 //! | [`window`](DrainConfig::window) | none | a whole drain |
-//! | [`response_timeout`](crate::silo::SiloConfig::response_timeout) | 30 s | waits within a drain, such as for replies, and, without a window, how long [outcomes](#outcomes-of-calls) may go on starting calls |
+//! | [`response_timeout`](crate::silo::SiloConfig::response_timeout) | 30 s | waits within a drain, such as for replies, and, without a window, how long a drain goes on for the grains that [outcomes](#outcomes-of-calls) started |
 //! | [`lease`](crate::cluster::ClusterConfig::lease) | 30 s | how long the silo's claims hold without renewal |
 //! | [`renew_every`](crate::cluster::ClusterConfig::renew_every) | 10 s | the time between renewals; claims outlast the lease by it |
 //! | [`fence_margin`](crate::cluster::ClusterConfig::fence_margin) | 2 s | how long before its claims lapse a fenced silo stops serving |
@@ -142,7 +143,10 @@
 //! in a store that outlives it.
 //!
 //! You may drain again, which waits anew. Dropping a drain's future undoes
-//! nothing. Of several drains at once, the window of one ends only its wait.
+//! nothing. Of several drains at once, the window of one ends only its wait. On
+//! a silo without a network it may also cut the others short: once it passed
+//! while activations still ran, [outcomes](#outcomes-of-calls) start no grain
+//! until the silo drains again.
 //!
 //! ## Outcomes of calls
 //!
@@ -150,14 +154,19 @@
 //! [`CallInto`](teatro::messaging::CallInto) starts its grain again when the
 //! grain retired for the drain or was not active. The drain has it retire once
 //! more, and waits for the calls it made and for their outcomes, until an
-//! outcome starts no grain. When outcomes keep starting calls, that ends with
-//! the window, or without one a
+//! outcome starts no grain. That ends with the window, or without one a
 //! [`response_timeout`](crate::silo::SiloConfig::response_timeout) after the
-//! drain waited for all else, and the drain is [cut short](#cut-short). Once a
-//! drain gave up waiting for activations, and until the silo drains again,
-//! outcomes start nothing: [`Silo::undelivered`] hears of them. A woken grain
-//! cannot call a virtual grain of the silo that is not active: it hears so as
-//! the outcome of that call.
+//! drain waited for all else. If outcomes still start calls by then, or a woken
+//! grain is still in a turn or waits for an outcome, the drain is
+//! [cut short](#cut-short). Once a drain gave up waiting for activations, and
+//! until the silo drains again, outcomes start nothing: [`Silo::undelivered`]
+//! hears of them. So it does of outcomes that a grain had queued when its store
+//! refused a turn.
+//!
+//! A woken grain cannot reach a virtual grain of the silo that is not active,
+//! nor start or stop a reminder. The turn that tries hears so at once: a send
+//! or a `call_into` returns [`Undelivered`](teatro::messaging::Undelivered),
+//! and no outcome follows.
 //!
 //! In a cluster, outcomes go to the grain's next silo. Where no other silo
 //! hosts the grain, they are given up, and the drain is cut short.
