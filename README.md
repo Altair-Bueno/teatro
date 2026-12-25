@@ -12,19 +12,18 @@ You write a **grain**: state behind a key that handles one message at a time. Ca
 
 ## Hello, world
 
-teatro is not published yet, so use it from git. It needs Rust 1.100 or later.
+It needs Rust 1.100 or later.
 
 ```toml
 [dependencies]
-teatro = { git = "https://github.com/Altair-Bueno/teatro" }
-teatro-silo = { git = "https://github.com/Altair-Bueno/teatro" }
-teatro-tokio = { git = "https://github.com/Altair-Bueno/teatro" }
+teatro = "0.1"
+teatro-silo = "0.1"
+teatro-tokio = "0.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
 use core::error::Error;
-use core::future::{Future, ready};
 
 use teatro::Dispatch;
 use teatro::grain::{Activation, Grain, Handle, Query, Virtual};
@@ -64,18 +63,18 @@ where
     C: Activation<Interface = HelloApi>,
 {
     // `&mut self` needs no lock: a grain runs one such turn at a time.
-    fn handle(&mut self, _: Greet, cx: &mut C) -> impl Future<Output = Result<String, NoReply>> {
+    async fn handle(&mut self, _: Greet, cx: &mut C) -> Result<String, NoReply> {
         self.greetings += 1;
         let name = cx.id().key();
         let number = self.greetings;
-        ready(Ok(format!("Hello, {name}! This is greeting #{number}.")))
+        Ok(format!("Hello, {name}! This is greeting #{number}."))
     }
 }
 
 // Turns that only read take `&self`.
 impl<C> Query<Greetings, C> for Hello {
-    fn query(&self, _: Greetings, _: &mut C) -> impl Future<Output = Result<u64, NoReply>> {
-        ready(Ok(self.greetings))
+    async fn query(&self, _: Greetings, _: &mut C) -> Result<u64, NoReply> {
+        Ok(self.greetings)
     }
 }
 
