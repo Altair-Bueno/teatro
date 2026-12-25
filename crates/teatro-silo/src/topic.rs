@@ -8,25 +8,10 @@
 //! # Host a topic
 //!
 //! In [`silo!`](crate::silo!), a topic is one field, filled with a
-//! [`part::Topic`](crate::part::Topic):
-//!
-//! ```ignore
-//! news: topic News to [ReaderApi with Heard] in MemoryStores,
-//! ```
-//!
-//! It stands for what follows, which you write for a silo of your own.
-//!
-//! [`shared::topic`] or
-//! [`local::topic`] hosts a topic, with one call of
-//! [`subscriber`](TopicBuilder::subscriber) for each type of grain that
-//! subscribes to it. In [`routes!`](crate::routes), `topic` routes what
-//! [`TopicHosts`] holds, and each type of subscriber takes a `stored` route of
-//! its own. The silo also hosts a [spawner](teatro::system::spawn::SpawnApi).
-//!
-//! [`subscriber`](TopicBuilder::subscriber) takes a topic only if its key is
+//! [`part::Topic`](crate::part::Topic). It takes a topic only if its key is
 //! [`Hash`](core::hash::Hash), its item is [`Clone`] and the silo's codec
-//! encodes both. With [`shared::topic`], what the topic and the silo hold must
-//! also be `Send` and `Sync`.
+//! encodes both. On a silo of several threads, what the topic and the silo hold
+//! must also be `Send` and `Sync`.
 //!
 //! ```
 //! # use teatro::Dispatch;
@@ -34,17 +19,11 @@
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! use teatro::grain::Activation as _;
-//! use teatro::system::spawn::SpawnApi;
 //! use teatro::system::topic::{Delivery, Subscriptions, Publish, Topic, TopicApi};
-//! use teatro::system::topic::SubscribersApi;
-//! use teatro_silo::binding::LocalTask;
-//! use teatro_silo::cluster::Standalone;
-//! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
-//! use teatro_silo::lifecycle::Boot;
-//! use teatro_silo::local;
-//! use teatro_silo::silo::{Client, Cx, Silo, SiloConfig};
+//! use teatro_silo::lifecycle::{NotStarted, Running};
+//! use teatro_silo::part::{SiloOf, Stored};
+//! use teatro_silo::silo::{Client, Cx};
 //! use teatro_silo::store::MemoryStores;
-//! use teatro_silo::topic::{Subscribers, TopicConfig, TopicHosts};
 //! use teatro_tokio::TokioLocal;
 //!
 //! /// Numbers said on streams keyed by number.
@@ -81,7 +60,7 @@
 //!     type Context = u32;
 //! }
 //!
-//! type ListenerCx = Cx<Node, ListenerApi>;
+//! type ListenerCx = Cx<SiloOf<Node>, ListenerApi>;
 //!
 //! #[derive(Clone, Default, Dispatch)]
 //! struct Listener {
@@ -111,56 +90,32 @@
 //!     }
 //! }
 //!
-//! struct Node {
-//!     binding: TokioLocal,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<LocalTask>, Self>,
-//!     listeners: Stored<Listener, Self>,
-//!     chatter: TopicHosts<Chatter, Self>,
-//!     listening: Stored<Subscribers<Chatter, ListenerApi, Heard>, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = TokioLocal;
-//!     type Flavor = teatro_silo::binding::Local;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &TokioLocal {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     struct Node on TokioLocal {
+//!         listeners: stored ListenerApi => Listener in MemoryStores,
+//!         chatter: topic Chatter to [ListenerApi with Heard] in MemoryStores,
 //!     }
 //! }
 //!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<LocalTask> => spawner,
-//!     stored ListenerApi = Listener => listeners,
-//!     topic Chatter => chatter,
-//!     stored SubscribersApi<Chatter, ListenerApi, Heard>
-//!         = Subscribers<Chatter, ListenerApi, Heard> => listening,
-//! });
-//!
-//! fn node(boot: &mut Boot<Node>, binding: TokioLocal) -> Node {
-//!     let (chatter, listening) = local::topic(boot, TopicConfig::default(), MemoryStores)
-//!         .subscriber::<ListenerApi, Heard>(StoredConfig::default())
-//!         .finish();
-//!     Node {
-//!         binding,
-//!         config: SiloConfig::default(),
-//!         spawner: local::spawner(boot, HostConfig::default()),
-//!         listeners: local::host_stored(boot, StoredConfig::default(), MemoryStores),
-//!         chatter,
-//!         listening,
-//!     }
+//! fn start(binding: TokioLocal) -> Result<Running<SiloOf<Node>>, NotStarted> {
+//!     let node = Node {
+//!         listeners: Stored::new(MemoryStores),
+//!         chatter: teatro_silo::part::Topic::new(MemoryStores),
+//!     };
+//!     node.start(binding)
 //! }
 //!
-//! async fn publish(node: &'static Node) {
-//!     let client = Client::new(node);
+//! async fn publish(client: Client<SiloOf<Node>>) {
 //!     let _ = client.grain::<TopicApi<Chatter>>(1_u32).request(Publish(7)).await;
 //! }
 //! ```
+//!
+//! A silo [written by hand](crate::part#on-a-silo-written-by-hand) hosts a
+//! topic with [`shared::topic`] or [`local::topic`], with one call of
+//! [`subscriber`](TopicBuilder::subscriber) for each type of grain that
+//! subscribes to it. In [`routes!`](crate::routes), `topic` routes what
+//! [`TopicHosts`] holds, and each type of subscriber takes a `stored` route of
+//! its own. It also hosts a [spawner](teatro::system::spawn::SpawnApi).
 //!
 //! # What happens to an item
 //!

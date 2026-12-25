@@ -11,16 +11,11 @@
 //! # use teatro::grain::{Grain, Handle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
-//! # use teatro::system::spawn::SpawnApi;
-//! # use teatro_silo::binding::LocalTask;
-//! # use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
-//! # use teatro_silo::silo::{Silo, SiloConfig};
+//! # use teatro_silo::part::Stored;
 //! # use teatro_silo::store::MemoryStores;
-//! # use teatro_silo::{Standalone, local};
 //! # use teatro_tokio::TokioLocal;
 //! use core::time::Duration;
-//! use teatro_silo::lifecycle::{Boot, DrainConfig};
-//! use teatro_silo::silo::Client;
+//! use teatro_silo::lifecycle::DrainConfig;
 //! #
 //! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
 //! # pub trait LampApi {
@@ -36,35 +31,27 @@
 //! #         Ok(())
 //! #     }
 //! # }
-//! # struct Node {
-//! #     binding: TokioLocal,
-//! #     config: SiloConfig,
-//! #     spawner: Host<SpawnApi<LocalTask>, Self>,
-//! #     lamps: Stored<Lamp, Self>,
+//! # teatro_silo::silo! {
+//! #     struct Node on TokioLocal {
+//! #         lamps: stored LampApi => Lamp in MemoryStores,
+//! #     }
 //! # }
-//! # impl Silo for Node {
-//! #     type Binding = TokioLocal;
-//! #     type Flavor = teatro_silo::binding::Local;
-//! #     type Cluster = Standalone;
-//! #     fn binding(&self) -> &TokioLocal { &self.binding }
-//! #     fn config(&self) -> &SiloConfig { &self.config }
-//! # }
-//! # teatro_silo::routes!(Node {
-//! #     SpawnApi<LocalTask> => spawner,
-//! #     stored LampApi = Lamp => lamps,
-//! # });
 //!
 //! async fn serve(
-//!     boot: Boot<Node>,
-//!     node: &'static Node,
+//!     node: Node,
+//!     binding: TokioLocal,
 //!     stop: impl Future<Output = ()>,
 //! ) -> Result<(), Box<dyn core::error::Error>> {
-//!     let running = boot.start(node)?;
-//!     Client::new(node).grain::<LampApi>(1_u8).switch(true).await?;
+//!     let running = node.start(binding)?;
+//!     let switched = running.client().grain::<LampApi>(1_u8).switch(true).await;
+//!     if switched.is_ok() {
+//!         stop.await;
+//!     }
 //!
-//!     stop.await;
+//!     // A silo that started is drained, also after an error.
 //!     let window = Some(Duration::from_secs(20));
 //!     let drained = running.drain(DrainConfig { window }).await;
+//!     switched?;
 //!     if !drained.is_clean() {
 //!         eprintln!("not safe to stop yet: {drained:?}");
 //!         // Drain again, or keep the process up.
@@ -78,14 +65,8 @@
 //! #         .build()?;
 //! #     runtime.block_on(async {
 //! #         let binding = TokioLocal::current()?;
-//! #         let mut boot = Boot::new();
-//! #         let node: &'static Node = Box::leak(Box::new(Node {
-//! #             spawner: local::spawner(&mut boot, HostConfig::default()),
-//! #             lamps: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-//! #             config: SiloConfig::default(),
-//! #             binding: binding.clone(),
-//! #         }));
-//! #         binding.run_until(serve(boot, node, core::future::ready(()))).await
+//! #         let node = Node { lamps: Stored::new(MemoryStores) };
+//! #         binding.run_until(serve(node, binding.clone(), core::future::ready(()))).await
 //! #     })
 //! # }
 //! ```

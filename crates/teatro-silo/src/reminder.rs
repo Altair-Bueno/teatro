@@ -10,20 +10,6 @@
 //! interface with reminders, filled with a [`part::Clock`](crate::part::Clock)
 //! and a [`part::Reminders`](crate::part::Reminders):
 //!
-//! ```ignore
-//! clock: clock,
-//! alarms: reminders LampApi in MemoryStores,
-//! ```
-//!
-//! They stand for what follows, which you write for a silo of your own.
-//!
-//! A silo hosts its [clock](crate::clock), or [one of your
-//! own](crate::clock#a-clock-of-your-own) that its drains ask through
-//! [`drain_clock`](crate::local::drain_clock), and for each grain interface
-//! with reminders the hosts that [`local::host_reminders`](crate::local::host_reminders)
-//! or [`shared::host_reminders`](crate::shared::host_reminders) returns.
-//! [`routes!`](crate::routes) takes one line for each.
-//!
 //! ```
 //! use core::time::Duration;
 //!
@@ -31,27 +17,11 @@
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::reminder::{SetReminder, ReminderName, Schedule, SetReminderApi};
-//! use teatro::system::spawn::SpawnApi;
+//! use teatro::system::reminder::{SetReminder, ReminderName, Schedule};
 //! use teatro::{Interfaces, Dispatch};
-//! use teatro_silo::lifecycle::Boot;
-//! use teatro_silo::silo::Client;
-//! use teatro_silo::clock::ClockApi;
-//! use teatro_silo::clock::ClockConfig;
 //! use teatro_silo::lifecycle::DrainConfig;
-//! use teatro_silo::host::Host;
-//! use teatro_silo::host::HostConfig;
-//! use teatro_silo::binding::Local;
-//! use teatro_silo::binding::LocalTask;
+//! use teatro_silo::part::{Clock, Reminders, Stored};
 //! use teatro_silo::store::MemoryStores;
-//! use teatro_silo::reminder::ReminderHosts;
-//! use teatro_silo::reminder::RemindersConfig;
-//! use teatro_silo::silo::Silo;
-//! use teatro_silo::silo::SiloConfig;
-//! use teatro_silo::cluster::Standalone;
-//! use teatro_silo::host::Stored;
-//! use teatro_silo::host::StoredConfig;
-//! use teatro_silo::local;
 //! use teatro_tokio::TokioLocal;
 //!
 //! #[interface(
@@ -95,35 +65,13 @@
 //!     }
 //! }
 //!
-//! struct Node {
-//!     binding: TokioLocal,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<LocalTask>, Self>,
-//!     clock: Host<ClockApi<Local>, Self>,
-//!     reminders: ReminderHosts<PotApi, Self>,
-//!     pots: Stored<Pot, Self, <Pot as Interfaces>::Mailbox>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = TokioLocal;
-//!     type Flavor = teatro_silo::binding::Local;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &TokioLocal {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     pub struct Node on TokioLocal {
+//!         pots: stored PotApi as Pot in MemoryStores,
+//!         clock: clock,
+//!         alarms: reminders PotApi in MemoryStores,
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<LocalTask> => spawner,
-//!     ClockApi<Local> => clock,
-//!     SetReminderApi<PotApi, _> => reminders,
-//!     stored PotApi as Pot => pots,
-//! });
 //!
 //! fn main() -> Result<(), Box<dyn core::error::Error>> {
 //!     tokio::runtime::Builder::new_current_thread()
@@ -134,30 +82,36 @@
 //!
 //! async fn run() -> Result<(), Box<dyn core::error::Error>> {
 //!     let binding = TokioLocal::current()?;
-//!     let mut boot = Boot::new();
-//!     let node: &'static Node = Box::leak(Box::new(Node {
-//!         spawner: local::spawner(&mut boot, HostConfig::default()),
-//!         clock: local::clock(&mut boot, ClockConfig::default()),
-//!         reminders: local::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores),
-//!         pots: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-//!         config: SiloConfig::default(),
-//!         binding: binding.clone(),
-//!     }));
+//!     let node = Node {
+//!         pots: Stored::new(MemoryStores),
+//!         clock: Clock::default(),
+//!         alarms: Reminders::new(MemoryStores),
+//!     };
+//!     let running = node.start(binding.clone())?;
 //!     binding
 //!         .run_until(async {
-//!             let running = boot.start(node)?;
-//!             Client::new(node).grain::<PotApi>(1_u8).plant().await?;
+//!             let planted = running.client().grain::<PotApi>(1_u8).plant().await;
+//!             let drained = running.drain(DrainConfig::default()).await;
+//!             planted?;
 //!             // The reminder ends with the only silo, whose store it is in.
-//!             assert_eq!(running.drain(DrainConfig::default()).await.unwoken, 1);
+//!             assert_eq!(drained.unwoken, 1);
 //!             Ok(())
 //!         })
 //!         .await
 //! }
 //! ```
 //!
-//! `SetReminderApi<PotApi, _>` delivers whatever the silo's route of `PotApi`
-//! carries. Without the `_` only the requests of `PotApi` itself are delivered.
-//! A silo that never starts reminders can hold
+//! A silo [written by hand](crate::part#on-a-silo-written-by-hand) hosts its
+//! [clock](crate::clock), or [one of your
+//! own](crate::clock#a-clock-of-your-own) that its drains ask through
+//! [`drain_clock`](crate::local::drain_clock), and for each grain interface
+//! with reminders the hosts
+//! that [`local::host_reminders`](crate::local::host_reminders) or
+//! [`shared::host_reminders`](crate::shared::host_reminders) returns.
+//! [`routes!`](crate::routes) takes one line for each.
+//! `SetReminderApi<PotApi, _>` there delivers whatever the silo's route of
+//! `PotApi` carries. Without the `_` only the requests of `PotApi` itself are
+//! delivered. A silo that never starts reminders can hold
 //! [`ReminderHosts::nothing`](crate::reminder::ReminderHosts::nothing).
 //!
 //! # Choose a store

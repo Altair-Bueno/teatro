@@ -1,9 +1,10 @@
 //! Choose where a silo keeps the state of its grains.
 //!
 //! A virtual grain is loaded from a store and saved to it. You choose the store
-//! when you host the grain: the last argument of
-//! [`host_stored`](crate::shared::host_stored) is a source of stores, a type
-//! that implements [`Stores`].
+//! when you host the grain: what [`Stored::new`](crate::part::Stored::new)
+//! takes for a `stored` field, or [`host_stored`](crate::shared::host_stored)
+//! on a silo written by hand, is a source of stores, a type that implements
+//! [`Stores`].
 //!
 //! | Source                       | State lasts                       | Moves with the grain   |
 //! | ---------------------------- | --------------------------------- | ---------------------- |

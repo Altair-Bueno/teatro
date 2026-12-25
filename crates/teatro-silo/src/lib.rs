@@ -13,14 +13,10 @@
 //! use teatro::grain::{Grain, Handle, Query, Virtual};
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::spawn::SpawnApi;
 //! use teatro::{Dispatch, interface};
-//! use teatro_silo::binding::LocalTask;
-//! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
-//! use teatro_silo::lifecycle::{Boot, DrainConfig};
-//! use teatro_silo::silo::{Client, Silo, SiloConfig};
+//! use teatro_silo::lifecycle::DrainConfig;
+//! use teatro_silo::part::Stored;
 //! use teatro_silo::store::MemoryStores;
-//! use teatro_silo::{Standalone, local};
 //! use teatro_tokio::TokioLocal;
 //!
 //! #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
@@ -54,52 +50,30 @@
 //!     }
 //! }
 //!
-//! struct Node {
-//!     binding: TokioLocal,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<LocalTask>, Self>,
-//!     lamps: Stored<Lamp, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = TokioLocal;
-//!     type Flavor = teatro_silo::binding::Local;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &TokioLocal {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     pub struct Node on TokioLocal {
+//!         lamps: stored LampApi => Lamp in MemoryStores,
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<LocalTask> => spawner,
-//!     stored LampApi = Lamp => lamps,
-//! });
 //!
 //! async fn run() -> Result<(), Box<dyn core::error::Error>> {
 //!     let binding = TokioLocal::current()?;
-//!     let mut boot = Boot::new();
-//!     let node: &'static Node = Box::leak(Box::new(Node {
-//!         spawner: local::spawner(&mut boot, HostConfig::default()),
-//!         lamps: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-//!         config: SiloConfig::default(),
-//!         binding: binding.clone(),
-//!     }));
+//!     let node = Node { lamps: Stored::new(MemoryStores) };
+//!     let running = node.start(binding.clone())?;
 //!
 //!     binding
 //!         .run_until(async {
-//!             let running = boot.start(node)?;
-//!             let client = Client::new(node);
-//!             let mut lamp = client.grain::<LampApi>(1_u8);
+//!             let client = running.client();
+//!             let lit = async {
+//!                 let mut lamp = client.grain::<LampApi>(1_u8);
+//!                 lamp.switch(true).await?;
+//!                 lamp.lit().await
+//!             }
+//!             .await;
 //!
-//!             lamp.switch(true).await?;
-//!             assert!(lamp.lit().await?);
-//!
-//!             assert!(running.drain(DrainConfig::default()).await.is_clean());
+//!             let drained = running.drain(DrainConfig::default()).await;
+//!             assert!(lit?);
+//!             assert!(drained.is_clean());
 //!             Ok(())
 //!         })
 //!         .await
@@ -688,7 +662,10 @@ pub use teatro::system::Undeliverable;
 /// `Client<SiloOf<Node>>`. The silo stands alone unless it says
 /// [which cluster it is in](#a-cluster). What the macro does not write, such as
 /// a silo in a `static` cell, is for [a silo written by
-/// hand](part#on-a-silo-written-by-hand).
+/// hand](part#on-a-silo-written-by-hand). Grains that read the time, bounded
+/// by [`Clock`](teatro::time::Clock), need `impl Clock` for
+/// [`SiloOf<Node>`](part::SiloOf) from you: the macro writes none, and a
+/// `clock` field is the clock that reminders wait on, not this one.
 ///
 /// # Fields
 ///
@@ -736,8 +713,8 @@ pub use teatro::system::Undeliverable;
 ///   makes the task of its grain itself, `hosted Api => Grain by Part`. The
 ///   grains of this crate go there too, such as `hosted StoreApi<Lamp> =>
 ///   MemoryStore<Lamp> by Pinned<MemoryStore<Lamp>>`. In a `pinned` or `pool`
-///   field of a shared silo the compiler reports conflicting implementations of
-///   `MakesTask` for them (E0119).
+///   field the compiler reports conflicting implementations of `MakesTask` for
+///   them (E0119), on a silo of one thread too.
 /// - `on local` after the grain and its store keeps the grain on one thread
 ///   although the silo is `shared`, as `pinned Api => Grain on local` does. The
 ///   binding must spawn both ways, and the grain must be one that runs beside

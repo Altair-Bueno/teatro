@@ -11,45 +11,16 @@
 //! [`part::Channel`](crate::part::Channel), and `through` its name ends the
 //! fields that use it:
 //!
-//! ```ignore
-//! outbox: channel in Postcard,
-//! log: pinned LogApi => MessageLog,
-//! orders: stored OrderApi => Order in MemoryStores through outbox,
-//! ```
-//!
-//! They stand for what follows, which you write for a silo of your own.
-//! `in` names the codec of what the channel keeps. In a silo of a cluster write
-//! `channel` alone: the codec is that of the cluster.
-//!
-//! A silo hosts one channel at most, with [`shared::channel`]
-//! or [`local::channel`]. It also routes
-//! [`LogApi`](teatro::system::log::LogApi) to a log, which decides what the
-//! messages survive. `MessageLog` of teatro-turso keeps them in a database,
-//! and `NatsLog` of teatro-nats in a `JetStream` stream.
-//! `through` in [`routes!`](crate::routes) sends the one-way messages for an
-//! interface through the channel.
-//!
-//! The silo's [codec](crate::silo::Silo::codec) encodes the messages. That is
-//! the codec of its network, or for a silo that is alone the one it names in
-//! [`Standalone`](crate::cluster::Standalone). Its grains keep what they settled, in
-//! [`Virtual::settled`](teatro::grain::Virtual::settled), and store it with
-//! their state.
-//!
 //! ```
 //! use teatro::grain::{Grain, Virtual};
 //! use teatro::messaging::NoReply;
 //! use teatro::persistence::Settled;
-//! use teatro::system::log::LogApi;
-//! use teatro::system::spawn::SpawnApi;
-//! use teatro_silo::binding::LocalTask;
-//! use teatro_silo::channel::{ChannelApi, ReplayConfig};
-//! use teatro_silo::cluster::{CodecOf, Standalone};
-//! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
-//! use teatro_silo::lifecycle::Boot;
-//! use teatro_silo::local;
-//! use teatro_silo::silo::{Silo, SiloConfig};
 //! use teatro_silo::store::MemoryStores;
 //! use teatro_tokio::TokioLocal;
+//! # use teatro::runtime::{Codec, Decode, Encode};
+//! # use teatro::system::log::{
+//! #     Append, ForgetEntries, Identify, Identity, LinePage, Lines, LogApi, Logged, Read,
+//! # };
 //!
 //! #[teatro::interface(name = "doc.order", version = 1, key = u8, placement = teatro::placement::Anywhere)]
 //! trait OrderApi {
@@ -80,7 +51,14 @@
 //!         Ok(())
 //!     }
 //! }
-//! # use teatro::runtime::{Codec, Decode, Encode};
+//!
+//! teatro_silo::silo! {
+//!     struct Node on TokioLocal {
+//!         orders: stored OrderApi => Order in MemoryStores through outbox,
+//!         outbox: channel in Wire,
+//!         log: pinned LogApi => Log,
+//!     }
+//! }
 //! # struct Wire;
 //! # impl Codec for Wire {
 //! #     type Error = ();
@@ -90,67 +68,64 @@
 //! #         Err(())
 //! #     }
 //! # }
-//! # impl Decode<u8> for Wire {
-//! #     fn decode(&self, _: &[u8]) -> Result<u8, ()> {
+//! # impl<T> Decode<T> for Wire {
+//! #     fn decode(&self, _: &[u8]) -> Result<T, ()> {
 //! #         Err(())
 //! #     }
 //! # }
-//! # impl Decode<Pay> for Wire {
-//! #     fn decode(&self, _: &[u8]) -> Result<Pay, ()> {
-//! #         Err(())
+//! # // A stand-in for the log of `teatro-turso` or `teatro-nats`.
+//! # #[derive(teatro::Dispatch)]
+//! # struct Log;
+//! # impl Grain for Log {
+//! #     type Interface = LogApi;
+//! #     type Error = NoReply;
+//! # }
+//! # impl teatro::grain::Pinned for Log {}
+//! # impl<C> teatro::grain::Handle<Identify, C> for Log {
+//! #     async fn handle(&mut self, _: Identify, _: &mut C) -> Result<Identity, NoReply> {
+//! #         Err(NoReply)
 //! #     }
 //! # }
-//!
-//! struct Node {
-//!     binding: TokioLocal,
-//!     config: SiloConfig,
-//!     codec: Wire,
-//!     spawner: Host<SpawnApi<LocalTask>, Self>,
-//!     log: Host<LogApi, Self>,
-//!     outbox: Host<ChannelApi<Self>, Self>,
-//!     orders: Stored<Order, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = TokioLocal;
-//!     type Flavor = teatro_silo::binding::Local;
-//!     type Cluster = Standalone<Wire>;
-//!
-//!     fn binding(&self) -> &TokioLocal {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
-//!     }
-//!
-//!     fn codec(&self) -> Option<&CodecOf<Self>> {
-//!         Some(&self.codec)
-//!     }
-//! }
-//!
-//! teatro_silo::routes!(Node {
-//!     through outbox: stored OrderApi = Order => orders,
-//!     LogApi => log,
-//!     SpawnApi<LocalTask> => spawner,
-//! });
-//!
-//! fn node(
-//!     boot: &mut Boot<Node>,
-//!     binding: TokioLocal,
-//!     log: Host<LogApi, Node>,
-//! ) -> Node {
-//!     Node {
-//!         binding,
-//!         config: SiloConfig::default(),
-//!         codec: Wire,
-//!         log,
-//!         spawner: local::spawner(boot, HostConfig::default()),
-//!         outbox: local::channel(boot, ReplayConfig::default()),
-//!         orders: local::host_stored(boot, StoredConfig::default(), MemoryStores),
-//!     }
-//! }
+//! # impl<C> teatro::grain::Handle<Append, C> for Log {
+//! #     async fn handle(&mut self, _: Append, _: &mut C) -> Result<Option<u64>, NoReply> {
+//! #         Err(NoReply)
+//! #     }
+//! # }
+//! # impl<C> teatro::grain::Handle<Lines, C> for Log {
+//! #     async fn handle(&mut self, _: Lines, _: &mut C) -> Result<LinePage, NoReply> {
+//! #         Err(NoReply)
+//! #     }
+//! # }
+//! # impl<C> teatro::grain::Handle<Read, C> for Log {
+//! #     async fn handle(&mut self, _: Read, _: &mut C) -> Result<Vec<Logged>, NoReply> {
+//! #         Err(NoReply)
+//! #     }
+//! # }
+//! # impl<C> teatro::grain::Handle<ForgetEntries, C> for Log {
+//! #     async fn handle(&mut self, _: ForgetEntries, _: &mut C) -> Result<(), NoReply> {
+//! #         Err(NoReply)
+//! #     }
+//! # }
 //! ```
+//!
+//! `in` names the codec of what the channel keeps. In a silo of a cluster write
+//! `channel` alone: the codec is that of the cluster. The log decides what the
+//! messages survive. `MessageLog` of teatro-turso keeps them in a database,
+//! and `NatsLog` of teatro-nats in a `JetStream` stream. A silo has one channel
+//! at most, and a channel needs a field for
+//! [`LogApi`](teatro::system::log::LogApi).
+//!
+//! A silo [written by hand](crate::part#on-a-silo-written-by-hand) hosts one
+//! channel at most, with [`shared::channel`] or [`local::channel`], and routes
+//! [`LogApi`](teatro::system::log::LogApi) to a log. `through` in
+//! [`routes!`](crate::routes) sends the one-way messages for an interface
+//! through the channel. The silo's [codec](crate::silo::Silo::codec) encodes
+//! them: that of its network, or for a silo that is alone the one it names in
+//! [`Standalone`](crate::cluster::Standalone).
+//!
+//! A grain that receives through a channel keeps what it settled, in
+//! [`Virtual::settled`](teatro::grain::Virtual::settled), and stores it with
+//! its state.
 //!
 //! # What goes through it
 //!
