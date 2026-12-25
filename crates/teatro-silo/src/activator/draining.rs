@@ -56,15 +56,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         } else {
             done
         };
-        for slot in self.slots.values() {
-            if let Slot::Active(active)
-            | Slot::Pending {
-                previous: Some(active),
-                ..
-            } = slot
-            {
-                let _ended = ChannelsOf::<S>::try_send(&active.stopper, done.clone());
-            }
+        for active in self.slots.values().filter_map(Slot::active) {
+            let _ended = ChannelsOf::<S>::try_send(&active.stopper, done.clone());
         }
         self.forget_gone();
         if late {
@@ -103,15 +96,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// here, if any runs, as far as the activator heard. One that another
     /// follows holds the drains that asked it to retire by itself.
     pub(super) fn oldest(&self) -> Option<u64> {
-        let running = self.slots.values().filter_map(|slot| match slot {
-            Slot::Active(active)
-            | Slot::Pending {
-                previous: Some(active),
-                ..
-            } => Some(active.generation),
-            Slot::Pending { previous: None, .. } | Slot::Elsewhere { .. } => None,
-        });
-        running.min()
+        let running = self.slots.values().filter_map(Slot::active);
+        running.map(|active| active.generation).min()
     }
 
     /// Let each drain finish once no activation that it asked to retire runs

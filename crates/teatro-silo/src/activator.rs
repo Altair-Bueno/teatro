@@ -255,6 +255,19 @@ impl<I: GrainInterface, S: Silo, Q: 'static> Slot<I, S, Q> {
     const fn is_elsewhere(&self) -> bool {
         matches!(self, Self::Elsewhere { .. })
     }
+
+    /// The activation that runs here, if any, also one that another may
+    /// follow.
+    const fn active(&self) -> Option<&Active<I, S, Q>> {
+        match self {
+            Self::Active(active)
+            | Self::Pending {
+                previous: Some(active),
+                ..
+            } => Some(active),
+            Self::Pending { previous: None, .. } | Self::Elsewhere { .. } => None,
+        }
+    }
 }
 
 /// A sender that asked where its message goes.
