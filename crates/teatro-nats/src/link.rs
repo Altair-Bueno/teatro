@@ -6,6 +6,10 @@
 //! [`Peer`] address, pins a [`NatsLink`] as its links, and serves the listener
 //! once it started.
 //!
+//! Links go from silo to silo, once the directory told which one holds a grain.
+//! To have NATS find that silo by the grain's name instead, add a
+//! [`grain_link`](crate::grain_link).
+//!
 //! What any link must do is told in [`teatro::system::link`]. This page says
 //! what NATS makes different.
 //!
@@ -133,10 +137,6 @@ use core::future::ready;
 use core::time::Duration;
 
 use async_nats::Client as Nats;
-use async_nats::HeaderMap;
-use async_nats::Request;
-use async_nats::RequestErrorKind;
-use async_nats::connection::State;
 use bytes::Bytes;
 use duplicate::duplicate;
 use teatro::Activation as _;
@@ -144,13 +144,10 @@ use teatro::Grain;
 use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Pinned;
-use teatro::system::Fate;
 use teatro::system::Frame;
-use teatro::system::Kind;
 use teatro::system::LinkApi;
 use teatro::system::Refused;
 use teatro::system::Transmit;
-use teatro_silo::Binding;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
@@ -160,12 +157,12 @@ use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 
 pub use crate::config::LinkConfig;
-use crate::headers;
 pub use crate::listener::ListenError;
 pub use crate::listener::NatsListener;
+use crate::outbound::Landed;
+use crate::outbound::Outbound;
+use crate::outbound::Shipment;
 pub use crate::wire::Peer;
-use crate::wire::Receipt;
-use crate::wire::answer_to;
 
 /// The links of a silo to its peers over NATS: one pinned grain serving
 /// every peer. It answers [`Transmit`] as soon as the frame is on its way, and
@@ -174,11 +171,9 @@ use crate::wire::answer_to;
 /// See [what becomes of a frame](crate::link#what-becomes-of-a-frame).
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct NatsLink {
-    nats: Nats,
     me: Peer,
     prefix: String,
-    max_message: usize,
-    timeout: Duration,
+    outbound: Outbound,
 }
 
 impl fmt::Debug for NatsLink {
@@ -197,132 +192,31 @@ impl Grain for NatsLink {
 
 impl Pinned for NatsLink {}
 
-/// A frame on its way to the peer `to`, and the headers it travels with.
-struct Shipment {
-    nats: Nats,
-    to: Peer,
-    subject: String,
-    headers: HeaderMap,
-    frame: Frame<Bytes, Peer>,
-    timeout: Duration,
-}
-
-/// A frame that left, and what became of it.
-struct Landed {
-    frame: Frame<Bytes, Peer>,
-    fate: Fate,
-    /// The reply to the frame, if the answer carried it.
-    reply: Option<Frame<Bytes, Peer>>,
-}
-
-impl Shipment {
-    /// Send the frame, and tell how it fared.
-    async fn send(self) -> Landed {
-        let asks = headers::asks_reply(&self.headers);
-        let request = Request::new()
-            .headers(self.headers)
-            .payload(self.frame.payload.clone())
-            .timeout(Some(self.timeout));
-        let (fate, reply) = match self.nats.send_request(self.subject, request).await {
-            Ok(answer) => {
-                let receipt = Receipt::from(answer.headers.as_ref());
-                let reply = answer_to(&self.frame, receipt, answer.payload).filter(|_| asks);
-                let fate = match receipt {
-                    _ if reply.is_some() => Fate::Arrived,
-                    Receipt::Accepted => Fate::Arrived,
-                    Receipt::Busy => Fate::Declined,
-                    Receipt::Full => Fate::Full,
-                    Receipt::Fenced(lapse_in) => Fate::Fenced(lapse_in),
-                    // A reply nobody asked for says nothing about the frame.
-                    Receipt::Replied
-                    | Receipt::Unreplied(_)
-                    | Receipt::Unknown
-                    | Receipt::Unreadable
-                    | Receipt::Refused => Fate::Unknown,
-                };
-                (fate, reply)
-            }
-            Err(error) => {
-                let fate = match error.kind() {
-                    RequestErrorKind::NoResponders => Fate::Gone,
-                    RequestErrorKind::TimedOut
-                    | RequestErrorKind::InvalidSubject
-                    | RequestErrorKind::MaxPayloadExceeded
-                    | RequestErrorKind::Other => Fate::Unknown,
-                };
-                (fate, None)
-            }
-        };
-        Landed {
-            frame: self.frame,
-            fate,
-            reply,
-        }
-    }
-
-    /// Deliver the frame, and tell how it fared and how long that took.
-    async fn deliver<B: Binding>(self, binding: &B) -> (Landed, Duration) {
-        let started = binding.now();
-        let landed = self.send().await;
-        (landed, binding.now().saturating_sub(started))
-    }
-}
-
 impl NatsLink {
     /// The links of the silo `me`, reaching peers through `nats` as
     /// `settings` say.
     #[must_use]
     pub fn new(nats: Nats, me: Peer, settings: &LinkConfig) -> Self {
         Self {
-            nats,
             me,
             prefix: settings.prefix.clone().into_owned(),
-            max_message: settings.max_message,
-            timeout: settings.timeout,
+            outbound: Outbound {
+                nats,
+                max_message: settings.max_message,
+                timeout: settings.timeout,
+            },
         }
     }
 
-    /// Send `frame` to `to` through a task `start` runs, waiting for its
-    /// answer for as long as the frame may wait for its grain, `wait` when
-    /// it has no TTL, and the settings' timeout on top; `start` answers
-    /// whether the executor took it.
-    fn transmit(
+    /// Make `frame` ready to leave for `to`, as [`Outbound::pack`] says.
+    fn pack(
         &self,
-        to: Peer,
+        to: &Peer,
         frame: Frame<Bytes, Peer>,
         wait: Duration,
-        start: impl FnOnce(Shipment) -> bool,
-    ) -> Result<(), Refused> {
-        if self.nats.connection_state() != State::Connected {
-            return Err(Refused);
-        }
-        let mut headers = headers::write(&frame).ok_or(Refused)?;
-        let len = headers::wire_len(&headers).saturating_add(frame.payload.len());
-        if len > self.max_message {
-            return Err(Refused);
-        }
-        // Only of a call this silo made does it await the reply itself. One
-        // with no room to ask still leaves, and its reply comes as a frame.
-        let asks = matches!(frame.header.kind, Kind::Call(_))
-            && frame.peer.as_ref().is_none_or(|origin| *origin == self.me)
-            && len.saturating_add(headers::ASKING) <= self.max_message;
-        if asks {
-            headers::ask_reply(&mut headers);
-        }
-        let wait = frame.header.ttl.unwrap_or(wait);
-        let shipment = Shipment {
-            nats: self.nats.clone(),
-            subject: to.subject(&self.prefix, &self.me),
-            to,
-            headers,
-            frame,
-            timeout: wait.saturating_add(self.timeout),
-        };
-        if start(shipment) {
-            Ok(())
-        } else {
-            Err(Refused)
-        }
+    ) -> Result<Shipment, Refused> {
+        let subject = to.subject(&self.prefix, &self.me);
+        self.outbound.pack(subject, frame, wait, Some(&self.me))
     }
 }
 
@@ -352,10 +246,12 @@ where
         let binding = silo.binding();
         let to = cx.id().key().clone();
         let wait = silo.config().response_timeout;
-        let sent = self.transmit(to, frame, wait, |shipment| {
+        let sent = self.pack(&to, frame, wait).and_then(|shipment| {
             let task = Box::pin(async move {
-                let to = shipment.to.clone();
-                let (Landed { frame, fate, reply }, elapsed) = shipment.deliver(binding).await;
+                let (landed, elapsed) = shipment.deliver(binding).await;
+                let Landed {
+                    frame, fate, reply, ..
+                } = landed;
                 let client = Client::new(silo);
                 match reply {
                     // Apart, so that no other frame makes room for it.
@@ -363,7 +259,7 @@ where
                     None => client.settle_method(to, frame, fate, elapsed).await,
                 }
             });
-            binding.spawn_method(task).is_ok()
+            binding.spawn_method(task).or(Err(Refused))
         });
         ready(Ok(sent))
     }
@@ -427,14 +323,9 @@ mod tests {
         (link, peers, inbox)
     }
 
-    /// What `link` starts a task with to send `frame` to the silo `right`.
+    /// What `link` makes ready to send `frame` to the silo `right`.
     fn shipped(link: &NatsLink, frame: Frame<Bytes, Peer>) -> Result<Shipment, Refused> {
-        let mut shipment = None;
-        link.transmit(peer("right", 2), frame, Duration::from_secs(5), |leaving| {
-            shipment = Some(leaving);
-            true
-        })?;
-        Ok(shipment.unwrap())
+        link.pack(&peer("right", 2), frame, Duration::from_secs(5))
     }
 
     /// Send `shipment`, and have its receiver answer with `receipt`: its

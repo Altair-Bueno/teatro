@@ -8,6 +8,7 @@ use async_nats::Event;
 use async_nats::HeaderMap;
 use async_nats::Request;
 use async_nats::ServerError;
+use bytes::Bytes;
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use rstest::rstest;
@@ -66,12 +67,22 @@ fn permissions(name: &str) -> (String, String) {
     )
 }
 
+/// The same for the grains it reaches by name.
+fn permissions_by_name(name: &str) -> (String, String) {
+    (
+        format!("teatro.grain.*.*.{name}.*"),
+        "teatro.grain.0123456789abcdef.> holder".to_owned(),
+    )
+}
+
 /// A private nats-server on which anonymous clients may do anything, and
-/// [`MALLORY`] only what [`permissions`] say, with the directory holding
-/// its configuration; `None` when no nats-server binary is found.
+/// [`MALLORY`] only what [`permissions`] and [`permissions_by_name`] say, with
+/// the directory holding its configuration; `None` when no nats-server binary
+/// is found.
 async fn guarded() -> Option<(Server, Scratch)> {
     let scratch = Scratch::new("nats-users", &ScratchSetup::default()).unwrap();
     let (publish, subscribe) = permissions(MALLORY);
+    let (address, hold) = permissions_by_name(MALLORY);
     let config = format!(
         r#"
 authorization {{
@@ -80,8 +91,8 @@ authorization {{
     {{
       user: {MALLORY}, password: {MALLORY},
       permissions: {{
-        publish: {{ allow: ["{publish}"] }}
-        subscribe: {{ allow: ["{subscribe}", "_INBOX.>"] }}
+        publish: {{ allow: ["{publish}", "{address}"] }}
+        subscribe: {{ allow: ["{subscribe}", "{hold}", "_INBOX.>"] }}
         allow_responses: true
       }}
     }}
@@ -266,6 +277,55 @@ async fn users_cannot_read_another_silos_frames() {
         violated(&mut told, "Subscription").await,
         "the server did not refuse the subscription"
     );
+}
+
+/// The permissions for grains reached by name keep a user from sending as
+/// another silo, from listening beside the holder instead of in its group, and
+/// from the interfaces it does not host. Within its interface it gets what it
+/// listens for, and may answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn users_reach_grains_by_name_only_as_themselves() {
+    let Some((server, _config)) = guarded().await else {
+        return;
+    };
+    let grain = "teatro.grain.0123456789abcdef.k01";
+    let sender = Peer {
+        name: "left".into(),
+        incarnation: 1,
+    };
+    let anyone = server.connect().await;
+    let (hostile, mut told) = log_in(&server).await;
+    let group = || "holder".to_owned();
+
+    let as_other = format!("{grain}.{}", token(&sender));
+    hostile
+        .publish(as_other.clone(), Bytes::new())
+        .await
+        .unwrap();
+    assert!(violated(&mut told, "Publish").await);
+    let _beside = hostile.subscribe(format!("{grain}.*.*")).await.unwrap();
+    assert!(violated(&mut told, "Subscription").await);
+    let other = "teatro.grain.fedcba9876543210.k01.*.*";
+    let _other = hostile.queue_subscribe(other, group()).await.unwrap();
+    assert!(violated(&mut told, "Subscription").await);
+
+    let mut held = hostile
+        .queue_subscribe(format!("{grain}.*.*"), group())
+        .await
+        .unwrap();
+    // On the connection of the holder, so the server knows of the
+    // subscription first.
+    let as_itself = format!("{grain}.{}", token(&mallory()));
+    hostile
+        .publish(as_itself.clone(), Bytes::new())
+        .await
+        .unwrap();
+    assert_eq!(held.next().await.unwrap().subject.as_str(), as_itself);
+    let (answer, ()) = tokio::join!(anyone.request(as_other, Bytes::new()), async {
+        let reply = held.next().await.unwrap().reply.unwrap();
+        hostile.publish(reply, Bytes::new()).await.unwrap();
+    });
+    assert!(answer.is_ok(), "{answer:?}");
 }
 
 /// A silo whose name is not one subject token does not listen.

@@ -15,6 +15,7 @@ use teatro::system::Advertise;
 use teatro::system::ClaimNumber;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::GrainLinkApi;
 use teatro::system::Hosting;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
@@ -33,6 +34,9 @@ use teatro_nats::directory::DirectoryConfig;
 use teatro_nats::directory::NatsDirectory;
 use teatro_nats::directory::Publisher;
 use teatro_nats::directory::Upkeep;
+use teatro_nats::grain_link::GrainLinkConfig;
+use teatro_nats::grain_link::NatsGrainLink;
+use teatro_nats::grain_link::Subscriptions;
 use teatro_nats::link::LinkConfig;
 use teatro_nats::link::NatsLink;
 use teatro_nats::link::NatsListener;
@@ -81,6 +85,8 @@ use tracing_subscriber::layer::SubscriberExt as _;
 #[cfg(feature = "tracing")]
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+use crate::counter::Counter;
+use crate::counter::CounterApi;
 use crate::directory::Registry;
 use crate::directory::RegistryApi;
 use crate::directory::View;
@@ -119,6 +125,9 @@ pub(crate) struct Node {
     clock: Host<ClockApi<Shared>, Self>,
     reminders: ReminderHosts<TallyApi, Self>,
     links: Host<LinkApi<Bytes, Peer>, Self>,
+    by_name: Host<GrainLinkApi<Bytes, Peer>, Self>,
+    counters: Host<CounterApi, Self>,
+    counts: Host<StoreApi<Counter>, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
     feed: Host<TopicApi<Silos<Peer>>, Self>,
     gate: Host<GateApi, Self>,
@@ -159,6 +168,9 @@ teatro_silo::routes!(Node {
     ClockApi<Shared> => clock,
     SetReminderApi<TallyApi, _> => reminders,
     LinkApi<Bytes, Peer> => links,
+    GrainLinkApi<Bytes, Peer> => by_name,
+    over by_name: CounterApi => counters,
+    StoreApi<Counter> => counts,
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,
     GateApi => gate,
@@ -169,6 +181,9 @@ teatro_silo::routes!(Node {
 pub(crate) struct Plan {
     /// Whether it hosts tallies or only calls them.
     pub(crate) hosts: bool,
+    /// Whether it hosts counters, which it otherwise only calls. No silo
+    /// remembers where one lives, so that each call goes by name.
+    pub(crate) counts: bool,
     /// The silo whose store and directory it shares.
     pub(crate) shared: Option<&'static Node>,
     pub(crate) link: LinkConfig,
@@ -223,6 +238,7 @@ pub(crate) struct Started {
     pub(crate) client: Client<Node>,
     pub(crate) me: Peer,
     running: Running<Node>,
+    by_name: Option<Subscriptions>,
     hang_up: Option<oneshot::Sender<()>>,
     serving: JoinHandle<()>,
     publishing: Option<JoinHandle<()>>,
@@ -247,6 +263,7 @@ impl Started {
     /// Stop answering peers, as a silo that went away.
     pub(crate) async fn vanish(mut self) {
         assert!(self.running.drain(DrainConfig::default()).await.is_clean());
+        self.by_name.take().unwrap().end().await;
         self.hang_up();
         self.served().await;
     }
@@ -402,7 +419,7 @@ async fn tables(
 }
 
 /// Wait until the registry learnt of what the silo `me` hosts.
-async fn await_adverts(client: Client<Node>, me: &Peer, tallies: bool, gate: bool) {
+async fn await_adverts(client: Client<Node>, me: &Peer, [tallies, gate, counters]: [bool; 3]) {
     if tallies {
         let known = advertised::<TallyApi>(client, me).await;
         assert!(known, "{me:?} advertised no tallies");
@@ -410,6 +427,10 @@ async fn await_adverts(client: Client<Node>, me: &Peer, tallies: bool, gate: boo
     if gate {
         let known = advertised::<GateApi>(client, me).await;
         assert!(known, "{me:?} advertised no gate");
+    }
+    if counters {
+        let known = advertised::<CounterApi>(client, me).await;
+        assert!(known, "{me:?} advertised no counters");
     }
 }
 
@@ -421,6 +442,33 @@ fn gate(boot: &mut Boot<Node>, shut: Option<oneshot::Receiver<()>>) -> (Host<Gat
     };
     let one = HostConfig::builder().mailbox(Capacity::ONE).build();
     (shared::pin_all(boot, one, Gate { shut: Some(shut) }), true)
+}
+
+/// The hosts of the counters, on this silo if `here`, and of their store, which
+/// is the one of `shared` if there is such a silo.
+fn counters(
+    boot: &mut Boot<Node>,
+    shared: Option<&'static Node>,
+    here: bool,
+) -> (Host<CounterApi, Node>, Host<StoreApi<Counter>, Node>) {
+    let forgets = HostConfig::builder()
+        .location_ttl(Some(Duration::ZERO))
+        .build();
+    let counters = if here {
+        shared::host_virtual::<Counter, _>(boot, forgets)
+    } else {
+        shared::host_remote::<CounterApi, _>(boot, forgets)
+    };
+    let store = shared
+        .and_then(|other| other.counts.share())
+        .unwrap_or_else(|| {
+            shared::pin_all(
+                boot,
+                HostConfig::default(),
+                MemoryStore::<Counter>::default(),
+            )
+        });
+    (counters, store)
 }
 
 /// Less than a silo's session in NATS outlives its last renewal, whenever
@@ -475,6 +523,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     warn_on_stderr();
     let Plan {
         hosts,
+        counts,
         shared,
         link,
         lost,
@@ -503,6 +552,9 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         NatsLink::new(nats.clone(), me.clone(), &link),
     );
     let link_host = links.share().unwrap();
+    let (by_name, subscriptions) =
+        NatsGrainLink::open(nats.clone(), &me, &GrainLinkConfig::default());
+    let by_name = shared::pin_all(&mut boot, config(), by_name);
     let in_memory = matches!(shares, Shares::Memory);
     let cluster = joins.unwrap_or_else(cluster);
     let (directory, chores) = directory(&mut boot, &me, &nats, shares, &cluster, settings).await;
@@ -515,6 +567,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     } else {
         shared::host_remote::<TallyApi, _>(&mut boot, tally_host.unwrap_or_default())
     };
+    let (counters, stored_counts) = counters(&mut boot, shared, counts);
     let joining = Joining {
         me: me.clone(),
         codec: Postcard,
@@ -537,6 +590,9 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         clock: shared::clock(&mut boot, ClockConfig::default()),
         reminders,
         links: link_host,
+        by_name,
+        counters,
+        counts: stored_counts,
         directory: directory_host,
         feed,
         gate,
@@ -548,12 +604,14 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let (hang_up, gone) = oneshot::channel();
     let serving = tokio::spawn(listener.serve(silo, hung_up(gone)));
     let client = Client::new(silo);
-    await_adverts(client, &me, in_memory && hosts, in_memory && gated).await;
+    let hosted = [hosts, gated, counts].map(|here| in_memory && here);
+    await_adverts(client, &me, hosted).await;
     Started {
         silo,
         client,
         me,
         running,
+        by_name: Some(subscriptions),
         hang_up: Some(hang_up),
         serving,
         publishing,

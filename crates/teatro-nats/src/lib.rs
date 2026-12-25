@@ -13,11 +13,12 @@
 //! | join a cluster | [`join`] |
 //! | let silos find which of them holds a grain | [`directory`] |
 //! | let silos send each other frames | [`link`] |
+//! | reach the grains of an interface by name, without a lookup | [`grain_link`] |
 //! | keep one-way messages of a channel until they are handled | [`log`] |
 //! | keep the items of topics until their subscribers heard them | [`topic`] |
 //!
-//! `JetStream` must be on for all but [`link`]. The store, the log, the
-//! directory and the topics need nats-server 2.14 or later.
+//! `JetStream` must be on for all but [`link`] and [`grain_link`]. The store,
+//! the log, the directory and the topics need nats-server 2.14 or later.
 //!
 //! # A silo
 //!
@@ -167,12 +168,14 @@ mod config;
 pub mod directory;
 #[cfg(test)]
 mod golden;
+pub mod grain_link;
 mod headers;
 mod ledger;
 pub mod link;
 mod listener;
 pub mod log;
 mod membership;
+mod outbound;
 mod presence;
 mod server;
 pub mod store;

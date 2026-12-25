@@ -3,6 +3,7 @@ use core::future::Future;
 use core::time::Duration;
 
 use async_nats::Client as Nats;
+use async_nats::HeaderMap;
 use async_nats::Message;
 use async_nats::Subject;
 use async_nats::Subscriber;
@@ -222,6 +223,68 @@ fn arriving(frames: Subscriber, shutdown: impl Future<Output = ()>) -> impl Stre
     })
 }
 
+/// Hand every frame of `frames` to `receive` and answer it with a receipt,
+/// naming `token` as the silo that answers if given, until `shutdown` resolves
+/// or the NATS client closes. The frames that arrived before are still handed
+/// over. No receipt waits for a reply, whether or not a frame asks for one.
+pub(crate) async fn hand_over<F>(
+    nats: &Nats,
+    frames: Subscriber,
+    shutdown: impl Future<Output = ()>,
+    token: Option<&str>,
+    receive: impl Fn(Peer, Frame<Bytes, Peer>) -> F,
+) where
+    F: Future<Output = Result<(), Declined>>,
+{
+    arriving(frames, shutdown)
+        .for_each_concurrent(None, async |mut message| {
+            let sender = message.reply.take();
+            let receipt = match received(message, &receive).await {
+                Ok(()) => Receipt::Accepted,
+                Err(receipt) => receipt,
+            };
+            if let Some(sender) = sender {
+                tell(nats, sender, receipt, token).await;
+            }
+        })
+        .await;
+}
+
+/// Hand the frame of `message` to `receive`, from the sender its subject names:
+/// what that gives, or the receipt that says why the frame was not taken.
+async fn received<T, F>(
+    message: Message,
+    receive: impl FnOnce(Peer, Frame<Bytes, Peer>) -> F,
+) -> Result<T, Receipt>
+where
+    F: Future<Output = Result<T, Declined>>,
+{
+    let from = Peer::sender(&message.subject).ok_or(Receipt::Refused)?;
+    let frame = message
+        .headers
+        .ok_or(Unreadable)
+        .and_then(|headers| headers::read(&headers, message.payload))
+        .map_err(|Unreadable| Receipt::Unreadable)?;
+    receive(from, frame)
+        .await
+        .map_err(|declined| match declined {
+            Declined::Busy => Receipt::Busy,
+            Declined::Full => Receipt::Full,
+            Declined::Fenced(lapse_in) => Receipt::Fenced(lapse_in),
+            Declined::Unknown => Receipt::Unknown,
+        })
+}
+
+/// Answer `sender` with `receipt` alone, as the silo `token` names if given.
+async fn tell(nats: &Nats, sender: Subject, receipt: Receipt, token: Option<&str>) {
+    let mut headers = HeaderMap::from(receipt);
+    if let Some(token) = token {
+        headers::sign(&mut headers, token);
+    }
+    let answer = nats.publish_with_headers(sender, headers, Bytes::new());
+    let _client_closed = answer.await;
+}
+
 /// What a listener answers frames with.
 struct Answers {
     nats: Nats,
@@ -238,7 +301,7 @@ impl Answers {
     async fn take<S, F>(
         &self,
         receive: &impl Fn(Peer, Frame<Bytes, Peer>, bool) -> F,
-        message: Message,
+        mut message: Message,
     ) where
         S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
         F: Future<Output = Result<Option<Answering<S>>, Declined>>,
@@ -248,38 +311,27 @@ impl Answers {
             .within
             .filter(|_| asks)
             .and_then(|within| Some((within, message.reply.clone()?)));
-        let read = |headers: Option<_>| headers::read(&headers.ok_or(Unreadable)?, message.payload);
-        let receipt = match Peer::sender(&message.subject) {
-            None => Receipt::Refused,
-            Some(from) => match read(message.headers) {
-                Err(Unreadable) => Receipt::Unreadable,
-                Ok(frame) => match receive(from, frame, asked.is_some()).await {
-                    Ok(taken) => {
-                        if let Some((taken, (within, sender))) = taken.zip(asked)
-                            && let Some(replying) = taken.reply(within).await
-                        {
-                            return self.reply(sender, replying).await;
-                        }
-                        Receipt::Accepted
-                    }
-                    Err(Declined::Busy) => Receipt::Busy,
-                    Err(Declined::Full) => Receipt::Full,
-                    Err(Declined::Fenced(lapse_in)) => Receipt::Fenced(lapse_in),
-                    Err(Declined::Unknown) => Receipt::Unknown,
-                },
-            },
+        let sender = message.reply.take();
+        let receive = |from, frame| receive(from, frame, asked.is_some());
+        let receipt = match received(message, receive).await {
+            Ok(taken) => {
+                if let Some((taken, (within, sender))) = taken.zip(asked)
+                    && let Some(replying) = taken.reply(within).await
+                {
+                    return self.reply(sender, replying).await;
+                }
+                Receipt::Accepted
+            }
+            Err(receipt) => receipt,
         };
-        if let Some(sender) = message.reply {
+        if let Some(sender) = sender {
             self.receipt(sender, receipt).await;
         }
     }
 
     /// Answer `sender` with `receipt` alone.
     async fn receipt(&self, sender: Subject, receipt: Receipt) {
-        let answer = self
-            .nats
-            .publish_with_headers(sender, receipt.into(), Bytes::new());
-        let _client_closed = answer.await;
+        tell(&self.nats, sender, receipt, None).await;
     }
 
     /// Answer `sender` with the reply `replying` holds. While the client is

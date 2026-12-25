@@ -47,6 +47,8 @@ const WAITS: &str = "Teatro-Waits";
 const LEAVE: &str = "Teatro-Leave";
 /// How often the frame was forwarded, unless it never was.
 const HOPS: &str = "Teatro-Hops";
+/// The silo a frame came from first, or, in an answer to a frame sent by name,
+/// the silo that answered.
 const PEER: &str = "Teatro-Peer";
 /// Says that the sender of a call takes its reply in the answer to the frame.
 const ANSWER: &str = "Teatro-Answer";
@@ -176,6 +178,17 @@ pub(crate) fn read(headers: &HeaderMap, payload: Bytes) -> Result<Frame<Bytes, P
         peer: optional(headers, PEER, Peer::from_token)?,
         id: None,
     })
+}
+
+/// Have the answer with `headers` name the silo that gives it, by its `token`.
+pub(crate) fn sign(headers: &mut HeaderMap, token: &str) {
+    headers.insert(HeaderName::from_static(PEER), token);
+}
+
+/// The silo the answer with `headers` names as [`sign`] does; `None` when it
+/// names none, or none that can be told.
+pub(crate) fn answerer(headers: &HeaderMap) -> Option<Peer> {
+    optional(headers, PEER, Peer::from_token).ok().flatten()
 }
 
 fn kind(headers: &HeaderMap) -> Result<Kind, Unreadable> {

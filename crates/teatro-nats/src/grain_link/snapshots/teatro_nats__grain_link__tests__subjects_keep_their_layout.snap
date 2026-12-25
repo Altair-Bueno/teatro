@@ -1,0 +1,7 @@
+---
+source: crates/teatro-nats/src/grain_link/tests.rs
+expression: "format!(\"frame: {frame}\\nfor no key: {}\\nholder: {}\",\nsubjects.frame(interface, &Bytes::new(), &token).unwrap(),\nsubjects.holder(interface, &key).unwrap(),)"
+---
+frame: teatro.grain.0123456789abcdef.k00ab07.left.ffffffffffffffff
+for no key: teatro.grain.0123456789abcdef.k.left.ffffffffffffffff
+holder: teatro.grain.0123456789abcdef.k00ab07.*.*

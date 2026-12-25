@@ -15,6 +15,21 @@ pub(crate) fn cluster(doing: &'static str, error: impl Display) {
     tracing::warn!(target: "teatro::cluster", doing, %error, "NATS request failed");
 }
 
+/// The silo does not listen for a grain of `interface`, because of `reason`.
+#[cfg_attr(
+    not(feature = "tracing"),
+    expect(unused_variables, reason = "only told with tracing")
+)]
+pub(crate) fn unheard(interface: teatro::runtime::Fingerprint, reason: &'static str) {
+    #[cfg(feature = "tracing")]
+    tracing::debug!(
+        target: "teatro::cluster",
+        interface = %crate::headers::hex(interface),
+        reason,
+        "a grain is not listened for by name, and is found through the directory"
+    );
+}
+
 /// A scan left out a stored grain of the interface `grain`, as it could not
 /// be decoded.
 #[cfg_attr(

@@ -46,7 +46,7 @@ const fn bump(by: u32) -> Bump {
 
 /// Two silos of one cluster; the right one hosts tallies, and the left one
 /// if `left_hosts`.
-async fn pair(server: &Server, left_hosts: bool) -> (Started, Started) {
+pub(crate) async fn pair(server: &Server, left_hosts: bool) -> (Started, Started) {
     let left = Box::pin(start(
         server,
         Plan {

@@ -1,0 +1,8 @@
+---
+source: crates/teatro-nats/src/grain_link/tests.rs
+expression: "written(\"answer\", &answer.headers.unwrap(), &answer.payload)"
+---
+answer
+  Teatro-Peer: right.0000000000000002
+  Teatro-Receipt: accepted
+  (empty)

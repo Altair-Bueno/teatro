@@ -49,6 +49,47 @@ impl Default for LinkConfig {
     }
 }
 
+/// Settings of a [`NatsGrainLink`](crate::grain_link::NatsGrainLink). Silos
+/// that differ in [`prefix`](Self::prefix) do not find each other's grains by
+/// name, and ask the directory for them.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct GrainLinkConfig {
+    /// What the subjects of the cluster's grains start with, `teatro.grain`
+    /// by default. Clusters sharing NATS servers need one each.
+    #[builder(into, default = Cow::Borrowed("teatro.grain"))]
+    pub prefix: Cow<'static, str>,
+    /// The largest message the silo sends, in bytes of headers and body
+    /// together, as [`LinkConfig::max_message`] is.
+    #[builder(default = 1_048_576)]
+    pub max_message: usize,
+    /// How long the holder of a grain may take to answer a frame, beyond how
+    /// long the frame may wait for room in the grain's mailbox, as
+    /// [`LinkConfig::timeout`] is.
+    #[builder(default = Duration::from_secs(5))]
+    pub timeout: Duration,
+    /// Longest encoded key of a grain found by name. Keys are part of NATS
+    /// subjects, at two characters a byte, and servers bound those. A grain
+    /// with a longer one is found through the directory.
+    #[builder(default = 256)]
+    pub max_key_len: usize,
+    /// How many subscriptions the silo keeps at once, one for each grain
+    /// active on it, 10,000 by default. Grains beyond that are found through
+    /// the directory for as long as they stay active, which is told at the
+    /// `debug` level with the feature `tracing`. Keep it well below
+    /// `max_subscriptions` of the NATS servers and accounts, which count
+    /// everything else on the connection too, and for a moment the
+    /// subscriptions that are ending: they disconnect a client that goes
+    /// beyond.
+    #[builder(default = Capacity::from_const(10_000))]
+    pub max_subscriptions: Capacity,
+}
+
+impl Default for GrainLinkConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
 /// Settings of a [`NatsStore`](crate::store::NatsStore).
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct StoreConfig {
