@@ -18,20 +18,9 @@
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::spawn::SpawnApi;
-//! use teatro_silo::Boot;
-//! use teatro_silo::Client;
 //! use teatro_silo::DrainConfig;
-//! use teatro_silo::Host;
-//! use teatro_silo::HostConfig;
-//! use teatro_silo::LocalTask;
 //! use teatro_silo::MemoryStores;
-//! use teatro_silo::Silo;
-//! use teatro_silo::SiloConfig;
-//! use teatro_silo::Standalone;
-//! use teatro_silo::Stored;
-//! use teatro_silo::StoredConfig;
-//! use teatro_silo::local;
+//! use teatro_silo::part::Stored;
 //! use teatro_tokio::TokioLocal;
 //!
 //! // What a caller may ask of a lamp. `key = u8` numbers the lamps.
@@ -67,54 +56,33 @@
 //! }
 //!
 //! // The silo: the grains it hosts, one field each.
-//! struct Node {
-//!     binding: TokioLocal,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<LocalTask>, Self>,
-//!     lamps: Stored<Lamp, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = TokioLocal;
-//!     type Flavor = teatro_silo::binding::Local;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &TokioLocal {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     struct Node on TokioLocal {
+//!         lamps: stored LampApi => Lamp in MemoryStores,
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<LocalTask> => spawner,
-//!     stored LampApi = Lamp => lamps,
-//! });
 //!
 //! #[tokio::main(flavor = "current_thread")]
 //! async fn main() -> Result<(), Box<dyn core::error::Error>> {
 //!     let binding = TokioLocal::current()?;
-//!     let mut boot = Boot::new();
-//!     let node: &'static Node = Box::leak(Box::new(Node {
-//!         spawner: local::spawner(&mut boot, HostConfig::default()),
-//!         lamps: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-//!         config: SiloConfig::default(),
-//!         binding: binding.clone(),
-//!     }));
+//!     let node = Node { lamps: Stored::new(MemoryStores) };
+//!     let running = node.start(binding.clone())?;
 //!
 //!     // The grains run while the binding is driven.
 //!     binding
 //!         .run_until(async {
-//!             let running = boot.start(node)?;
-//!             let client = Client::new(node);
-//!             let mut lamp = client.grain::<LampApi>(1_u8);
+//!             let client = running.client();
+//!             let lit = async {
+//!                 let mut lamp = client.grain::<LampApi>(1_u8);
+//!                 lamp.switch(true).await?;
+//!                 lamp.lit().await
+//!             }
+//!             .await;
 //!
-//!             lamp.switch(true).await?;
-//!             assert!(lamp.lit().await?);
-//!
-//!             assert!(running.drain(DrainConfig::default()).await.is_clean());
+//!             // A silo that started is drained, also after an error.
+//!             let drained = running.drain(DrainConfig::default()).await;
+//!             assert!(lit?);
+//!             assert!(drained.is_clean());
 //!             Ok(())
 //!         })
 //!         .await
@@ -123,16 +91,16 @@
 //!
 //! # The pieces
 //!
-//! - The silo is a struct that implements [`Silo`](teatro_silo::Silo) and names
-//!   its binding. It lives for the whole program, so leak it.
-//! - A field holds each host, and [`routes!`](teatro_silo::routes) says which
-//!   field serves which interface.
-//! - The silo also hosts the [`Spawner`](teatro_silo::Spawner), through which
+//! - [`silo!`](teatro_silo::silo!) declares the silo, a struct with a field for
+//!   each grain it hosts, and the binding it runs on. A field says how the
+//!   grain is hosted, its interface and the grain, and takes a part with the
+//!   settings.
+//! - The silo also hosts a [`Spawner`](teatro_silo::Spawner), through which
 //!   activations and the clock's sleeper reach tokio.
-//! - [`Boot::start`](teatro_silo::Boot::start) starts it, a
-//!   [`Client`](teatro_silo::Client) calls it from outside, and
-//!   [`Running::drain`](teatro_silo::Running::drain) ends it. Await the drain
-//!   where you build it: its future is not `Send`.
+//! - `start` gives back the [`Running`](teatro_silo::Running) silo. Its
+//!   [`client`](teatro_silo::Running::client) calls it from outside, and
+//!   [`drain`](teatro_silo::Running::drain) ends it. Await the drain where you
+//!   build it: its future is not `Send`.
 //! - [`MemoryStores`] loses the state with the process. A store of another
 //!   crate keeps it.
 //!
@@ -141,13 +109,16 @@
 //! Grains implement [`Dispatch`](teatro::runtime::Dispatch) on either.
 //!
 //! - [`TokioLocal`] runs grains on one thread, on a [`LocalSet`] it owns. Their
-//!   state need not be `Send`, and [`local`](teatro_silo::local) hosts them.
-//!   Activations run while the set is driven with [`TokioLocal::run_until`].
-//! - [`Tokio`] runs grains on any thread of a runtime, and
-//!   [`shared`](teatro_silo::shared) hosts them. Their state and the futures of
-//!   their handlers must be `Send`. A silo written by hand names with
-//!   [`tasks!`](teatro_silo::tasks) the grains it hosts that are not
-//!   teatro-silo's own.
+//!   state need not be `Send`. Activations run while the set is driven with
+//!   [`TokioLocal::run_until`].
+//! - [`Tokio`] runs grains on any thread of a runtime. Their state and the
+//!   futures of their handlers must be `Send`.
+//!
+//! A silo [written by hand](teatro_silo::part#on-a-silo-written-by-hand) hosts
+//! the former with [`local`](teatro_silo::local) and the latter with
+//! [`shared`](teatro_silo::shared), and names with
+//! [`tasks!`](teatro_silo::tasks) the grains of several threads that are not
+//! teatro-silo's own.
 //!
 //! Neither binding owns a runtime: build one with `#[tokio::main]` or
 //! [`tokio::runtime::Builder`], with its timer enabled.
@@ -156,9 +127,9 @@
 //! binding that wraps [`Tokio`] and implements [`SpawnLocal`] with
 //! [`tokio::task::spawn_local`], and start it inside a [`LocalSet`] on a
 //! thread of its own. Only pinned and pooled grains placed
-//! [`SiloOnly`](teatro::placement::SiloOnly) can run on that thread, and they
-//! are hosted with [`local`](teatro_silo::local). The test `two_executors` of
-//! this crate shows how, and the other limits.
+//! [`SiloOnly`](teatro::placement::SiloOnly) can run on that thread, and
+//! their fields say `on local`, in a silo `on shared` that binding. The test
+//! `two_executors` of this crate shows the other limits.
 //!
 //! # Time and reminders
 //!
@@ -166,9 +137,8 @@
 //! on they tell the time since the Unix epoch by tokio's clock, which a
 //! runtime with paused time moves too. `with_since_epoch` gives another time.
 //!
-//! Reminders, hosted with
-//! [`host_reminders`](teatro_silo::local::host_reminders), are woken by the
-//! silo's [`TokioClock`].
+//! Reminders, a `reminders` field of the silo beside its `clock` field, are
+//! woken by the silo's [`TokioClock`].
 //!
 //! # More than one silo
 //!
