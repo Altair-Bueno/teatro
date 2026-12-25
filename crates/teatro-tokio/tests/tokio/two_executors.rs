@@ -51,10 +51,8 @@ use std::thread::ThreadId;
 use futures_util::future::join_all;
 use teatro::Accepts;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalCaller;
 use teatro::LocalDispatch;
 use teatro::LocalForKey;
@@ -307,7 +305,7 @@ trait CruncherApi {
 }
 
 /// Hands heavy work to another runtime, and keeps its own state.
-#[derive(Debug, Dispatch)]
+#[derive(Debug, LocalDispatch)]
 struct Cruncher {
     slow: runtime::Handle,
     jobs: u32,
@@ -320,7 +318,7 @@ impl Grain for Cruncher {
 
 impl Pinned for Cruncher {}
 
-impl<C: Send> Handle<Crunch, C> for Cruncher {
+impl<C> LocalHandle<Crunch, C> for Cruncher {
     async fn handle(&mut self, Crunch { numbers }: Crunch, _: &mut C) -> Result<Crunched, NoReply> {
         let work = self.slow.spawn(async move {
             let sum = numbers.iter().sum();

@@ -11,25 +11,25 @@ use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::runtime::Decodes;
 use teatro::system::Delivery;
+use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
-use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro_fixtures::Patience;
@@ -104,7 +104,7 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-#[derive(Debug, Default, Clone, Dispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 struct Listener {
     heard: Vec<(u32, u32)>,
     /// How long it holds each item before it is done with it.
@@ -120,7 +120,7 @@ impl teatro::Virtual for Listener {}
 
 type ListenerCx = Cx<Lone, ListenerApi>;
 
-impl Handle<Listen, ListenerCx> for Listener {
+impl LocalHandle<Listen, ListenerCx> for Listener {
     async fn handle(
         &mut self,
         Listen { stream }: Listen,
@@ -129,13 +129,13 @@ impl Handle<Listen, ListenerCx> for Listener {
         let me = cx.id().clone();
         let context = me.key() * 10;
         let subscribed =
-            Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
+            LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
                 .await;
         Ok(subscribed.is_ok())
     }
 }
 
-impl Handle<Unlisten, ListenerCx> for Listener {
+impl LocalHandle<Unlisten, ListenerCx> for Listener {
     async fn handle(
         &mut self,
         Unlisten { stream }: Unlisten,
@@ -143,23 +143,23 @@ impl Handle<Unlisten, ListenerCx> for Listener {
     ) -> Result<bool, NoReply> {
         let me = cx.id().clone();
         let unsubscribed =
-            Subscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me).await;
+            LocalSubscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me).await;
         Ok(unsubscribed.is_ok())
     }
 }
 
-impl Handle<Stall, ListenerCx> for Listener {
+impl LocalHandle<Stall, ListenerCx> for Listener {
     fn handle(
         &mut self,
         Stall { duration }: Stall,
         _: &mut ListenerCx,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         self.stalling = duration;
         ready(Ok(()))
     }
 }
 
-impl Handle<Heard, ListenerCx> for Listener {
+impl LocalHandle<Heard, ListenerCx> for Listener {
     async fn handle(&mut self, heard: Heard, _: &mut ListenerCx) -> Result<(), NoReply> {
         tokio::time::sleep(self.stalling).await;
         self.heard.push((heard.context, heard.item));
@@ -167,12 +167,12 @@ impl Handle<Heard, ListenerCx> for Listener {
     }
 }
 
-impl Query<Logged, ListenerCx> for Listener {
+impl LocalQuery<Logged, ListenerCx> for Listener {
     fn query(
         &self,
         _: Logged,
         _: &mut ListenerCx,
-    ) -> impl Future<Output = Result<Vec<(u32, u32)>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Vec<(u32, u32)>, NoReply>> {
         ready(Ok(self.heard.clone()))
     }
 }
@@ -473,7 +473,7 @@ enum Gate {
 
 /// A spawner that holds each task, and the turn that carries it, while its
 /// gate is shut, so that its mailbox fills up.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 struct Gated {
     gate: <TokioChannels as Channels>::Receiver<Gate>,
     open: bool,
@@ -486,12 +486,12 @@ impl Grain for Gated {
 
 impl Pinned for Gated {}
 
-impl Handle<Run<SendTask>, Cx<Lone, SpawnApi<SendTask>>> for Gated {
+impl LocalHandle<Run<SendTask>, Cx<Lone, SpawnApi<SendTask>>> for Gated {
     fn handle(
         &mut self,
         Run(task): Run<SendTask>,
         cx: &mut Cx<Lone, SpawnApi<SendTask>>,
-    ) -> impl Future<Output = Result<(), Refused>> + Send {
+    ) -> impl Future<Output = Result<(), Refused>> {
         while let Some(told) = TokioChannels::try_recv(&mut self.gate) {
             self.open = matches!(told, Gate::Open);
         }

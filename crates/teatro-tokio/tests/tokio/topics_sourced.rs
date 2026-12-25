@@ -4,7 +4,6 @@
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::LocalDispatch;
 use teatro::NoReply;
@@ -58,7 +57,7 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-#[derive(Debug, Default, Clone, Dispatch, LocalDispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 struct Listener {
     heard: Vec<(u32, u32)>,
 }
@@ -71,7 +70,7 @@ impl Grain for Listener {
 impl teatro::Virtual for Listener {}
 
 /// Publishes to a stream that confirms nothing.
-#[derive(Debug, Dispatch, LocalDispatch)]
+#[derive(Debug, LocalDispatch)]
 struct Unconfirmed;
 
 impl Grain for Unconfirmed {
@@ -101,9 +100,6 @@ macro_rules! suite {
         $binding:ty,
         $task:ty,
         $flavor:ident,
-        $handle:ident,
-        $query:ident,
-        $subscriptions:ident,
         $request:ident,
         $post:ident,
         $($test:item),* $(,)?
@@ -116,13 +112,13 @@ macro_rules! suite {
             use teatro::Activation as _;
             use teatro::GrainId;
             use teatro::NoReply;
-            use teatro::$handle;
-            use teatro::$query;
+            use teatro::LocalHandle;
+            use teatro::LocalQuery;
             use teatro::runtime::Fingerprint;
             use teatro::system::Publish;
             use teatro::system::SpawnApi;
             use teatro::system::SubscribersApi;
-            use teatro::system::$subscriptions;
+            use teatro::system::LocalSubscriptions;
             use teatro::system::TopicApi;
             use teatro_silo::Boot;
             use teatro_silo::Capacity;
@@ -160,7 +156,7 @@ macro_rules! suite {
 
             type ListenerCx = Cx<Fed, ListenerApi>;
 
-            impl $handle<Listen, ListenerCx> for Listener {
+            impl LocalHandle<Listen, ListenerCx> for Listener {
                 async fn handle(
                     &mut self,
                     Listen { stream }: Listen,
@@ -168,7 +164,7 @@ macro_rules! suite {
                 ) -> Result<bool, NoReply> {
                     let me = cx.id().clone();
                     let context = me.key() * 10;
-                    let subscribed = $subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
+                    let subscribed = LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(
                         cx, &stream, &me, context,
                     )
                     .await;
@@ -176,7 +172,7 @@ macro_rules! suite {
                 }
             }
 
-            impl $handle<Heard, ListenerCx> for Listener {
+            impl LocalHandle<Heard, ListenerCx> for Listener {
                 fn handle(
                     &mut self,
                     heard: Heard,
@@ -187,7 +183,7 @@ macro_rules! suite {
                 }
             }
 
-            impl $query<Logged, ListenerCx> for Listener {
+            impl LocalQuery<Logged, ListenerCx> for Listener {
                 fn query(
                     &self,
                     _: Logged,
@@ -199,7 +195,7 @@ macro_rules! suite {
 
             type PublisherCx = Cx<Fed, TopicApi<Chatter>>;
 
-            impl $query<Publish<Chatter>, PublisherCx> for Unconfirmed {
+            impl LocalQuery<Publish<Chatter>, PublisherCx> for Unconfirmed {
                 fn query(
                     &self,
                     _: Publish<Chatter>,
@@ -347,9 +343,6 @@ suite!(
     teatro_tokio::Tokio,
     teatro_silo::SendTask,
     shared,
-    Handle,
-    Query,
-    Subscriptions,
     request,
     post,
     teatro_silo::tasks!(Fed {
@@ -375,9 +368,6 @@ suite!(
     teatro_tokio::TokioLocal,
     teatro_silo::LocalTask,
     local,
-    LocalHandle,
-    LocalQuery,
-    LocalSubscriptions,
     request_local,
     post_local,
     #[tokio::test]

@@ -11,13 +11,10 @@ use core::future::ready;
 use core::time::Duration;
 use std::sync::mpsc;
 
-use duplicate::duplicate;
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Pinned;
@@ -73,7 +70,7 @@ trait TickApi {
 }
 
 /// Counts the ticks it receives and reports each on a channel.
-#[derive(Dispatch, LocalDispatch)]
+#[derive(LocalDispatch)]
 struct Ticks {
     count: u32,
     ticked: mpsc::Sender<()>,
@@ -112,18 +109,11 @@ impl Grain for Ticks {
 
 impl Pinned for Ticks {}
 
-duplicate! {
-    [
-        handle_trait maybe_send;
-        [LocalHandle] [];
-        [Handle] [+ Send];
-    ]
-    impl<C> handle_trait<Tick, C> for Ticks {
-        fn handle(&mut self, _: Tick, _: &mut C) -> impl Future<Output = Result<u32, Infallible>> maybe_send {
-            self.count += 1;
-            let _test_gone = self.ticked.send(());
-            ready(Ok(self.count))
-        }
+impl<C> LocalHandle<Tick, C> for Ticks {
+    fn handle(&mut self, _: Tick, _: &mut C) -> impl Future<Output = Result<u32, Infallible>> {
+        self.count += 1;
+        let _test_gone = self.ticked.send(());
+        ready(Ok(self.count))
     }
 }
 

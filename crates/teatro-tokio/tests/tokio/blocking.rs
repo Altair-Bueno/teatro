@@ -17,11 +17,11 @@ use futures_util::future::poll_immediate;
 use teatro::Anywhere;
 use teatro::Blocking;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalBlocking;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Refusal;
@@ -91,7 +91,7 @@ trait MinerApi {
     fn beat() -> u32;
 }
 
-#[derive(Debug, Clone, Default, Dispatch)]
+#[derive(Debug, Clone, Default, LocalDispatch)]
 struct Miner;
 
 impl Grain for Miner {
@@ -101,7 +101,7 @@ impl Grain for Miner {
 
 impl Virtual for Miner {}
 
-impl<C: Blocking + Send> Handle<Mine, C> for Miner {
+impl<C: LocalBlocking> LocalHandle<Mine, C> for Miner {
     async fn handle(
         &mut self,
         Mine {
@@ -117,7 +117,7 @@ impl<C: Blocking + Send> Handle<Mine, C> for Miner {
     }
 }
 
-impl<C: Send> Handle<Beat, C> for Miner {
+impl<C> LocalHandle<Beat, C> for Miner {
     fn handle(&mut self, _: Beat, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(1))
     }

@@ -17,21 +17,18 @@ use teatro::Activated;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Caller;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalCallInto;
 use teatro::LocalCaller;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::SiloOnly;
 use teatro::Stateless;
@@ -75,7 +72,7 @@ trait CounterApi {
     fn add(n: u32) -> Counted;
 }
 
-#[derive(Debug, Default, LocalDispatch, Dispatch)]
+#[derive(Debug, Default, LocalDispatch)]
 struct Counter {
     total: u32,
     turns: u32,
@@ -98,28 +95,18 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-impl<C> Handle<Add, C> for Counter {
+impl<C> LocalHandle<Add, C> for Counter {
     fn handle(
         &mut self,
         Add { n }: Add,
         _: &mut C,
-    ) -> impl Future<Output = Result<Counted, Infallible>> + Send {
+    ) -> impl Future<Output = Result<Counted, Infallible>> {
         self.total += n;
         self.turns += 1;
         ready(Ok(Counted {
             total: self.total,
             turns: self.turns,
         }))
-    }
-}
-
-impl<C> LocalHandle<Add, C> for Counter {
-    fn handle(
-        &mut self,
-        add: Add,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<Counted, Infallible>> {
-        Handle::handle(self, add, cx)
     }
 }
 
@@ -132,7 +119,7 @@ trait FrontApi {
 
 /// Passes requests on to the counter sharing its key, awaiting the reply in
 /// its turn.
-#[derive(Debug, Default, Dispatch)]
+#[derive(Debug, Default, LocalDispatch)]
 struct Front;
 
 impl Grain for Front {
@@ -142,9 +129,9 @@ impl Grain for Front {
 
 impl Stateless for Front {}
 
-impl<C> Query<Add, C> for Front
+impl<C> LocalQuery<Add, C> for Front
 where
-    C: Activation<Interface = FrontApi> + Caller<CounterApi, Add> + Send,
+    C: Activation<Interface = FrontApi> + LocalCaller<CounterApi, Add>,
 {
     async fn query(&self, add: Add, cx: &mut C) -> Result<Counted, NoReply> {
         let counter = GrainId::new(*cx.id().key());
@@ -172,7 +159,7 @@ trait PoolApi {
 }
 
 /// A pool member counting its turns once started.
-#[derive(Debug, Default, Dispatch, Interfaces)]
+#[derive(Debug, Default, LocalDispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 struct Tally {
     started: bool,
@@ -186,18 +173,14 @@ impl Grain for Tally {
 
 impl Pinned for Tally {}
 
-impl<C> Handle<Activated, C> for Tally {
-    fn handle(
-        &mut self,
-        _: Activated,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+impl<C> LocalHandle<Activated, C> for Tally {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.started = true;
         ready(Ok(()))
     }
 }
 
-impl<C: Send> Handle<Take, C> for Tally {
+impl<C> LocalHandle<Take, C> for Tally {
     async fn handle(&mut self, Take { ms }: Take, _: &mut C) -> Result<u32, NoReply> {
         if !self.started {
             return Err(NoReply);

@@ -15,17 +15,18 @@ use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::runtime::Decodes;
 use teatro::system::Delivery;
+use teatro::system::LocalSubscriptions;
 use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Receive;
@@ -34,7 +35,6 @@ use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
-use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro_conformance::KitClaims;
@@ -134,7 +134,7 @@ impl Delivery<Peers> for Seen {
     type Context = ();
 }
 
-#[derive(Debug, Default, Clone, Dispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 struct Listener {
     heard: Vec<(u32, u32)>,
     seen: Vec<Presence<KitPeer>>,
@@ -153,7 +153,7 @@ impl teatro::Virtual for Listener {}
 
 type ListenerCx = Cx<Pool, ListenerApi>;
 
-impl Handle<Listen, ListenerCx> for Listener {
+impl LocalHandle<Listen, ListenerCx> for Listener {
     async fn handle(
         &mut self,
         Listen { stream }: Listen,
@@ -162,13 +162,13 @@ impl Handle<Listen, ListenerCx> for Listener {
         let me = cx.id().clone();
         let context = me.key() * 10;
         let subscribed =
-            Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
+            LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
                 .await;
         Ok(subscribed.is_ok())
     }
 }
 
-impl Handle<Unlisten, ListenerCx> for Listener {
+impl LocalHandle<Unlisten, ListenerCx> for Listener {
     async fn handle(
         &mut self,
         Unlisten { stream }: Unlisten,
@@ -176,37 +176,37 @@ impl Handle<Unlisten, ListenerCx> for Listener {
     ) -> Result<bool, NoReply> {
         let me = cx.id().clone();
         let unsubscribed =
-            Subscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me).await;
+            LocalSubscriptions::<Chatter, ListenerApi, Heard>::unsubscribe(cx, &stream, &me).await;
         Ok(unsubscribed.is_ok())
     }
 }
 
-impl Handle<Watch, ListenerCx> for Listener {
+impl LocalHandle<Watch, ListenerCx> for Listener {
     async fn handle(&mut self, _: Watch, cx: &mut ListenerCx) -> Result<bool, NoReply> {
         let me = cx.id().clone();
         let subscribed =
-            Subscriptions::<Peers, ListenerApi, Seen>::subscribe(cx, &(), &me, ()).await;
+            LocalSubscriptions::<Peers, ListenerApi, Seen>::subscribe(cx, &(), &me, ()).await;
         Ok(subscribed.is_ok())
     }
 }
 
-impl Handle<Deafen, ListenerCx> for Listener {
+impl LocalHandle<Deafen, ListenerCx> for Listener {
     fn handle(
         &mut self,
         Deafen { deaf }: Deafen,
         _: &mut ListenerCx,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         self.deaf = deaf;
         ready(Ok(()))
     }
 }
 
-impl Handle<Heard, ListenerCx> for Listener {
+impl LocalHandle<Heard, ListenerCx> for Listener {
     fn handle(
         &mut self,
         heard: Heard,
         _: &mut ListenerCx,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         ready(if self.deaf {
             self.missed += 1;
             Err(NoReply)
@@ -217,33 +217,25 @@ impl Handle<Heard, ListenerCx> for Listener {
     }
 }
 
-impl Handle<Seen, ListenerCx> for Listener {
+impl LocalHandle<Seen, ListenerCx> for Listener {
     fn handle(
         &mut self,
         Seen { presence }: Seen,
         _: &mut ListenerCx,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         self.seen.push(presence);
         ready(Ok(()))
     }
 }
 
-impl Query<Logged, ListenerCx> for Listener {
-    fn query(
-        &self,
-        _: Logged,
-        _: &mut ListenerCx,
-    ) -> impl Future<Output = Result<Log, NoReply>> + Send {
+impl LocalQuery<Logged, ListenerCx> for Listener {
+    fn query(&self, _: Logged, _: &mut ListenerCx) -> impl Future<Output = Result<Log, NoReply>> {
         ready(Ok((self.heard.clone(), self.seen.clone())))
     }
 }
 
-impl Query<Missed, ListenerCx> for Listener {
-    fn query(
-        &self,
-        _: Missed,
-        _: &mut ListenerCx,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+impl LocalQuery<Missed, ListenerCx> for Listener {
+    fn query(&self, _: Missed, _: &mut ListenerCx) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.missed))
     }
 }

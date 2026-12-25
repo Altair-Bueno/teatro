@@ -2,7 +2,6 @@
 //! bindings.
 
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::Interfaces;
 use teatro::LocalDispatch;
@@ -65,7 +64,7 @@ impl Delivery<Chatter> for Echoed {
     type Context = u32;
 }
 
-#[derive(Debug, Default, Clone, Dispatch, LocalDispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 struct Listener {
     heard: Vec<(u32, u32)>,
 }
@@ -101,7 +100,7 @@ trait LampReminders {
     fn dim();
 }
 
-#[derive(Debug, Default, Clone, Dispatch, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
 #[interfaces(LampReminders)]
 struct Lamp {
     dimmed: u32,
@@ -121,10 +120,6 @@ macro_rules! suite {
         $task:ty,
         $kind:ty,
         $flavor:ident,
-        $handle:ident,
-        $query:ident,
-        $subscriptions:ident,
-        $set_reminder:ident,
         $request:ident,
         { $($routes:tt)* },
         $($test:item),* $(,)?
@@ -136,12 +131,12 @@ macro_rules! suite {
             use teatro::Activation as _;
             use teatro::GrainId;
             use teatro::NoReply;
-            use teatro::$handle;
-            use teatro::$query;
-            use teatro::system::$set_reminder;
+            use teatro::LocalHandle;
+            use teatro::LocalQuery;
+            use teatro::system::LocalSetReminder;
             use teatro::system::ReminderName;
             use teatro::system::Schedule;
-            use teatro::system::$subscriptions;
+            use teatro::system::LocalSubscriptions;
             use teatro::system::Load;
             use teatro::system::Publish;
             use teatro::system::SpawnApi;
@@ -181,7 +176,7 @@ macro_rules! suite {
 
             type ListenerCx = teatro_silo::Cx<Node, ListenerApi>;
 
-            impl $handle<Listen, ListenerCx> for Listener {
+            impl LocalHandle<Listen, ListenerCx> for Listener {
                 async fn handle(
                     &mut self,
                     Listen { stream }: Listen,
@@ -189,11 +184,11 @@ macro_rules! suite {
                 ) -> Result<bool, NoReply> {
                     let me = cx.id().clone();
                     let context = me.key() * 10;
-                    let heard = $subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
+                    let heard = LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(
                         cx, &stream, &me, context,
                     )
                     .await;
-                    let echoed = $subscriptions::<Chatter, ListenerApi, Echoed>::subscribe(
+                    let echoed = LocalSubscriptions::<Chatter, ListenerApi, Echoed>::subscribe(
                         cx,
                         &stream,
                         &me,
@@ -204,7 +199,7 @@ macro_rules! suite {
                 }
             }
 
-            impl $handle<Heard, ListenerCx> for Listener {
+            impl LocalHandle<Heard, ListenerCx> for Listener {
                 fn handle(
                     &mut self,
                     heard: Heard,
@@ -216,7 +211,7 @@ macro_rules! suite {
                 }
             }
 
-            impl $handle<Echoed, ListenerCx> for Listener {
+            impl LocalHandle<Echoed, ListenerCx> for Listener {
                 fn handle(
                     &mut self,
                     echoed: Echoed,
@@ -228,7 +223,7 @@ macro_rules! suite {
                 }
             }
 
-            impl $query<Logged, ListenerCx> for Listener {
+            impl LocalQuery<Logged, ListenerCx> for Listener {
                 fn query(
                     &self,
                     _: Logged,
@@ -240,15 +235,15 @@ macro_rules! suite {
 
             type LampCx = teatro_silo::Cx<Node, LampApi>;
 
-            impl $handle<Light, LampCx> for Lamp {
+            impl LocalHandle<Light, LampCx> for Lamp {
                 async fn handle(&mut self, _: Light, cx: &mut LampCx) -> Result<(), NoReply> {
                     let soon = Schedule::once(core::time::Duration::from_millis(1));
-                    $set_reminder::<Lamp>::remind(cx, ReminderName::new("dim"), soon, Dim).await?;
+                    LocalSetReminder::<Lamp>::remind(cx, ReminderName::new("dim"), soon, Dim).await?;
                     Ok(())
                 }
             }
 
-            impl $handle<Dim, LampCx> for Lamp {
+            impl LocalHandle<Dim, LampCx> for Lamp {
                 fn handle(
                     &mut self,
                     _: Dim,
@@ -259,7 +254,7 @@ macro_rules! suite {
                 }
             }
 
-            impl $query<Dimmed, LampCx> for Lamp {
+            impl LocalQuery<Dimmed, LampCx> for Lamp {
                 fn query(
                     &self,
                     _: Dimmed,
@@ -398,10 +393,6 @@ suite!(
     teatro_silo::SendTask,
     teatro_silo::Shared,
     shared,
-    Handle,
-    Query,
-    Subscriptions,
-    SetReminder,
     request,
     {
         stored ListenerApi = Listener => listeners,
@@ -430,10 +421,6 @@ suite!(
     teatro_silo::LocalTask,
     teatro_silo::Local,
     local,
-    LocalHandle,
-    LocalQuery,
-    LocalSubscriptions,
-    LocalSetReminder,
     request_local,
     {
         ListenerApi => listeners.grains,

@@ -7,12 +7,10 @@ use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
 
-use duplicate::duplicate;
 use teatro::Accepts;
 use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
@@ -72,7 +70,7 @@ type Peers = TopicApi<Silos<KitPeer>>;
 
 /// A silo's topic of silo presence: hands every item to the test, if it
 /// watches.
-#[derive(Default, teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(Default, teatro::LocalDispatch)]
 #[dispatch(writes)]
 struct Watcher {
     seen: Option<UnboundedSender<Presence<KitPeer>>>,
@@ -85,23 +83,16 @@ impl Grain for Watcher {
 
 impl Pinned for Watcher {}
 
-duplicate! {
-    [
-        handle_trait maybe_send;
-        [LocalHandle] [];
-        [Handle] [+ Send];
-    ]
-    impl<C> handle_trait<Publish<Silos<KitPeer>>, C> for Watcher {
-        fn handle(
-            &mut self,
-            Publish(presence): Publish<Silos<KitPeer>>,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            if let Some(seen) = &self.seen {
-                let _test_gone = seen.send(presence);
-            }
-            ready(Ok(()))
+impl<C> LocalHandle<Publish<Silos<KitPeer>>, C> for Watcher {
+    fn handle(
+        &mut self,
+        Publish(presence): Publish<Silos<KitPeer>>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        if let Some(seen) = &self.seen {
+            let _test_gone = seen.send(presence);
         }
+        ready(Ok(()))
     }
 }
 

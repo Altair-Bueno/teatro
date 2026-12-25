@@ -14,15 +14,13 @@ use serde::Serialize;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Virtual;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
@@ -95,7 +93,7 @@ type Arrival = (
 );
 
 /// Sends frames down the channel of each peer.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 struct Wires {
     me: Peer,
     peers: Vec<(Peer, mpsc::UnboundedSender<Arrival>)>,
@@ -108,7 +106,7 @@ impl Grain for Wires {
 
 impl Pinned for Wires {}
 
-impl<S> Handle<Transmit<Buffer, Peer>, Cx<S, LinkApi<Buffer, Peer>>> for Wires
+impl<S> LocalHandle<Transmit<Buffer, Peer>, Cx<S, LinkApi<Buffer, Peer>>> for Wires
 where
     S: SharedSilo + Silo<Binding: Spawn + Sync, Cluster: Cluster<Buffer = Buffer, Peer = Peer>>,
 {
@@ -142,7 +140,7 @@ where
 }
 
 /// Says that the silo `RIGHT` has every grain.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 struct Fixed {
     me: Peer,
 }
@@ -154,59 +152,55 @@ impl Grain for Fixed {
 
 impl Pinned for Fixed {}
 
-impl<C: Send> Handle<Renew, C> for Fixed {
+impl<C> LocalHandle<Renew, C> for Fixed {
     fn handle(
         &mut self,
         _: Renew,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> {
         ready(Ok(Ok(Term::OPENING)))
     }
 }
 
-impl<C: Send> Handle<Leave, C> for Fixed {
-    fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
+impl<C> LocalHandle<Leave, C> for Fixed {
+    fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C: Send> Handle<Advertise<Buffer>, C> for Fixed {
+impl<C> LocalHandle<Advertise<Buffer>, C> for Fixed {
     fn handle(
         &mut self,
         _: Advertise<Buffer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C: Send> Query<Claim<Buffer, Peer>, C> for Fixed {
+impl<C> LocalQuery<Claim<Buffer, Peer>, C> for Fixed {
     fn query(
         &self,
         _: Claim<Buffer, Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, NoReply>> {
         let granted = self.me == RIGHT;
         ready(Ok(granted.then_some(()).ok_or(Claimed(RIGHT))))
     }
 }
 
-impl<C: Send> Query<Release<Buffer>, C> for Fixed {
-    fn query(
-        &self,
-        _: Release<Buffer>,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+impl<C> LocalQuery<Release<Buffer>, C> for Fixed {
+    fn query(&self, _: Release<Buffer>, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C: Send> Query<Locate<Buffer, Peer>, C> for Fixed {
+impl<C> LocalQuery<Locate<Buffer, Peer>, C> for Fixed {
     fn query(
         &self,
         _: Locate<Buffer, Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Located<Peer>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Located<Peer>, NoReply>> {
         ready(Ok(Located::At(RIGHT)))
     }
 }
