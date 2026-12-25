@@ -33,6 +33,7 @@ use crate::CounterApi;
 use crate::FENCE_MARGIN;
 use crate::HELD;
 use crate::Harness;
+use crate::Holding;
 use crate::Kit;
 use crate::KitFrame;
 use crate::KitInbox;
@@ -68,6 +69,7 @@ use crate::spawn_gate;
 use crate::steered_cluster;
 use crate::watched;
 use crate::watched_draining;
+use crate::watched_holding;
 use crate::watched_in;
 use crate::watched_with;
 
@@ -394,6 +396,47 @@ pub async fn calls_a_silo_sends_on_wait_for_no_reply<H: Harness>(binding: H::Bin
         let kind = received.frame.header.kind;
         assert!(!answered(kind), "the call was answered as {kind:?}");
     }
+}
+
+/// A link does not wait for the reply to a call that the silo sends on while
+/// that call is still on its way to where its grain lives.
+pub async fn calls_on_their_way_elsewhere_wait_for_no_reply<H: Harness>(binding: H::Binding) {
+    let (hold, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let ((left, _right, mut third), _running) = watched_holding::<H>(
+        binding.clone(),
+        Role::Host,
+        ClusterConfig::default(),
+        Tuning::LOOSE,
+        (None, None, None, None, None),
+        Some(Holding::Abreast(hold)),
+    );
+    let left = Client::new(left);
+    claim_as(left, THIRD, CALLED).await;
+    let Ok(answering) = called(left, RIGHT, CALLED).await else {
+        unreachable!("the silo declined the call");
+    };
+    let started = binding.now();
+    let replying = answering.reply(WITHIN).await;
+    let waited = binding.now().saturating_sub(started);
+    assert!(
+        replying.is_none(),
+        "a silo that holds no such grain replied"
+    );
+    assert!(waited < WITHIN / 2, "it waited {waited:?} for a reply");
+    let sent_on = in_time(&binding, "the call", async {
+        <H::Binding as Binding>::Channels::recv(&mut held).await
+    });
+    let Some(sent_on) = sent_on.await else {
+        unreachable!("the silo outlives the scenario");
+    };
+    let taken = <H::Binding as Binding>::Channels::try_send(&sent_on.decide, true);
+    assert!(
+        taken.is_ok(),
+        "the link let the call go before it was decided"
+    );
+    let (call, receipt) = comes(&binding, &mut third).await;
+    assert_eq!(call.header.kind, Kind::Call(CALL));
+    answer::<H::Binding>(&receipt, Ok(None));
 }
 
 /// A call whose answer brings the reply gives its turn at a full grain to the

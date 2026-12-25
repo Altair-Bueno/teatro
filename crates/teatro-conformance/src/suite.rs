@@ -378,6 +378,7 @@ macro_rules! conformance_tests {
             calls_whose_answer_is_lost_run_once,
             replies_to_calls_sent_on_go_to_their_caller,
             calls_a_silo_sends_on_wait_for_no_reply,
+            calls_on_their_way_elsewhere_wait_for_no_reply,
             replies_in_answers_free_what_their_call_held,
         );
         $crate::conformance_tests!(@blocking $harness;
