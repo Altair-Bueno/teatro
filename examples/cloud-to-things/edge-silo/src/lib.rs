@@ -11,7 +11,6 @@ extern crate alloc;
 
 pub mod unit;
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use bytes::Bytes;
@@ -26,6 +25,7 @@ use cloud_to_things_api::SetPower;
 use cloud_to_things_api::StartSampling;
 use cloud_to_things_api::StopSampling;
 use cloud_to_things_api::Telemetry;
+use cloud_to_things_api::Timestamp;
 use cloud_to_things_edge::device::ConfiguredDevices;
 use cloud_to_things_edge::device::Device;
 use cloud_to_things_edge::device::DeviceConfig;
@@ -35,8 +35,7 @@ use cloud_to_things_runtime::EdgeDeployment;
 use cloud_to_things_runtime::Exit;
 use cloud_to_things_runtime::StartError;
 use cloud_to_things_runtime::certificates::CLOUD_IDENTITY;
-use cloud_to_things_runtime::silo;
-use teatro::system::SpawnApi;
+use cloud_to_things_runtime::wall_clock;
 use teatro::system::StreamApi;
 use teatro::system::TopicApi;
 use teatro_postcard::Postcard;
@@ -51,28 +50,28 @@ use teatro_router::beyond::RouteTable;
 use teatro_router::beyond::Routes;
 use teatro_router::beyond::RoutesApi;
 use teatro_router::local::LocalBorderApi;
-use teatro_router::local::LocalBorderConfig;
 use teatro_router::local::LocalExports;
-use teatro_router::local::pin_border;
+use teatro_router::part;
 use teatro_router_certificate::CertificateAuthenticator;
 use teatro_router_tonic::serve_local;
-use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::ClockApi;
-use teatro_silo::ClockConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::HostConfig;
-use teatro_silo::Joining;
-use teatro_silo::Local;
-use teatro_silo::LocalTask;
-use teatro_silo::Network;
 use teatro_silo::Publisher;
-use teatro_silo::RemindersConfig;
 use teatro_silo::Running;
 use teatro_silo::StoredConfig;
 use teatro_silo::Undeliverable;
-use teatro_silo::local;
+use teatro_silo::cluster::Membership;
+use teatro_silo::part::Clock;
+use teatro_silo::part::Keyed;
+use teatro_silo::part::Pinned;
+use teatro_silo::part::Reminders;
+use teatro_silo::part::Remote;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::StartConfig;
+use teatro_silo::part::Stored;
+use teatro_silo::part::Undelivered;
 use teatro_tokio::TokioChannels;
 use teatro_tokio::TokioLocal;
 use teatro_tonic::Listener;
@@ -93,27 +92,59 @@ use tokio::task::JoinHandle;
 use crate::unit::ADDRESS;
 use crate::unit::SimulatedUnit;
 
-silo! {
+/// What joins an edge silo to its cluster of one: links over gRPC to the cloud,
+/// and no directory beyond its routes.
+type EdgeCluster = Membership<Peer, Postcard, TonicLink, Beyond<Alone<Bytes, Peer>>>;
+
+teatro_silo::silo! {
     /// A silo at the edge. It hosts the grains of the devices wired to it,
     /// reaches nothing in the cloud but the streams of their telemetry, and
     /// is the border the cloud calls them through.
-    Edge on TokioLocal {
-        spawner: SpawnApi<LocalTask>,
-        database: DatabaseApi,
-        buses: HvacBusApi,
-        devices: stored DeviceApi as Device,
-        device_settings: DeviceSettingsApi,
-        device_reminders: SetReminderApi<DeviceApi, _>,
-        sensors: stored SensorApi as Sensor,
-        sensor_reminders: SetReminderApi<SensorApi, _>,
-        clock: ClockApi<Local>,
-        telemetry: TopicApi<Telemetry>,
-        telemetry_streams: StreamApi<Telemetry>,
-        authenticate: AuthenticateApi<CloudCallers>,
-        authorize: AuthorizeApi<CloudCallers>,
-        attributes: AttributesApi<CloudCallers>,
-        border: LocalBorderApi<TokioChannels, CloudCallers>,
-        table: RoutesApi<Peer>,
+    #[derive(Debug)]
+    pub struct Edge on TokioLocal in EdgeCluster {
+        /// The database file of the silo.
+        database: pinned DatabaseApi => Database,
+        /// The buses of the units wired here, one for each.
+        buses: pinned HvacBusApi => HvacBus<SimulatedUnit> by Keyed<HvacBus<SimulatedUnit>>,
+        /// The devices.
+        devices: stored DeviceApi as Device in TursoStore<Postcard>,
+        /// How the devices are driven.
+        device_settings: pinned DeviceSettingsApi => ConfiguredDevices,
+        /// The reminders of the devices.
+        device_reminders: reminders DeviceApi in TursoStore<Postcard>,
+        /// The sensors.
+        sensors: stored SensorApi as Sensor in TursoStore<Postcard>,
+        /// The reminders of the sensors.
+        sensor_reminders: reminders SensorApi in TursoStore<Postcard>,
+        /// The clock of the reminders.
+        clock: clock,
+        /// Publishes to the streams of the cloud.
+        telemetry: hosted TopicApi<Telemetry> => Publisher<Telemetry>
+            by Pinned<Publisher<Telemetry>>,
+        /// The streams of the cloud.
+        telemetry_streams: remote StreamApi<Telemetry>,
+        /// Tells who calls, by certificate.
+        authenticate: pinned AuthenticateApi<CloudCallers> => CertificateAuthenticator<CloudCallers>,
+        /// Tells what a caller may do.
+        authorize: pinned AuthorizeApi<CloudCallers> => PermitExported<CloudCallers>,
+        /// What is known of the callers.
+        attributes: pinned AttributesApi<CloudCallers> => AttributeTable<CloudCallers>,
+        /// The border that the cloud calls through.
+        border: hosted LocalBorderApi<TokioChannels, CloudCallers>
+            by part::Border<SiloOf<Edge>, CloudCallers>,
+        /// Where the grains of the cloud are.
+        table: pinned RoutesApi<Peer> => RouteTable<Peer>,
+        /// The frames that reached no grain.
+        undelivered: undelivered,
+    }
+}
+
+/// The dates of the cloud's certificate are read off the wall clock.
+impl teatro::Clock for SiloOf<Edge> {
+    type Instant = Timestamp;
+
+    fn now(&self) -> Timestamp {
+        wall_clock()
     }
 }
 
@@ -138,13 +169,11 @@ pub struct Border {
 /// An edge silo that started, on the thread of its binding.
 #[derive(Debug)]
 pub struct EdgeSilo {
-    /// The silo.
-    pub silo: &'static Edge,
     /// Its address among its peers.
     pub me: Peer,
     /// The frames that reached no grain through this silo, until taken.
     pub undelivered: Option<UnboundedReceiver<Undeliverable<Peer>>>,
-    running: Running<Edge>,
+    running: Running<SiloOf<Edge>>,
     stop_border: oneshot::Sender<()>,
     border_served: JoinHandle<()>,
 }
@@ -193,29 +222,49 @@ impl EdgeSilo {
         } = border;
         let seed = teatro_tokio::seed()?;
         let me = listener.me().clone();
-        let mut boot = Boot::new();
         let grains = Database::open(database, &DatabaseConfig::default()).await?;
-        let links = TonicLink::new(me.clone(), &settings);
-        let directory = Beyond::new(seed, Alone::<Bytes, Peer>::new());
-        let joining = Joining {
+        let cluster = Membership {
             me: me.clone(),
             codec: Postcard,
             seed,
             config: deployment.cluster.clone(),
-            links: local::pin_all(&mut boot, HostConfig::default(), links),
-            directory: local::pin_all(&mut boot, HostConfig::default(), directory),
+            host: HostConfig::default(),
+            links: TonicLink::new(me.clone(), &settings),
+            directory: Beyond::new(seed, Alone::new()),
+            listener: (),
+            upkeep: (),
         };
-        let network = local::network(&mut boot, joining);
-        let (silo, reports) = assemble(
-            &mut boot,
-            binding.clone(),
-            deployment,
-            devices,
-            network,
-            grains,
-            (units, &clouds),
-        );
-        let running = boot.start(silo)?;
+        let (undelivered, reports) = unbounded_channel();
+        let stored = StoredConfig::builder().grains(deployment.grains).build();
+        let store = TursoStore::new(Postcard, &TursoConfig::default());
+        let buses = units
+            .into_iter()
+            .map(|(device, unit)| (device, HvacBus::new(unit, ADDRESS)));
+        let edge = Edge {
+            cluster,
+            database: Pinned::new(grains),
+            buses: Keyed::new(buses),
+            devices: Stored::new(store.clone()).with(stored),
+            device_settings: Pinned::new(ConfiguredDevices(devices)),
+            device_reminders: Reminders::new(store.clone()),
+            sensors: Stored::new(store.clone()).with(stored),
+            sensor_reminders: Reminders::new(store),
+            clock: Clock::default(),
+            telemetry: Pinned::new(Publisher::default()),
+            telemetry_streams: Remote::default().with(deployment.grains),
+            authenticate: Pinned::new(CertificateAuthenticator::default()),
+            authorize: Pinned::new(PermitExported::to([CLOUD_IDENTITY])),
+            // Nothing is known about a peer besides its certificate.
+            attributes: Pinned::new(AttributeTable::new()),
+            border: part::Border::new(exports()),
+            table: Pinned::new(RouteTable::new(routes(&clouds))),
+            undelivered: Undelivered::new(move |lost: &Undeliverable<Peer>| {
+                let _nobody_listens = undelivered.send(lost.clone());
+            }),
+        };
+        let config = StartConfig::builder().silo(deployment.silo).build();
+        let running = edge.start_with(binding.clone(), config)?;
+        let silo = running.handle();
         let (stop_border, stopped) = oneshot::channel::<()>();
         let border_served = binding.spawn_local(async move {
             let shutdown = async {
@@ -224,7 +273,6 @@ impl EdgeSilo {
             let _stopped = serve_local(listener, silo, OutsideConfig::default(), shutdown).await;
         });
         Ok(Self {
-            silo,
             me,
             undelivered: Some(reports),
             running,
@@ -235,8 +283,8 @@ impl EdgeSilo {
 
     /// A client of the silo, reaching the grains of its devices.
     #[must_use]
-    pub const fn client(&self) -> Client<Edge> {
-        Client::new(self.silo)
+    pub const fn client(&self) -> Client<SiloOf<Edge>> {
+        self.running.client()
     }
 
     /// End the silo as `exit` says, telling how its drain went when it
@@ -256,66 +304,26 @@ impl EdgeSilo {
     }
 }
 
-/// Host every grain of the silo, which reports the frames that reached no
-/// grain on the receiver returned with it.
-fn assemble(
-    boot: &mut Boot<Edge>,
-    binding: TokioLocal,
-    deployment: &EdgeDeployment,
-    devices: DeviceConfig,
-    network: Network<Edge>,
-    grain_database: Database,
-    (units, clouds): (Vec<(DeviceId, SimulatedUnit)>, &[String]),
-) -> (&'static Edge, UnboundedReceiver<Undeliverable<Peer>>) {
-    let (undelivered, reports) = unbounded_channel();
-    let config = HostConfig::default;
-    let grains = || deployment.grains;
-    let bundle = || StoredConfig::builder().grains(grains()).build();
-    let store = TursoStore::new(Postcard, &TursoConfig::default());
-    let buses = units
-        .into_iter()
-        .map(|(device, unit)| (device, HvacBus::new(unit, ADDRESS)));
+/// The routes to the telemetry streams, at the cloud silos at `clouds`.
+fn routes(clouds: &[String]) -> Routes<Peer> {
     let mut peers = clouds.iter().map(|endpoint| Peer {
         endpoint: endpoint.clone(),
         // A border takes whatever incarnation a frame names.
         incarnation: 0,
     });
-    let routes = peers.next().map_or_else(Routes::new, |first| {
+    peers.next().map_or_else(Routes::new, |first| {
         Routes::new().every::<StreamApi<Telemetry>>(first, peers)
-    });
-    let border = LocalBorderConfig::builder().build();
-    // Nothing is known about a peer besides its certificate.
-    let known = AttributeTable::<CloudCallers>::new();
-    // What the cloud's own grains and shell ask of a device, and nothing else.
-    let exports = LocalExports::new()
+    })
+}
+
+/// What the cloud's own grains and shell ask of a device, and nothing else.
+fn exports() -> LocalExports<SiloOf<Edge>> {
+    LocalExports::new()
         .call::<DeviceApi, GetPower, _>(Postcard)
         .send::<DeviceApi, SetPower, _>(Postcard)
         .call::<SensorApi, GetReading, _>(Postcard)
         .call::<SensorApi, StartSampling, _>(Postcard)
-        .call::<SensorApi, StopSampling, _>(Postcard);
-    let silo = Box::leak(Box::new(Edge {
-        binding,
-        config: deployment.silo,
-        network,
-        undelivered,
-        spawner: local::spawner(boot, config()),
-        database: local::pin_all(boot, config(), grain_database),
-        buses: local::pin(boot, config(), buses),
-        devices: local::host_stored(boot, bundle(), &store),
-        device_settings: local::pin_all(boot, config(), ConfiguredDevices(devices)),
-        device_reminders: local::host_reminders(boot, RemindersConfig::default(), &store),
-        sensors: local::host_stored(boot, bundle(), &store),
-        sensor_reminders: local::host_reminders(boot, RemindersConfig::default(), &store),
-        clock: local::clock(boot, ClockConfig::default()),
-        telemetry: local::pin_all(boot, config(), Publisher::default()),
-        telemetry_streams: local::host_remote(boot, grains()),
-        authenticate: local::pin_all(boot, config(), CertificateAuthenticator::default()),
-        authorize: local::pin_all(boot, config(), PermitExported::to([CLOUD_IDENTITY])),
-        attributes: local::pin_all(boot, config(), known),
-        border: pin_border(boot, config(), border, exports),
-        table: local::pin_all(boot, config(), RouteTable::new(routes)),
-    }));
-    (silo, reports)
+        .call::<SensorApi, StopSampling, _>(Postcard)
 }
 
 #[cfg(test)]
