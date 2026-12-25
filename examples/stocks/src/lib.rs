@@ -61,8 +61,8 @@ pub trait StockApi {
     #[accepts]
     #[outcome(Fetch)]
     fn fetched(_: Fetched);
-    /// Stop refreshing and tell how many fetches have no answer yet.
-    fn stop() -> u64;
+    /// Stop refreshing.
+    fn stop();
 }
 
 /// What a `Stock` sends itself through its reminder. Being private, no caller
@@ -101,8 +101,6 @@ pub struct Stock {
     watching: bool,
     // Refreshes since a caller last asked for the price.
     unasked: u32,
-    // Fetches the exchange has not answered yet.
-    open: u64,
 }
 
 impl Grain for Stock {
@@ -158,9 +156,7 @@ where
         // back as `Fetched`, a turn of its own.
         cx.call_into(&exchange, fetch, &me, ())
             .await
-            .map_err(|_undelivered| NoReply)?;
-        self.open += 1;
-        Ok(())
+            .map_err(|_undelivered| NoReply)
     }
 }
 
@@ -168,12 +164,12 @@ impl<C> Handle<Stop, C> for Stock
 where
     C: SetReminder<Self>,
 {
-    async fn handle(&mut self, _: Stop, cx: &mut C) -> Result<u64, NoReply> {
+    async fn handle(&mut self, _: Stop, cx: &mut C) -> Result<(), NoReply> {
         if self.watching {
             cx.forget(REFRESH).await.map_err(|_not_forgotten| NoReply)?;
             self.watching = false;
         }
-        Ok(self.open)
+        Ok(())
     }
 }
 
@@ -186,7 +182,6 @@ where
         Fetched(answer): Fetched,
         _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.open = self.open.saturating_sub(1);
         // Without an answer the old quote stays. An answer that was overtaken
         // by a later one is dropped.
         if let Ok(quote) = answer
@@ -210,8 +205,6 @@ pub trait ExchangeApi {
     /// Quote number `number` of the symbol.
     #[query]
     fn fetch(number: u64) -> Quote;
-    /// Answered once the quotes asked before it have been given.
-    fn settle();
 }
 
 /// The simulated exchange, an outside resource the silo is wired to. Its
@@ -253,16 +246,6 @@ where
                 took: started.elapsed(),
             })
         }
-    }
-}
-
-// Not a query, so this turn waits for the queries the exchange is running.
-impl<C> Handle<Settle, C> for Exchange
-where
-    C: Send,
-{
-    fn handle(&mut self, _: Settle, _: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
-        ready(Ok(()))
     }
 }
 

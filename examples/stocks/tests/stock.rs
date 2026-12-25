@@ -80,7 +80,7 @@ fn a_stock_nobody_asks_for_forgets_its_reminder_until_the_next_reader() {
 }
 
 #[test]
-fn a_stopped_stock_forgets_its_reminder_and_tells_of_the_fetches_still_open() {
+fn a_stopped_stock_forgets_its_reminder_and_fetches_nothing_more() {
     let mut stage = Stage::<Stock>::new("ACME".to_owned());
     stage.on(Price).sets_reminder(REFRESH, schedule()).run();
     let me = GrainId::<StockApi>::new("ACME".to_owned());
@@ -90,9 +90,14 @@ fn a_stopped_stock_forgets_its_reminder_and_tells_of_the_fetches_still_open() {
         .calls_into::<_, _, _, Fetched>(&exchange, Fetch { number: 1 }, &me, ())
         .run();
 
-    stage.on(Stop).forgets(REFRESH).replies(1).run();
+    stage.on(Stop).forgets(REFRESH).run();
     // A refresh that was already on its way fetches nothing.
     stage.deliver(Refresh).run();
+    // The answer to the fetch before that still counts.
     stage.on(Fetched(Ok(quote(1)))).run();
-    stage.on(Stop).replies(0).run();
+    stage
+        .on(Price)
+        .sets_reminder(REFRESH, schedule())
+        .replies(Some(quote(1)))
+        .run();
 }

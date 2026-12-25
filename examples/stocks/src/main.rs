@@ -11,7 +11,6 @@ use stocks::Exchange;
 use stocks::ExchangeApi;
 use stocks::Price;
 use stocks::Quote;
-use stocks::Settle;
 use stocks::Stock;
 use stocks::StockApi;
 use stocks::Stop;
@@ -123,28 +122,17 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
     }
 
-    // A reminder kept in memory is lost with the silo, and so is the answer to
-    // a fetch still on its way. Stop both, so that nothing is left to lose.
+    // A reminder kept in memory is lost with the silo, and the drain would say
+    // so. It does wait for the fetches still on their way.
     for symbol in SYMBOLS {
-        stop(client, symbol).await?;
+        let stock = GrainId::<StockApi>::new(symbol.to_owned());
+        client.request(&stock, Stop).await?.reply().await?;
     }
     let drained = running.drain(DrainConfig::default()).await;
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
     writeln!(out, "Silo drained.")?;
-    Ok(())
-}
-
-// Forget the stock's reminder and wait until every fetch it sent is answered.
-async fn stop(client: Client<Node>, symbol: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let stock = GrainId::<StockApi>::new(symbol.to_owned());
-    let exchange = GrainId::<ExchangeApi>::new(symbol.to_owned());
-    while client.request(&stock, Stop).await?.reply().await? > 0 {
-        // The exchange answers this once it has given its quotes. An answer may
-        // still be on its way to the stock then, so ask the stock again.
-        client.request(&exchange, Settle).await?.reply().await?;
-    }
     Ok(())
 }
 

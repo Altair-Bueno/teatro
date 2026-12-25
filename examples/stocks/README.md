@@ -87,9 +87,8 @@ Silo drained.
    reminder sends it.
 2. [`src/main.rs`](src/main.rs): a standalone silo on tokio with the grains, the
    reminders and a clock, and the loop that prints the table. Before it drains,
-   it sends every stock `Stop`, which forgets the reminder and tells how many
-   fetches are still open. While some are, it sends the exchange `Settle`, a
-   writing turn, which waits for the quotes being fetched.
+   it sends every stock `Stop`, which forgets the reminder. The drain itself
+   waits for the quotes still being fetched, and hands them to their stocks.
 3. [`tests/stock.rs`](tests/stock.rs): the stock's logic, without a silo, an
    exchange or a clock.
 
@@ -108,6 +107,7 @@ Silo drained.
 
 - Reminders are kept in memory and end with the process, and so do the prices. A
   silo without a network encodes nothing, so it cannot keep reminders in a durable
-  store. So that its drain is clean, the program first stops every stock.
+  store. So that its drain is clean, the program first has every stock forget its
+  reminder.
 - A fetch that fails leaves the last price in place, with nothing but the `quote`
   number to tell how old it is.
