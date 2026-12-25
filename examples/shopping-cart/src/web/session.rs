@@ -15,12 +15,11 @@ use axum_extra::extract::cookie::SameSite;
 use sha2::Digest as _;
 use sha2::Sha256;
 use shopping_cart::SessionApi;
-use teatro_silo::silo::Client;
 use time::Duration;
 
 use super::App;
 use super::Failed;
-use crate::Node;
+use super::Grains;
 
 // Cookies are shared by all the ports of a host, so the name says whose it is.
 const COOKIE: &str = "shop-session";
@@ -69,7 +68,7 @@ fn now() -> Result<u64, Failed> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-async fn user(client: &Client<Node>, jar: &CookieJar) -> Result<Option<String>, Failed> {
+async fn user(client: &Grains, jar: &CookieJar) -> Result<Option<String>, Failed> {
     let Some(session) = presented(jar) else {
         return Ok(None);
     };
@@ -80,7 +79,7 @@ async fn user(client: &Client<Node>, jar: &CookieJar) -> Result<Option<String>, 
 /// Log `user` in with a new token, never with one the browser brought, and
 /// close the session it had.
 pub(super) async fn open(
-    client: &Client<Node>,
+    client: &Grains,
     jar: CookieJar,
     user: String,
 ) -> Result<CookieJar, Failed> {
@@ -103,7 +102,7 @@ pub(super) async fn open(
 }
 
 /// Close the session of the browser's cookie, if it has one.
-pub(super) async fn close(client: &Client<Node>, jar: &CookieJar) -> Result<(), Failed> {
+pub(super) async fn close(client: &Grains, jar: &CookieJar) -> Result<(), Failed> {
     if let Some(session) = presented(jar) {
         client.grain::<SessionApi>(session).close().await?;
     }

@@ -20,26 +20,16 @@ use shopping_cart::Session;
 use shopping_cart::SessionApi;
 use shopping_cart::User;
 use shopping_cart::UserApi;
-use teatro::system::spawn::SpawnApi;
 use teatro_postcard::Postcard;
-use teatro_silo::binding::SendTask;
-use teatro_silo::cluster::Standalone;
-use teatro_silo::host::Host;
-use teatro_silo::host::HostConfig;
-use teatro_silo::host::Stored;
-use teatro_silo::host::StoredConfig;
-use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
 use teatro_silo::lifecycle::Running;
-use teatro_silo::shared;
-use teatro_silo::silo::Client;
-use teatro_silo::silo::Silo;
-use teatro_silo::silo::SiloConfig;
+use teatro_silo::part::Pinned;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::Stored;
 use teatro_tokio::Tokio;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
-use teatro_turso::StoreGrain;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
 use tokio::net::TcpListener;
@@ -54,78 +44,34 @@ const ADDRESS: &str = "127.0.0.1:3000";
 // wherever the program is run.
 const DATABASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.data/shopping-cart.db");
 
-/// The silo: the process that hosts grains. It runs their turns on tokio and
-/// holds one host for each interface it serves.
-#[derive(Debug)]
-pub struct Node {
-    binding: Tokio,
-    config: SiloConfig,
-    // Starts the tasks that activations run in.
-    spawner: Host<SpawnApi<SendTask>, Self>,
-    // The one connection to the database file.
-    database: Host<DatabaseApi, Self>,
-    // The grains, each with the grain that stores its type.
-    carts: Stored<Cart, Self>,
-    products: Stored<Product, Self>,
-    users: Stored<User, Self>,
-    sessions: Stored<Session, Self>,
-}
-
-impl Silo for Node {
-    type Binding = Tokio;
-    type Flavor = teatro_silo::binding::Shared;
-    // This silo is on its own, without a cluster.
-    type Cluster = Standalone;
-
-    fn binding(&self) -> &Tokio {
-        &self.binding
-    }
-
-    fn config(&self) -> &SiloConfig {
-        &self.config
+teatro_silo::silo! {
+    /// The silo: the process that hosts grains. It runs their turns on tokio.
+    pub struct Node on Tokio {
+        /// The one connection to the database file.
+        database: pinned DatabaseApi => Database,
+        /// The carts, in that database, as are the grains below.
+        carts: stored CartApi => Cart in TursoStore<Postcard>,
+        /// The stock of each product.
+        products: stored ProductApi => Product in TursoStore<Postcard>,
+        /// The password of each name.
+        users: stored UserApi => User in TursoStore<Postcard>,
+        /// The logins.
+        sessions: stored SessionApi => Session in TursoStore<Postcard>,
     }
 }
-
-// Which field serves which interface.
-teatro_silo::routes!(Node {
-    SpawnApi<SendTask> => spawner,
-    DatabaseApi => database,
-    stored CartApi = Cart => carts,
-    stored ProductApi = Product => products,
-    stored UserApi = User => users,
-    stored SessionApi = Session => sessions,
-});
-teatro_silo::tasks!(Node {
-    pinned Database,
-    virtual Cart,
-    virtual Product,
-    virtual User,
-    virtual Session,
-    pinned StoreGrain<Cart, Postcard>,
-    pinned StoreGrain<Product, Postcard>,
-    pinned StoreGrain<User, Postcard>,
-    pinned StoreGrain<Session, Postcard>,
-});
 
 /// Start the silo, with its grains kept in the database file at `path`.
-async fn start(path: &str) -> Result<(&'static Node, Running<Node>), Box<dyn Error + Send + Sync>> {
+async fn start(path: &str) -> Result<Running<SiloOf<Node>>, Box<dyn Error + Send + Sync>> {
     let database = Database::open(path, &DatabaseConfig::default()).await?;
     let store = TursoStore::new(Postcard, &TursoConfig::default());
-
-    let mut boot = Boot::new();
-    // A silo lives as long as the program, so it is leaked on purpose.
-    let node: &'static Node = Box::leak(Box::new(Node {
-        binding: Tokio::current()?,
-        config: SiloConfig::default(),
-        spawner: shared::spawner(&mut boot, HostConfig::default()),
-        database: shared::pin_all(&mut boot, HostConfig::default(), database),
-        carts: shared::host_stored(&mut boot, StoredConfig::default(), &store),
-        products: shared::host_stored(&mut boot, StoredConfig::default(), &store),
-        users: shared::host_stored(&mut boot, StoredConfig::default(), &store),
-        sessions: shared::host_stored(&mut boot, StoredConfig::default(), &store),
-    }));
-    let running = boot.start(node)?;
-    Ok((node, running))
+    let node = Node {
+        database: Pinned::new(database),
+        carts: Stored::new(store.clone()),
+        products: Stored::new(store.clone()),
+        users: Stored::new(store.clone()),
+        sessions: Stored::new(store),
+    };
+    Ok(node.start(Tokio::current()?)?)
 }
 
 #[tokio::main]
@@ -143,8 +89,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Some(directory) = Path::new(DATABASE).parent() {
         fs::create_dir_all(directory)?;
     }
-    let (node, running) = start(DATABASE).await?;
-    let router = web::router(Client::new(node)).await?;
+    let running = start(DATABASE).await?;
+    let router = web::router(running.client()).await?;
 
     let address = listener.local_addr()?;
     info!(%address, "Shop open");

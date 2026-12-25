@@ -28,6 +28,7 @@ use shopping_cart::CartApi;
 use shopping_cart::PasswordHash;
 use shopping_cart::ProductApi;
 use shopping_cart::item;
+use teatro_silo::part::SiloOf;
 use teatro_silo::silo::Client;
 use tower_http::csrf::CsrfLayer;
 use tracing::error;
@@ -35,10 +36,13 @@ use tracing::error;
 use self::session::Shopper;
 use crate::Node;
 
+/// How the pages ask the grains.
+type Grains = Client<SiloOf<Node>>;
+
 /// What every request can reach.
 #[derive(Clone)]
 struct App {
-    client: Client<Node>,
+    client: Grains,
     // What a login with an unknown name is checked against, so that it does the
     // same work as one with a wrong password.
     decoy: PasswordHash,
@@ -49,7 +53,7 @@ struct App {
 /// # Errors
 ///
 /// When the system gives no random bytes, or hashing them fails.
-pub async fn router(client: Client<Node>) -> Result<Router, Box<dyn Error + Send + Sync>> {
+pub async fn router(client: Grains) -> Result<Router, Box<dyn Error + Send + Sync>> {
     let decoy = account::decoy().await?;
     Ok(Router::new()
         .route("/", get(shop))

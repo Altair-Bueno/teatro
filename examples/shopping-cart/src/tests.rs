@@ -14,7 +14,7 @@ use axum::http::header;
 use http_body_util::BodyExt as _;
 use teatro_silo::lifecycle::DrainConfig;
 use teatro_silo::lifecycle::Running;
-use teatro_silo::silo::Client;
+use teatro_silo::part::SiloOf;
 use tempfile::TempDir;
 use tower::ServiceExt as _;
 
@@ -27,7 +27,7 @@ type Failure = Box<dyn Error + Send + Sync>;
 /// A shop that is open until [`close`](Self::close).
 struct Shop {
     router: Router,
-    running: Running<Node>,
+    running: Running<SiloOf<Node>>,
     // Removed, with the database in it, when the test ends.
     _directory: TempDir,
 }
@@ -53,9 +53,9 @@ impl Shop {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("shop.db");
         let path = path.to_str().ok_or("the path is not UTF-8")?;
-        let (node, running) = start(path).await?;
+        let running = start(path).await?;
         Ok(Self {
-            router: web::router(Client::new(node)).await?,
+            router: web::router(running.client()).await?,
             running,
             _directory: directory,
         })
