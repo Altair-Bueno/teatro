@@ -34,6 +34,7 @@ use teatro_silo::Awaiting;
 use teatro_silo::Binding as _;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
@@ -190,7 +191,7 @@ async fn orchard(idle: Option<Duration>) -> Client<Orchard> {
         .expect("a database");
     let store = TursoStore::new(Postcard, &TursoConfig::default());
     let mut boot = Boot::new();
-    let silo: &'static Orchard = Box::leak(Box::new(Orchard {
+    let silo = Orchard {
         binding: Tokio::current().expect("a tokio runtime"),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
@@ -206,9 +207,9 @@ async fn orchard(idle: Option<Duration>) -> Client<Orchard> {
         stored_pears: shared::pin_all(&mut boot, HostConfig::default(), store.grain()),
         scanned_apples: shared::pin_all(&mut boot, HostConfig::default(), store.scanner()),
         databases: shared::pin_all(&mut boot, HostConfig::default(), database),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    Client::new(silo)
+    };
+    let running = boot.start(silo).expect("the binding refused a grain");
+    running.client()
 }
 
 #[expect(clippy::expect_used, reason = "an undelivered request fails the test")]
@@ -336,13 +337,13 @@ const IDLE: Duration = Duration::from_millis(100);
 
 /// A local silo on the current runtime keeping its apple tallies in SQLite.
 #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
-async fn grove() -> &'static Grove {
+async fn grove() -> Held<Grove> {
     let database = Database::memory(&DatabaseConfig::default())
         .await
         .expect("a database");
     let store = TursoStore::new(Postcard, &TursoConfig::default());
     let mut boot = Boot::new();
-    let silo: &'static Grove = Box::leak(Box::new(Grove {
+    let silo = Grove {
         binding: TokioLocal::current().expect("a tokio runtime"),
         config: SiloConfig::default(),
         spawner: local::spawner(&mut boot, HostConfig::default()),
@@ -352,15 +353,15 @@ async fn grove() -> &'static Grove {
         ),
         stored_apples: local::pin_all(&mut boot, HostConfig::default(), store.grain()),
         databases: local::pin_all(&mut boot, HostConfig::default(), database),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    silo
+    };
+    let running = boot.start(silo).expect("the binding refused a grain");
+    running.handle()
 }
 
 #[tokio::test]
 async fn a_grain_that_clears_itself_leaves_nothing_in_sqlite_to_reload() {
     let silo = grove().await;
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
 
     silo.binding()
         .run_until(async {
@@ -383,7 +384,7 @@ async fn a_grain_that_clears_itself_leaves_nothing_in_sqlite_to_reload() {
 #[tokio::test]
 async fn a_retired_grain_on_a_local_silo_reloads_from_sqlite() {
     let silo = grove().await;
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
 
     silo.binding()
         .run_until(async {

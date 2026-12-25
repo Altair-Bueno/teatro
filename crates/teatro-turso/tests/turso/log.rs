@@ -570,13 +570,14 @@ teatro_silo::tasks!(Keeper {
 async fn append_and_die(file: &str) {
     let log = open(file).await;
     let mut boot = Boot::new();
-    let silo: &'static Keeper = Box::leak(Box::new(Keeper {
+    let silo = Keeper {
         binding: Tokio::current().unwrap(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         logs: shared::pin_all(&mut boot, HostConfig::default(), log),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    };
+    let running = boot.start(silo).expect("the binding refused a grain");
+    let silo = &running.handle();
     let lamp = line(b"lamp");
     let messages = vec![message(&lamp, b"on"), message(&lamp, b"off")];
     let log = GrainId::<LogApi>::new(());

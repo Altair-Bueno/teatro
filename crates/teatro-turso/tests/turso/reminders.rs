@@ -46,6 +46,7 @@ use teatro_silo::ClockConfig;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -193,7 +194,7 @@ fn process<T>(
     file: &Scratch,
     since_epoch: Duration,
     ahead: Duration,
-    life: impl AsyncFnOnce(&'static Tower) -> T,
+    life: impl AsyncFnOnce(Held<Tower>) -> T,
 ) -> T {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -224,7 +225,7 @@ fn process<T>(
                     directory: local::pin_all(&mut boot, config(), KitDirectory::new(ME)),
                 };
                 let network = local::network(&mut boot, joining);
-                let silo: &'static Tower = Box::leak(Box::new(Tower {
+                let silo = Tower {
                     binding,
                     config: SiloConfig::default(),
                     network: Some(network),
@@ -235,9 +236,9 @@ fn process<T>(
                     clock: local::clock(&mut boot, ClockConfig::default()),
                     reminders: local::host_reminders(&mut boot, RemindersConfig::default(), &store),
                     claims: local::pin_all(&mut boot, config(), KitClaims::default()),
-                }));
-                let _running = boot.start(silo).unwrap();
-                life(silo).await
+                };
+                let running = boot.start(silo).unwrap();
+                life(running.handle()).await
             })
             .await
     })
@@ -245,7 +246,7 @@ fn process<T>(
 
 impl Tower {
     async fn start(
-        &'static self,
+        silo: &Held<Self>,
         name: &'static str,
         due: Duration,
         period: Option<Duration>,
@@ -256,7 +257,7 @@ impl Tower {
             ReminderName::new(name),
         ));
         let start = Start::new(Schedule { due, period }, Gong::mail(Strike { n }));
-        let awaiting = Client::new(self)
+        let awaiting = Client::new(silo)
             .request_local(&reminder, start)
             .await
             .map_err(|_| CallError::Refused(Refusal::Other))
@@ -264,9 +265,9 @@ impl Tower {
         assert_eq!(awaiting.reply().await, Ok(()), "the reminder was refused");
     }
 
-    async fn struck(&'static self, n: u8) -> Option<Duration> {
+    async fn struck(silo: &Held<Self>, n: u8) -> Option<Duration> {
         let gong = GrainId::<GongApi>::new(GONG);
-        let awaiting = Client::new(self)
+        let awaiting = Client::new(silo)
             .request_local(&gong, Struck { n })
             .await
             .map_err(|_| CallError::Refused(Refusal::Other))
@@ -288,8 +289,8 @@ fn file() -> Scratch {
 fn reminders_in_a_file_keep_their_deadlines_in_another_process(file: Scratch) {
     let started = process(&file, EPOCH, DUE * 3, async |silo| {
         let started = silo.binding.since_epoch().unwrap();
-        silo.start("once", DUE, None, 0).await;
-        silo.start("every", DUE, Some(DUE), 1).await;
+        Tower::start(&silo, "once", DUE, None, 0).await;
+        Tower::start(&silo, "every", DUE, Some(DUE), 1).await;
         started
     });
     let later = (EPOCH + DUE).saturating_sub(BEFORE_DUE);
@@ -300,12 +301,15 @@ fn reminders_in_a_file_keep_their_deadlines_in_another_process(file: Scratch) {
             .build()
             .eventually_after(
                 |span| silo.binding.sleep(span),
-                || async { silo.struck(0).await.is_some() && silo.struck(1).await.is_some() },
+                || async {
+                    Tower::struck(&silo, 0).await.is_some()
+                        && Tower::struck(&silo, 1).await.is_some()
+                },
             )
             .await;
         assert!(rang, "a reminder of the file did not fire");
         for n in [0, 1] {
-            let struck = silo.struck(n).await.unwrap();
+            let struck = Tower::struck(&silo, n).await.unwrap();
             assert!(
                 struck >= started + DUE,
                 "reminder {n} fired early: {struck:?}"

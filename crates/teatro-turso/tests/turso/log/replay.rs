@@ -379,7 +379,7 @@ impl Life {
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let replay = ReplayConfig::builder().retry_every(Duration::from_millis(10));
-        let silo: &'static Shop = Box::leak(Box::new(Shop {
+        let silo = Shop {
             binding: Tokio::current().unwrap(),
             config: SiloConfig::default(),
             spawner: shared::spawner(&mut boot, config()),
@@ -389,10 +389,10 @@ impl Life {
             outbox: shared::channel(&mut boot, replay.build()),
             log: shared::pin_all(&mut boot, config(), journal),
             codec: Postcard,
-        }));
+        };
         let running = boot.start(silo).expect("the silo starts");
         Self {
-            client: Client::new(silo),
+            client: running.client(),
             events,
             heard: Vec::new(),
             _running: running,
