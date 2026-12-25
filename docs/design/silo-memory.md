@@ -1,6 +1,6 @@
 # A stopped silo gives its memory back
 
-Backlog item 202. `Boot::start` is to take the silo by value, and the silo's memory is to come back once it is stopped and the last client and handle are dropped. Built: `Running::stop` ends every task of the silo ([lifecycle.rs](../../crates/teatro-silo/src/lifecycle.rs), "Stopping a silo"). The silo itself stays leaked, as the engine takes `&'static S`, in about 480 places of `teatro-silo` and 65 of other crates' sources.
+Backlog item 202. `Boot::start` is to take the silo by value, and the silo's memory is to come back once it is stopped and the last client and handle are dropped. Built: `Running::stop` ends every task of the silo ([lifecycle.rs](../../crates/teatro-silo/src/lifecycle.rs), "Stopping a silo"). The silo itself stays leaked: the engine passes on handles, `Held` for what runs and `Waiting` for what waits ([handle.rs](../../crates/teatro-silo/src/handle.rs)), but both still wrap a `&'static S`.
 
 ## What stays allocated today
 
@@ -29,7 +29,7 @@ Rejected: a weak `Client`, which costs an upgrade for each call and a new error;
 
 ## Code outside a grain
 
-`Running::handle`, which lends the leaked silo so far, is to give an owned, strong handle, and `Cx` gets a method that does the same; `Cx::share_silo` is a proposed name. What serves a silo from outside takes such a handle, where it takes `&'static S` today:
+`Running` gets a method that gives an owned, strong handle, `Running::handle` being the proposed name, and `Cx::share_silo` gives one instead of a `&'static S`. What serves a silo from outside takes such a handle, where it takes `&'static S` today:
 
 - `serve` and `serve_local` of `Listener` in teatro-tonic.
 - `serve` and `serve_local` of `NatsListener` and of the topic `HandOut`, and `Upkeep::run`, in teatro-nats.
@@ -39,25 +39,19 @@ Rejected: a weak `Client`, which costs an upgrade for each call and a new error;
 
 ## Cost, and what users notice
 
-**Cost.** One clone for each activation and task, a weak clone and an upgrade for each queued job or continued outcome, none for an awaited local call through a `Cx` or a reference already made. `Cx::new` runs for each turn, and a clone there would have every core write one counter for each message. So one `Cx` is kept for each activation, and cloned only for reads side by side. Its id, deadline and persistence are set for each turn, as a pinned grain that `pin_all` hosts serves every key. `mise run bench-save` before and `bench-compare` after, on several threads, must show no loss per message.
+**Cost.** One clone for each activation and task, a weak clone and an upgrade for each queued job or continued outcome, none for an awaited local call through a `Cx` or a reference already made. A clone in each turn would have every core write one counter for each message, so an activation keeps one `Cx`, and only reads side by side make their own. `mise run bench-save` before and `bench-compare` after, on several threads, must show no loss per message.
 
-**What users notice.** `cx.silo()` lends the silo, so a handler can't keep a field of it while it sends through `cx`, and clones a handle where it must. `Client` is no longer `Copy`. A silo in a `static` cell goes, which costs nothing as the engine needs `alloc` anyway. What a store kept in memory is gone with the silo. Blocking work that outlasts the stop must hold nothing of it. The memory comes back only once what [serves the silo from outside](#code-outside-a-grain) has shut down too.
+**What users notice.** A silo in a `static` cell goes, which costs nothing as the engine needs `alloc` anyway. What a store kept in memory is gone with the silo. Blocking work that outlasts the stop must hold nothing of it. The memory comes back only once what [serves the silo from outside](#code-outside-a-grain) has shut down too.
 
 ## Not settled
 
 The plan does not cover these, which the code has:
 
-- `Awaiting` and `Fencer` hold the silo too, and a user can keep both. Calls, awaited ones included, make an `Awaiting`, so it has to borrow the silo or hold no handle for such a call to cost no clone.
+- `Awaiting` and `Fencer` own a handle too, and a user can keep both.
 - A stateless grain has an activation for each request, so there one clone for each activation is one for each message.
 - `Silo::undelivered` is public and takes `&'static self`.
-- `Client::grain` copies the client into the reference. The reference is to borrow the client if the trial of step 2 shows that its traits allow it. Otherwise each reference made outside a grain costs a clone, which is accepted.
 
 ## Left to build, in order
 
-Nothing else in `teatro-silo` runs beside steps 1 and 2. Each step compiles alone.
-
-1. A type for the handle in fields and jobs, `Clone` but not `Copy`, that holds the `&'static S` for now and still gives it out where later steps need it, so that the compiler names every place that copied one; and readers that take `&S`. `Client` stops being `Copy` here.
-2. A `Cx` for each activation, a lending `cx.silo()` and `Cx::share_silo`, which hands out the `&'static S` for now, with the router, NATS and tonic crates adapted, and every other caller of `cx.silo()`. Try one crate first, for about an hour, and stop if handlers get noticeably worse to write. The trial also tries a reference of `Client::grain` that borrows the client.
-3. An alias for what waits in a queue, with an upgrade that always succeeds so far.
-4. `Ref` and `Weak` on `Binding`, the types switched, `Running::handle` returning that handle, what [serves a silo from outside](#code-outside-a-grain) taking a handle, `start` by value and the `Box::leak`s gone. Tests count the silo's drop after a clean stop, after one cut short with room still taken, with a client left, where the drop waits for the client, and after 100 restarts, where the bound of `silo_memory` becomes zero.
-5. The documents, the rustdoc of `Silo` and of teatro-embassy on leaking and `static` cells among them.
+1. `Ref` and `Weak` on `Binding`, the types switched, `Running::handle` added, what [serves a silo from outside](#code-outside-a-grain) taking a handle, `start` by value and the `Box::leak`s gone. Tests count the silo's drop after a clean stop, after one cut short with room still taken, with a client left, where the drop waits for the client, and after 100 restarts, where the bound of `silo_memory` becomes zero.
+2. The documents, the rustdoc of `Silo` and of teatro-embassy on leaking and `static` cells among them.
