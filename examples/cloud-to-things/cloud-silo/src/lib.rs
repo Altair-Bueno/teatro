@@ -343,8 +343,9 @@ impl CloudSilo {
     /// the drain went.
     pub async fn shut_down(mut self) -> Drained {
         self.chores.shutdown().await;
-        // Ends the listener to the peers and the lease watch last.
-        let drained = self.running.drain(DrainConfig::default()).await;
+        // Ends the listener to the peers and the lease watch too, also when
+        // the drain was cut short.
+        let drained = self.running.stop(DrainConfig::default()).await;
         // The border's server answers what the drain waited for.
         let _already_ended = self.stop_border.send(());
         let _ended = self.border_served.await;

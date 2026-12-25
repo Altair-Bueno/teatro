@@ -31,6 +31,7 @@ use cloud_to_things_runtime::shell::edge_shell;
 use cloud_to_things_runtime::trace::TraceArgs;
 use teatro_tokio::TokioLocal;
 use teatro_tonic::Listener;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tracing::info;
@@ -149,29 +150,37 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
         database = %database.display(),
         "edge silo started"
     );
+    let ran = shell(&mut silo, &name, edge.node.no_shell, tell, events).await;
+
+    // A silo whose shell failed ends as one that was told to shut down.
+    let exit = *ran.as_ref().unwrap_or(&Exit::ShutDown);
+    let drained = silo.end(exit).await;
+    tracing.finish().await?;
+    ran?;
+    if !drained.is_clean() {
+        return Err(format!("the silo's drain ended {drained:?}").into());
+    }
+    Ok(())
+}
+
+/// Run the shell of `silo`, or wait for Ctrl-C without one, until told how the
+/// silo ends. `events`, which `tell` feeds, are printed as they happen.
+async fn shell(
+    silo: &mut EdgeSilo,
+    name: &str,
+    no_shell: bool,
+    tell: UnboundedSender<String>,
+    events: UnboundedReceiver<String>,
+) -> Result<Exit, Box<dyn Error>> {
     let mut undelivered = silo.undelivered.take().ok_or("already taken")?;
     tokio::spawn(async move {
         while let Some(lost) = undelivered.recv().await {
             let _shell_gone = tell.send(format!("a message was lost: {:?}", lost.loss));
         }
     });
-    let (exit, failed) = if edge.node.no_shell {
+    if no_shell {
         tokio::signal::ctrl_c().await?;
-        (Exit::ShutDown, None)
-    } else {
-        match edge_shell(silo.client(), format!("{name}> "), events).await {
-            Ok(exit) => (exit, None),
-            Err(error) => (Exit::ShutDown, Some(error)),
-        }
-    };
-    let drained = silo.end(exit).await;
-    tracing.finish().await?;
-    if let Some(error) = failed {
-        return Err(error.into());
+        return Ok(Exit::ShutDown);
     }
-    if drained.is_clean() {
-        Ok(())
-    } else {
-        Err(format!("the silo's drain ended {drained:?}").into())
-    }
+    Ok(edge_shell(silo.client(), format!("{name}> "), events).await?)
 }

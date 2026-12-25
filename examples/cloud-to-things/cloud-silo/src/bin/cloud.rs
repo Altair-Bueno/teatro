@@ -79,6 +79,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
         edges = %silo.border.endpoint,
         "cloud silo started"
     );
+    let name = name.as_deref().unwrap_or("cloud");
+    let ran = run(&mut silo, name, cluster.node.no_shell).await;
+
+    // A silo whose shell failed ends as one that was told to shut down.
+    let exit = *ran.as_ref().unwrap_or(&Exit::ShutDown);
+    let drained = if exit == Exit::ShutDown {
+        silo.shut_down().await
+    } else {
+        Drained::default()
+    };
+    tracing.finish().await?;
+    ran?;
+    if !drained.is_clean() {
+        return Err(format!("the silo's drain ended {drained:?}").into());
+    }
+    Ok(())
+}
+
+/// Run the shell of `silo`, or wait for Ctrl-C without one, until told how the
+/// silo ends.
+async fn run(silo: &mut CloudSilo, name: &str, no_shell: bool) -> Result<Exit, Box<dyn Error>> {
     let (tell, events) = unbounded_channel();
     let mut undelivered = silo.undelivered.take().ok_or("already taken")?;
     tokio::spawn(async move {
@@ -86,29 +107,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let _shell_gone = tell.send(format!("a message was lost: {:?}", lost.loss));
         }
     });
-    let (exit, failed) = if cluster.node.no_shell {
+    if no_shell {
         tokio::signal::ctrl_c().await?;
-        (Exit::ShutDown, None)
-    } else {
-        let name = name.as_deref().unwrap_or("cloud");
-        let (client, me) = (silo.client(), silo.me.clone());
-        match cloud_shell(client, &me, &mut silo, format!("{name}> "), events).await {
-            Ok(exit) => (exit, None),
-            Err(error) => (Exit::ShutDown, Some(error)),
-        }
-    };
-    let drained = if exit == Exit::ShutDown {
-        silo.shut_down().await
-    } else {
-        Drained::default()
-    };
-    tracing.finish().await?;
-    if let Some(error) = failed {
-        return Err(error.into());
+        return Ok(Exit::ShutDown);
     }
-    if drained.is_clean() {
-        Ok(())
-    } else {
-        Err(format!("the silo's drain ended {drained:?}").into())
-    }
+    let (client, me) = (silo.client(), silo.me.clone());
+    Ok(cloud_shell(client, &me, silo, format!("{name}> "), events).await?)
 }
