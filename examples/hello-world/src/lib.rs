@@ -75,3 +75,8 @@ impl<C> Query<Greetings, C> for Hello {
         Ok(self.greetings)
     }
 }
+
+// The code of the README is compiled and run by the doctests.
+#[cfg(all(doctest, feature = "silo"))]
+#[doc = include_str!("../../../README.md")]
+struct Readme;

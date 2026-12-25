@@ -68,6 +68,21 @@
 //! | write a codec, or check what goes over the wire       | [`wire`]             |
 //! | write a runtime                                       | [`runtime`]          |
 //!
+//! # Build times
+//!
+//! A silo compiles much generic code in your own crate. If the first build
+//! takes long, you can ask for less debug information:
+//!
+//! ```toml
+//! [profile.dev]
+//! debug = "line-tables-only"
+//! ```
+//!
+//! On a silo with 10 virtual grains it took about 40 % off the compiler's work
+//! for that crate, and off the size of `target/`. A build after an edit takes
+//! about as long as before. The price: backtraces keep functions, files and
+//! lines, but a debugger no longer shows variables.
+//!
 //! # Features
 //!
 //! - `serde`: derives `Serialize` and `Deserialize` for [`Settled`], and for
