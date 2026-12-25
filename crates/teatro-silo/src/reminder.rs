@@ -17,7 +17,9 @@
 //!
 //! They stand for what follows, which you write for a silo of your own.
 //!
-//! A silo hosts its [clock](crate::clock), and for each grain interface
+//! A silo hosts its [clock](crate::clock), or [one of your
+//! own](crate::clock#a-clock-of-your-own) that its drains ask through
+//! [`drain_clock`](crate::local::drain_clock), and for each grain interface
 //! with reminders the hosts that [`local::host_reminders`](crate::local::host_reminders)
 //! or [`shared::host_reminders`](crate::shared::host_reminders) returns.
 //! [`routes!`](crate::routes) takes one line for each.

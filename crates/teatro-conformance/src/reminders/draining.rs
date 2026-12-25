@@ -33,6 +33,7 @@ use crate::Harness;
 use crate::Kit;
 use crate::LEFT;
 use crate::Outage;
+use crate::Pair;
 use crate::REMINDER_PERIOD;
 use crate::RESPONSE_TIMEOUT;
 use crate::RETIRING;
@@ -56,6 +57,7 @@ use crate::reminders_gone;
 use crate::reminders_held;
 use crate::save_gate;
 use crate::time;
+use crate::tuned_cluster;
 
 /// Due of the reminder the stop scenarios arm on [`LEFT`]: long after its
 /// reminder grain idled out.
@@ -173,13 +175,32 @@ pub(crate) async fn clock_handed_over<B: Binding>(drained: Client<Kit<B>>) {
 /// on the silo its reminder grain lives on next, as the drain hands it
 /// over, and fires there once, at its deadline.
 pub async fn one_shots_armed_on_a_drained_silo_fire_once<H: Harness>(binding: H::Binding) {
-    let (left, right, running) = draining_cluster::<H>(
-        binding.clone(),
-        Role::Host,
-        Role::Host,
-        None,
-        ClusterConfig::default(),
-    );
+    one_shot_moves_at_a_drain::<H>(binding, Tuning::LOOSE).await;
+}
+
+/// A [`ListClock`](crate::ListClock), written with what the engine offers
+/// everybody, hands its grains over as [`Clock`](teatro_silo::Clock) does.
+pub async fn one_shots_of_a_clock_written_from_scratch_fire_once_after_a_drain<H: Harness>(
+    binding: H::Binding,
+) {
+    let tuning = Tuning {
+        own_clock: true,
+        ..Tuning::LOOSE
+    };
+    one_shot_moves_at_a_drain::<H>(binding, tuning).await;
+}
+
+/// The silos of a cluster tuned so, where both host counters.
+fn two_hosts<H: Harness>(binding: H::Binding, tuning: Tuning) -> Pair<H::Binding> {
+    let roles = (Role::Host, Role::Host);
+    let config = ClusterConfig::default();
+    tuned_cluster::<H>(binding, roles, None, config, tuning, None, None)
+}
+
+/// Arm a one-shot on [`RIGHT`], which drains before it is due: it fires on
+/// [`LEFT`] once, at its deadline.
+async fn one_shot_moves_at_a_drain<H: Harness>(binding: H::Binding, tuning: Tuning) {
+    let (left, right, running) = two_hosts::<H>(binding.clone(), tuning);
     let (left, right) = (Client::new(left), Client::new(right));
     let due = REMINDER_PERIOD * 30;
     let armed = binding.now();
@@ -400,7 +421,26 @@ pub async fn reminders_armed_as_their_silo_drains_fire_once<H: Harness>(binding:
 pub async fn reminders_of_a_drained_silo_with_its_own_store_are_lost<H: Harness>(
     binding: H::Binding,
 ) {
-    let (left, right, running) = per_silo_cluster::<H>(binding.clone(), None);
+    one_shot_is_lost_at_a_drain::<H>(binding, false).await;
+}
+
+/// A drain counts the grain that a [`ListClock`](crate::ListClock) lost, as it
+/// does those of [`Clock`](teatro_silo::Clock).
+pub async fn drains_count_the_grains_a_clock_written_from_scratch_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    one_shot_is_lost_at_a_drain::<H>(binding, true).await;
+}
+
+/// Arm a one-shot on [`RIGHT`], whose store is its own, and drain it: the drain
+/// counts the grain, and the reminder does not fire on [`LEFT`].
+async fn one_shot_is_lost_at_a_drain<H: Harness>(binding: H::Binding, own_clock: bool) {
+    let tuning = Tuning {
+        per_silo_stores: true,
+        own_clock,
+        ..Tuning::LOOSE
+    };
+    let (left, right, running) = two_hosts::<H>(binding.clone(), tuning);
     let (left, right) = (Client::new(left), Client::new(right));
     let due = REMINDER_PERIOD * 30;
     time(right, 205, "once", adding(due, None, 1)).await;

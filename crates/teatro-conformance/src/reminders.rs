@@ -129,6 +129,7 @@ pub use clocks::drains_without_a_clock_return;
 pub use clocks::grains_a_full_clock_did_not_hear_of_are_told_again;
 pub use clocks::grains_told_by_a_drain_leave_a_full_clock;
 pub use clocks::lookouts_a_full_clock_did_not_hear_of_go_on_looking;
+pub use clocks::reminders_with_an_undrained_clock_do_not_start;
 pub use clocks::sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain;
 pub mod expiry;
 pub use expiry::messages_without_a_time_to_live_are_delivered_late;
@@ -2536,6 +2537,7 @@ macro_rules! reminder_tests {
             drains_a_full_clock_did_not_answer_wait_for_its_grains,
             drains_wait_for_a_grain_that_asked_anew_before_a_late_answer,
             drains_without_a_clock_return,
+            reminders_with_an_undrained_clock_do_not_start,
             periodic_firings_write_nothing_to_the_store,
             reminder_grains_save_their_table_as_they_idle_out,
             a_lost_deferred_save_repeats_the_last_firing_once,

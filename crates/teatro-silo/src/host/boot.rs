@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::any::TypeId;
 use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
@@ -20,6 +21,7 @@ use crate::cluster::BufferOf;
 use crate::cluster::Escort;
 use crate::cluster::PeerOf;
 use crate::cluster::Served;
+use crate::flavor::Flavor;
 use crate::host::Asker;
 use crate::host::Asks;
 use crate::host::ChannelsOf;
@@ -42,6 +44,10 @@ pub struct Boot<S: Silo> {
     routing: Vec<Routing<S>>,
     channels: Vec<Channel<S>>,
     store_ends: Option<&'static str>,
+    /// The first interface whose grains have reminders here.
+    reminds: Option<&'static str>,
+    /// The flavours whose clock the drains ask.
+    clocks: Vec<TypeId>,
     companions: Vec<Escort<S>>,
 }
 
@@ -138,6 +144,8 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("routing", &self.routing.len())
             .field("channels", &self.channels.len())
             .field("store_ends", &self.store_ends)
+            .field("reminds", &self.reminds)
+            .field("clocks", &self.clocks.len())
             .field("companions", &self.companions.len())
             .finish()
     }
@@ -178,6 +186,8 @@ impl<S: Silo> Boot<S> {
             routing: Vec::new(),
             channels: Vec::new(),
             store_ends: None,
+            reminds: None,
+            clocks: Vec::new(),
             companions: Vec::new(),
         }
     }
@@ -238,6 +248,26 @@ impl<S: Silo> Boot<S> {
         if self.store_ends.is_none() {
             self.store_ends = Some(interface);
         }
+    }
+
+    /// Refuse to start unless the drains ask the clock of the silo's flavour,
+    /// as the reminders of `interface` wait on it. The first interface is the
+    /// one a refusal names.
+    pub(crate) const fn reminds(&mut self, interface: &'static str) {
+        if self.reminds.is_none() {
+            self.reminds = Some(interface);
+        }
+    }
+
+    /// Note that the drains ask the clock of flavour `F`: `false` when they
+    /// did already.
+    pub(crate) fn asks_clock<F: Flavor>(&mut self) -> bool {
+        let clock = TypeId::of::<F>();
+        let first = !self.clocks.contains(&clock);
+        if first {
+            self.clocks.push(clock);
+        }
+        first
     }
 
     /// Run a task beside the silo, once everything else started.
@@ -409,12 +439,17 @@ impl<S: Silo> Boot<S> {
     /// before it keep running, and nothing can drain them. Any other
     /// [`NotStarted`] says what the silo lacks to join its cluster, such as a
     /// [spawner](NotStarted::NoSpawner), to run its
-    /// [persistent channel](crate::local::channel), or to host the
-    /// [subscribers](NotStarted::StoreEnds) of a topic, and then nothing was
-    /// started.
+    /// [persistent channel](crate::local::channel), to host the
+    /// [subscribers](NotStarted::StoreEnds) of a topic, or to host
+    /// [reminders](NotStarted::UndrainedClock), and then nothing was started.
     pub fn start(self, silo: &'static S) -> Result<Running<S>, NotStarted> {
         if let Some(interface) = self.store_ends {
             return Err(NotStarted::StoreEnds { interface });
+        }
+        if let Some(interface) = self.reminds
+            && !self.clocks.contains(&TypeId::of::<S::Flavor>())
+        {
+            return Err(NotStarted::UndrainedClock { interface });
         }
         if self.join.as_ref().is_some_and(|(spawns, _)| !spawns(silo)) {
             return Err(NotStarted::NoSpawner);
@@ -491,6 +526,19 @@ pub enum NotStarted {
         /// The name of the interface of the subscribers.
         interface: &'static str,
     },
+    /// The silo hosts the reminders of `interface`, but its drains would not
+    /// ask its clock to hand over the grains it wakes, and those would be lost
+    /// without a word. Host the clock with
+    /// [`local::clock`](crate::local::clock) or
+    /// [`shared::clock`](crate::shared::clock), of the
+    /// [flavour](Silo::Flavor) of the silo. For [a clock of your
+    /// own](crate::clock#a-clock-of-your-own), call
+    /// [`local::drain_clock`](crate::local::drain_clock) or
+    /// [`shared::drain_clock`](crate::shared::drain_clock).
+    UndrainedClock {
+        /// The name of the interface of the grains with reminders.
+        interface: &'static str,
+    },
 }
 
 impl From<Refused> for NotStarted {
@@ -521,8 +569,140 @@ impl fmt::Display for NotStarted {
                 "the subscribers of {interface} need a store that outlives the silo, as an outside \
                  source hands them their items"
             ),
+            Self::UndrainedClock { interface } => write!(
+                f,
+                "the reminders of {interface} wait on a clock that no drain asks: host it with \
+                 local::clock or shared::clock, or call local::drain_clock or shared::drain_clock \
+                 for a clock of your own"
+            ),
         }
     }
 }
 
 impl core::error::Error for NotStarted {}
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::string::ToString as _;
+    use core::time::Duration;
+
+    use teatro::system::SpawnApi;
+
+    use super::Boot;
+    use super::NotStarted;
+    use crate::binding::Capacity;
+    use crate::binding::Channels as _;
+    use crate::binding::Local;
+    use crate::binding::LocalTask;
+    use crate::binding::Shared;
+    use crate::clock::ClockApi;
+    use crate::cluster::Standalone;
+    use crate::config::SiloConfig;
+    use crate::host::Host;
+    use crate::silo::Silo;
+    use crate::still::Still;
+    use crate::still::Wires;
+
+    struct Node {
+        binding: Still,
+        config: SiloConfig,
+        spawner: Host<SpawnApi<LocalTask>, Self>,
+        clock: Host<ClockApi<Local>, Self>,
+    }
+
+    impl Silo for Node {
+        type Binding = Still;
+        type Flavor = Local;
+        type Cluster = Standalone;
+
+        fn binding(&self) -> &Still {
+            &self.binding
+        }
+
+        fn config(&self) -> &SiloConfig {
+            &self.config
+        }
+    }
+
+    crate::routes!(Node {
+        SpawnApi<LocalTask> => spawner,
+        ClockApi<Local> => clock,
+    });
+
+    /// What a host does to the boot of its silo.
+    type Hosts = fn(&mut Boot<Node>);
+
+    const REMINDERS: Hosts = |boot| boot.reminds("lamp");
+    const OTHER_REMINDERS: Hosts = |boot| boot.reminds("door");
+    const CLOCK: Hosts = |boot| crate::local::drain_clock(boot, Duration::ZERO);
+    const OTHER_FLAVOUR: Hosts = |boot| assert!(boot.asks_clock::<Shared>());
+
+    /// Boot a silo with `hosts`, in their order: how many flushes and counts of
+    /// a clock a drain runs, whether a grain was started, and why the silo did
+    /// not start, if it did not.
+    fn booted(hosts: &[Hosts]) -> ((usize, usize), bool, Option<NotStarted>) {
+        let (starts, mut started) = Wires::channel(Capacity::ONE);
+        let mut boot = Boot::new();
+        boot.defer(move |_| {
+            let _heard = Wires::try_send(&starts, ()).is_ok();
+            Ok(())
+        });
+        for host in hosts {
+            host(&mut boot);
+        }
+        let asked = (boot.drains.len(), boot.waits.moved.len());
+        let silo: &'static Node = Box::leak(Box::new(Node {
+            binding: Still(Duration::ZERO),
+            config: SiloConfig::default(),
+            spawner: Host::nothing(),
+            clock: Host::nothing(),
+        }));
+        let refused = boot.start(silo).err();
+        (asked, Wires::try_recv(&mut started).is_some(), refused)
+    }
+
+    #[test]
+    fn drains_ask_a_clock_once_however_often_it_is_registered() {
+        assert_eq!(booted(&[]), ((0, 0), true, None));
+        let orders: [&[Hosts]; 7] = [
+            &[CLOCK],
+            &[CLOCK, CLOCK],
+            &[CLOCK, REMINDERS],
+            &[REMINDERS, CLOCK],
+            &[CLOCK, CLOCK, REMINDERS],
+            &[CLOCK, REMINDERS, CLOCK],
+            &[REMINDERS, CLOCK, CLOCK],
+        ];
+        for (order, hosts) in orders.into_iter().enumerate() {
+            assert_eq!(booted(hosts), ((1, 1), true, None), "order {order}");
+        }
+    }
+
+    #[test]
+    fn reminders_whose_clock_no_drain_asks_start_nothing() {
+        let interface = "lamp";
+        let refused = NotStarted::UndrainedClock { interface };
+        let orders: [&[Hosts]; 3] = [
+            &[REMINDERS],
+            &[REMINDERS, OTHER_REMINDERS],
+            &[OTHER_FLAVOUR, REMINDERS],
+        ];
+        for (order, hosts) in orders.into_iter().enumerate() {
+            assert_eq!(
+                booted(hosts),
+                ((0, 0), false, Some(refused)),
+                "order {order}"
+            );
+        }
+        assert!(refused.to_string().contains("drain_clock"), "{refused}");
+    }
+
+    #[test]
+    fn drains_ask_the_clock_of_each_flavour() {
+        assert_eq!(
+            booted(&[OTHER_FLAVOUR, CLOCK, REMINDERS]),
+            ((1, 1), true, None)
+        );
+    }
+}

@@ -402,6 +402,7 @@ where
     Lookout<I, Q>: PinsAll<S, F> + Pinned<Interface = LookoutApi<I, Q>>,
     P: Scans<Reminders<I, Q>>,
 {
+    boot.reminds(I::NAME);
     let front = ReminderFront::<I, Q>::new(*config).pin_all(
         boot,
         config.front,
@@ -439,7 +440,9 @@ pub(super) mod shared {
     use crate::reminders::Fired;
 
     /// [`local::host_reminders`](crate::local::host_reminders) for `Send`
-    /// grains, on a silo that names `Shared` as its [`Flavor`](Silo::Flavor).
+    /// grains, on a silo that names `Shared` as its [`Flavor`](Silo::Flavor). It
+    /// starts only with [`shared::clock`](crate::shared::clock) or
+    /// [`shared::drain_clock`](crate::shared::drain_clock).
     pub fn host_reminders<I, S, Q, P>(
         boot: &mut Boot<S>,
         config: RemindersConfig,
@@ -477,6 +480,13 @@ pub(super) mod local {
     /// [clock](crate::clock). The store decides whether stops and firings
     /// follow a reminder grain to another silo, so there is no default: see
     /// [choose a store](crate::reminder#choose-a-store).
+    ///
+    /// The silo does not [start](Boot::start) unless its drains ask its clock,
+    /// which [`clock`](crate::local::clock) and
+    /// [`drain_clock`](crate::local::drain_clock) see to:
+    /// [`NotStarted::UndrainedClock`](crate::NotStarted::UndrainedClock). One
+    /// that never starts a reminder needs no clock with
+    /// [`ReminderHosts::nothing`].
     pub fn host_reminders<I, S, Q, P>(
         boot: &mut Boot<S>,
         config: RemindersConfig,

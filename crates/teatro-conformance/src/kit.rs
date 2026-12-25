@@ -1,6 +1,7 @@
 //! The kit of the suite: what its scenarios are run with.
 
 pub(crate) mod claims;
+pub(crate) mod clock;
 pub(crate) mod clusters;
 pub(crate) mod directory;
 pub(crate) mod grains;

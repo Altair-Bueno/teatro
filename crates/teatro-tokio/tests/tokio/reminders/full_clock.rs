@@ -221,9 +221,7 @@ impl Held1 {
         let config = ClockConfig::builder().retry(RETRY).host(mailbox).build();
         let (keep, holds) = mpsc::channel(1);
         let mut boot = Boot::new();
-        // Has the drains flush the clock the silo routes to, and ends as its
-        // host is dropped.
-        drop(shared::clock::<Tower>(&mut boot, config));
+        shared::drain_clock::<Tower>(&mut boot, config.retry);
         let clock = Held {
             clock: Clock::new(&config),
             holds,

@@ -108,7 +108,9 @@
 //!
 //! - The macro cannot name the store of a `stored` field that ends in `by`.
 //! - The word `hosted` says no kind.
-//! - A `clock` field that ends in `by` names no grain.
+//! - A `clock` field that ends in `by` names no grain. Its part also calls
+//!   [`drain_clock`](crate::shared::drain_clock), as [a clock of your
+//!   own](crate::clock#a-clock-of-your-own) says.
 //!
 //! On several threads such a part makes the task itself, with
 //! [`shared::pin_all_by`](crate::shared::pin_all_by), or the grain is named in

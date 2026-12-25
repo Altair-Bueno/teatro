@@ -443,12 +443,16 @@ fn count<S: Silo>(tells: &ReplySender<S>, lost: usize) -> bool {
     ChannelsOf::<S>::try_send(tells, Ok(Reply(Box::new(lost)))).is_ok()
 }
 
-/// Flush the clock when the silo drains, and wait until it holds no grain.
+/// Flush the clock when the silo drains, and wait until it holds no grain. Only
+/// the first call for a flavour counts: each wait would count the lost grains.
 fn on_drains<F, S>(boot: &mut Boot<S>, retry: Duration)
 where
     S: Route<ClockApi<F>>,
     F: Drains<S>,
 {
+    if !boot.asks_clock::<F>() {
+        return;
+    }
     boot.on_drain(move |silo| flush::<F, S>(silo, retry));
     boot.on_moved(move |silo, until| settled::<F, S>(silo, until, retry));
 }
@@ -531,8 +535,19 @@ pub(crate) mod shared {
         ReplySender<S>: Sync,
         <ChannelsOf<S> as Channels>::Sender<Vec<SendTask>>: Send,
     {
-        on_drains::<Shared, S>(boot, config.retry);
+        drain_clock(boot, config.retry);
         Clock::<Shared, ChannelsOf<S>>::new(&config).hosted(boot, config.host)
+    }
+
+    /// [`local::drain_clock`](crate::local::drain_clock) for a clock of `Send`
+    /// grains.
+    pub fn drain_clock<S>(boot: &mut Boot<S>, retry: Duration)
+    where
+        S: SharedRoute<ClockApi<Shared>> + Route<SpawnApi<SendTask>>,
+        ReplySender<S>: Sync,
+        <ChannelsOf<S> as Channels>::Sender<Vec<SendTask>>: Send,
+    {
+        on_drains::<Shared, S>(boot, retry);
     }
 }
 
@@ -547,8 +562,24 @@ pub(crate) mod local {
         S: Silo + Route<ClockApi<Local>> + Route<SpawnApi<LocalTask>>,
         Clock<Local, ChannelsOf<S>>: PinAll<S, Interface = ClockApi<Local>>,
     {
-        on_drains::<Local, S>(boot, config.retry);
+        drain_clock(boot, config.retry);
         Clock::<Local, ChannelsOf<S>>::new(&config).hosted(boot, config.host)
+    }
+
+    /// Has the drains of the silo [flush](crate::clock::Flush) the clock it
+    /// routes, whoever wrote it, and then ask it which grains it
+    /// [gave up](crate::clock::Settle).
+    ///
+    /// Call it for [a clock of your own](crate::clock#a-clock-of-your-own),
+    /// before or after you host it. [`clock`](crate::local::clock) does so
+    /// itself. A drain asks a clock that had no room again after `retry`, as
+    /// [`ClockConfig::retry`] says for the clock of this crate. The first call
+    /// for a silo counts, and later ones change nothing.
+    pub fn drain_clock<S>(boot: &mut Boot<S>, retry: Duration)
+    where
+        S: Route<ClockApi<Local>> + Route<SpawnApi<LocalTask>>,
+    {
+        on_drains::<Local, S>(boot, retry);
     }
 }
 

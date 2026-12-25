@@ -36,6 +36,7 @@ use teatro_silo::HostConfig;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::MemoryStores;
+use teatro_silo::NotStarted;
 use teatro_silo::RemindersConfig;
 use teatro_silo::Running;
 use teatro_silo::Scans;
@@ -232,27 +233,26 @@ where
     let config = ClockConfig::builder().retry(retry).host(mailbox).build();
     let (keep, holds) = B::Channels::channel(Capacity::ONE);
     let mut boot = Boot::new();
-    // Has the drains flush the clock the silo routes to, and ends as its
-    // host is dropped.
-    drop(local::clock::<Tower<B>>(&mut boot, config));
+    local::drain_clock(&mut boot, retry);
     let clock = Held::<B> {
         clock: Clock::new(&config),
         holds,
         until: None,
     };
     let clock = local::pin_all(&mut boot, config.host, clock);
-    let (silo, running) = tower(binding, boot, clock, reminders, stores);
-    (silo, running, keep)
+    let (silo, boot) = tower(binding, boot, clock, reminders, stores);
+    (silo, started(boot.start(silo)), keep)
 }
 
-/// A tower started with `boot`, whose grains ask `clock` for their deadlines.
+/// A tower to start with the boot returned, whose grains ask `clock` for their
+/// deadlines.
 fn tower<B, P, G, C>(
     binding: B,
     mut boot: Boot<Tower<B>>,
     clock: Host<ClockApi<Local>, Tower<B>>,
     reminders: &RemindersConfig,
     stores: P,
-) -> (&'static Tower<B>, Running<Tower<B>>)
+) -> (&'static Tower<B>, Boot<Tower<B>>)
 where
     B: Binding + SpawnLocal,
     P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
@@ -273,7 +273,7 @@ where
         clock,
         reminders: local::host_reminders(&mut boot, *reminders, stores),
     }));
-    (silo, started(boot.start(silo)))
+    (silo, boot)
 }
 
 /// Fill the mailbox of a clock that asks again after `retry` until its
@@ -643,15 +643,12 @@ pub async fn drains_wait_for_a_grain_that_asked_anew_before_a_late_answer<H: Rem
 /// as nobody tells whether the clock left a grain behind.
 pub async fn drains_without_a_clock_return<H: ReminderHarness>(binding: H::Binding) {
     let mut boot = Boot::new();
-    // Has the drains ask the clock the silo routes to.
-    drop(local::clock::<Tower<H::Binding>>(
-        &mut boot,
-        ClockConfig::default(),
-    ));
+    local::drain_clock(&mut boot, ClockConfig::default().retry);
     let mut never_started = Boot::new();
     let clock = local::clock(&mut never_started, ClockConfig::default());
     drop(never_started);
-    let (silo, running) = tower(binding, boot, clock, &unscanned(), MemoryStores);
+    let (silo, boot) = tower(binding, boot, clock, &unscanned(), MemoryStores);
+    let running = started(boot.start(silo));
     let drain = running.drain(DrainConfig::default());
     let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await;
     let uncounted = Drained {
@@ -659,4 +656,21 @@ pub async fn drains_without_a_clock_return<H: ReminderHarness>(binding: H::Bindi
         ..Drained::default()
     };
     assert_eq!(drained, Some(uncounted), "it waited for no clock");
+}
+
+/// A silo with reminders does not start when its drains would not ask the clock
+/// it pinned, as they would lose those reminders without a word.
+pub async fn reminders_with_an_undrained_clock_do_not_start<H: ReminderHarness>(
+    binding: H::Binding,
+) {
+    let mut boot = Boot::new();
+    let config = ClockConfig::default();
+    let clock = local::pin_all(&mut boot, config.host, Clock::new(&config));
+    let (silo, boot) = tower(binding, boot, clock, &unscanned(), MemoryStores);
+    let refused = boot.start(silo).err();
+    assert!(
+        matches!(refused, Some(NotStarted::UndrainedClock { .. })),
+        "{refused:?}"
+    );
+    assert_ne!(ask_clock(silo, Slots).await, Ok(0), "the clock was started");
 }

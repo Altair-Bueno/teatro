@@ -16,12 +16,14 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
+use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
+use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::MemoryStore;
 use teatro_silo::MemoryStores;
@@ -66,6 +68,7 @@ use crate::LEFT;
 use crate::LastingStores;
 use crate::Lender;
 use crate::LendingApi;
+use crate::ListClock;
 use crate::Member;
 use crate::MemberGates;
 use crate::Meter;
@@ -175,6 +178,9 @@ pub(crate) struct Tuning {
     pub(crate) older: Option<KitPeer>,
     /// How many grains each silo's clock wakes.
     pub(crate) clock: Capacity,
+    /// Whether the silos have a [`ListClock`], which wakes any number of
+    /// grains.
+    pub(crate) own_clock: bool,
     /// Whether the counters' hosts claim them before asking the directory.
     pub(crate) prefer_own_silo: bool,
     /// How long a silo trusts where it was told a counter lives, when not
@@ -202,6 +208,7 @@ impl Tuning {
         slow_directory: None,
         links: Capacity::Unbounded,
         clock: Capacity::Unbounded,
+        own_clock: false,
         prefer_own_silo: true,
         reminders: Capacity::Unbounded,
         firing_attempts: Capacity::Unbounded,
@@ -326,6 +333,18 @@ pub(crate) fn shared_or<I: GrainInterface, B: Binding>(
 }
 
 impl<B: Binding + SpawnLocal + Clone> Kit<B> {
+    /// The clock of a silo tuned so.
+    fn clock(boot: &mut Boot<Self>, tuning: Tuning) -> Host<ClockApi<Local>, Self> {
+        let config = tuning.clock_config();
+        if !tuning.own_clock {
+            return local::clock(boot, config);
+        }
+        // Registering it again changes nothing.
+        local::drain_clock(boot, config.retry);
+        local::drain_clock(boot, config.retry);
+        local::pin_all(boot, config.host, ListClock::<B>::new(config.retry))
+    }
+
     /// A silo of the suite's cluster, not yet started, sharing the stores
     /// and directory backend of `shared` when given.
     pub(crate) fn member(
@@ -406,7 +425,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             counters,
             counter_store,
             counter_reminders: Self::reminders(&mut boot, tuning, shared, tables),
-            clock: local::clock(&mut boot, tuning.clock_config()),
+            clock: Self::clock(&mut boot, tuning),
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
             tallies: local::pin_all(&mut boot, config(), Tallies::default()),

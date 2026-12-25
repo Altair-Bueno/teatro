@@ -128,6 +128,47 @@
 //! Tasks telling grains keep running after a window cuts the drain short. Those
 //! still unanswered are lost when the silo stops. A clock that is gone cuts the
 //! drain short.
+//!
+//! # A clock of your own
+//!
+//! Any pinned grain that serves [`ClockApi`] can be the clock of a silo. Host
+//! it with `pin_all`, and have the drains ask it with
+//! [`local::drain_clock`](crate::local::drain_clock) or
+//! [`shared::drain_clock`](crate::shared::drain_clock):
+//!
+//! ```ignore
+//! local::drain_clock(&mut boot, retry);
+//! let clock = local::pin_all(&mut boot, HostConfig::default(), MyClock::new(retry));
+//! ```
+//!
+//! In [`silo!`](crate::silo!), a [`Part`](crate::part::Part) of yours does both
+//! for the field `clock: clock by MyPart`. A silo with reminders whose drains
+//! ask no clock [does not start](crate::lifecycle::NotStarted::UndrainedClock).
+//!
+//! Until a drain, the clock runs [`Wake::due`] when a deadline comes, in a task
+//! of its own, and again some time after a [`Missed`], unless the grain asked
+//! for another deadline or forgot its own since. As its silo drains:
+//!
+//! - [`Flush`]: call [`hand_over`](Flush::hand_over) within the turn, with a
+//!   task for each grain held, due or not. The task tells the grain with
+//!   [`Wake::tell`], again after a wait for as long as that is [`Told::Missed`]
+//!   and the clock is not gone, and then sends the clock [`Ended`].
+//!   [`sleeper`](Flushed::sleeper) is what the drain waits for besides, such as
+//!   the end of the tasks that slept until a deadline: end them now, as the
+//!   clock keeps no deadline any more.
+//! - A [`WakeAt`] with a deadline that comes after a `Flush` is told at once in
+//!   the same way, unless the grain is being told or is lost already:
+//!   activations that retire still ask, and nobody would keep the deadline. One
+//!   without a deadline forgets the grain, as before, also a lost one.
+//! - [`Ended`]: let go of the grain, or keep it as lost when it was
+//!   [`Told::Lost`]. Ignore one whose [`Asking`] is not that of the entry held.
+//! - [`Settle`]: keep [`told`](Settle::told) until no grain is being told, and
+//!   then call it with the number of lost grains. When it returns `true`,
+//!   forget those. When it returns `false`, nobody listened, and the next drain
+//!   has to count them. Dropped without a call, it reports the drain as cut
+//!   short.
+//! - A second `Flush` hands over again the grains still being told, each with
+//!   the `Asking` it had, but not the lost ones.
 
 mod grain;
 mod messages;
@@ -139,23 +180,18 @@ use core::hash::Hasher;
 use core::time::Duration;
 
 pub use self::grain::Clock;
-#[doc(hidden)]
 pub use self::messages::Asking;
 pub use self::messages::ClockApi;
-#[doc(hidden)]
 pub use self::messages::ClockFull;
 pub use self::messages::ClockRef;
-#[doc(hidden)]
 pub use self::messages::Ended;
 pub use self::messages::Flush;
 pub use self::messages::Flushed;
 pub use self::messages::Missed;
-#[doc(hidden)]
 pub use self::messages::Settle;
 pub use self::messages::Sleeping;
 pub use self::messages::Slots;
 use self::messages::Steer;
-#[doc(hidden)]
 pub use self::messages::Tick;
 pub use self::messages::WakeAt;
 pub(crate) use self::tasks::Posts;

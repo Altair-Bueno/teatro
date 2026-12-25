@@ -22,6 +22,7 @@
 //! | what runs work that holds its thread          | [`blocking`](crate::shared::blocking)                                                  |
 //! | no grain, but reach those of other silos      | [`host_remote`](crate::shared::host_remote)                                            |
 //! | reminders and the clock they need             | [`host_reminders`](crate::shared::host_reminders), [`clock`](crate::shared::clock)     |
+//! | the drains of a clock of your own             | [`drain_clock`](crate::shared::drain_clock)                                            |
 //! | a topic                                       | [`topic`](crate::shared::topic)                                                        |
 //! | a topic whose items an outside source keeps   | [`sourced`](crate::shared::sourced)                                                    |
 //! | a persistent channel                          | [`channel`](crate::shared::channel)                                                    |

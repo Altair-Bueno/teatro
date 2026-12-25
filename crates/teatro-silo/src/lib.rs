@@ -721,9 +721,9 @@ pub use teatro::system::Undeliverable;
 ///   store itself. Of `remote` and the kinds below it in the table, only
 ///   `hosted` and `clock` take `by`: the latter for a clock of your own. The
 ///   macro makes no task for that grain, so on a shared silo its part hosts it
-///   as [Handlers](#handlers) says. The part also opens a [`part::Clock`] and
-///   drops what that returns, or a drain neither tells the grains of your clock
-///   nor counts them.
+///   as [Handlers](#handlers) says. The part also calls [`local::drain_clock`]
+///   or [`shared::drain_clock`], or a silo with reminders does not start: see
+///   [a clock of your own](clock#a-clock-of-your-own).
 /// - `hosted` is for a part that hosts no grain, `hosted Api by Part`, or that
 ///   makes the task of its grain itself, `hosted Api => Grain by Part`. The
 ///   grains of this crate go there too, such as `hosted StoreApi<Lamp> =>

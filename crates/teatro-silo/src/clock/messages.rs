@@ -95,9 +95,10 @@ impl<T: ClockFlavor> Message for Missed<T> {
     type Reply = ();
 }
 
-/// What the clock's sleeper sends when it wakes up: the clock hands it, over
-/// their channel, the tasks telling the grains whose deadline passed, and
-/// the next deadline to sleep until.
+/// What the sleeper of a [`Clock`](super::Clock) sends when it wakes up: the
+/// clock hands it, over their channel, the tasks telling the grains whose
+/// deadline passed, and the next deadline to sleep until. Nobody else sends it,
+/// so a clock of your own may use it for its own tasks, or ignore it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tick;
 
@@ -152,24 +153,26 @@ impl<T: ClockFlavor> Message for Flush<T> {
     type Reply = ();
 }
 
-/// Which entry of a [`Clock`](super::Clock) a task tells a grain for: a grain
-/// that asks for a deadline after the clock let go of its entry gets another
-/// one, with an `Asking` that the clock gave to no entry before.
+/// Which entry of the clock a task tells a grain for: a grain that asks for a
+/// deadline after the clock let go of its entry gets another one, with an
+/// `Asking` that the clock gave to no entry before. The clock picks the number,
+/// and nobody else reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Asking(pub(super) u64);
+pub struct Asking(pub u64);
 
-/// Telling the grain of `wake`, as its silo drains, that it is due came to an
-/// end, as `told`, which is not [`Told::Missed`]: the clock lets go of it, or
-/// keeps it as lost, unless the entry it holds for the grain is of another
-/// `asking`, or it holds none. A task may send it late, when another one told
-/// the grain too and the grain asked anew since.
-/// What the task telling it sends.
+/// Sent by the task that told a grain, as its silo drains, that it is due, once
+/// that came to an end.
+///
+/// The clock lets go of the grain, or keeps it as [lost](Told::Lost), unless the
+/// entry it holds for the grain is of another `asking`, or it holds none. A
+/// task may send this late, when another one told the grain too and the grain
+/// asked anew since.
 pub struct Ended<T: ClockFlavor> {
     /// The grain.
     pub wake: Box<T::Wake>,
     /// The entry the grain was told for.
     pub asking: Asking,
-    /// How that went.
+    /// How that went: not [`Told::Missed`], as the task goes on telling then.
     pub told: Told,
 }
 
@@ -188,12 +191,14 @@ impl<T: ClockFlavor> Message for Ended<T> {
 }
 
 /// Tell `told`, once a flushed clock tells no grain any more, how many it
-/// [lost](Told::Lost) with the silo, since it last told a drain that
-/// still listened, leaving out those that asked for no deadline since. A drain
-/// sends it once every activation retired, as those may ask the clock for
-/// deadlines until then.
+/// [lost](Told::Lost) with the silo.
+///
+/// It counts those lost since it last told a drain that still listened, but not
+/// those that forgot their deadline since. A drain sends it once every
+/// activation retired, as those may ask the clock for deadlines until then.
 pub struct Settle<T: ClockFlavor> {
-    /// Takes the count, within a turn of the clock.
+    /// Takes the count, within a turn of the clock: `false` when the drain
+    /// listens no more.
     pub told: Box<T::Settled>,
 }
 
