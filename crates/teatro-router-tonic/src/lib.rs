@@ -29,7 +29,6 @@
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::spawn::SpawnApi;
 //! use teatro::time::Clock;
 //! use teatro_postcard::Postcard;
 //! use teatro_router::authenticate::AuthenticateApi;
@@ -45,21 +44,14 @@
 //! use teatro_router::border::Exports;
 //! use teatro_router::border::RouterConfig;
 //! use teatro_router::border::SessionsApi;
-//! use teatro_router::border::pin_sessions;
+//! use teatro_router::part::Sessions;
 //! use teatro_router_certificate::CertificateAuthenticator;
 //! use teatro_router_tonic::serve;
-//! use teatro_silo::Boot;
 //! use teatro_silo::DrainConfig;
-//! use teatro_silo::Host;
-//! use teatro_silo::HostConfig;
 //! use teatro_silo::MemoryStores;
-//! use teatro_silo::SendTask;
-//! use teatro_silo::Silo;
-//! use teatro_silo::SiloConfig;
-//! use teatro_silo::Standalone;
-//! use teatro_silo::Stored;
-//! use teatro_silo::StoredConfig;
-//! use teatro_silo::shared;
+//! use teatro_silo::part::Pinned;
+//! use teatro_silo::part::SiloOf;
+//! use teatro_silo::part::Stored;
 //! use teatro_tokio::Tokio;
 //! use teatro_tokio::TokioChannels;
 //! use teatro_tonic::Listener;
@@ -104,53 +96,23 @@
 //! /// Names this border, apart from any other of the same silo.
 //! struct Plant;
 //!
-//! struct Edge {
-//!     binding: Tokio,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<SendTask>, Self>,
-//!     counters: Stored<Counter, Self>,
-//!     authenticate: Host<AuthenticateApi<Plant>, Self>,
-//!     authorize: Host<AuthorizeApi<Plant>, Self>,
-//!     attributes: Host<AttributesApi<Plant>, Self>,
-//!     sessions: Host<SessionsApi<TokioChannels, Plant>, Self>,
-//! }
-//!
-//! impl Silo for Edge {
-//!     type Binding = Tokio;
-//!     type Flavor = teatro_silo::binding::Shared;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &Tokio {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     struct Edge on Tokio {
+//!         counters: stored CounterApi => Counter in MemoryStores,
+//!         authenticate: pinned AuthenticateApi<Plant> => CertificateAuthenticator<Plant>,
+//!         authorize: pinned AuthorizeApi<Plant> => RulePolicy<Plant>,
+//!         attributes: pinned AttributesApi<Plant> => AttributeTable<Plant>,
+//!         sessions: hosted SessionsApi<TokioChannels, Plant> by Sessions<SiloOf<Edge>, Plant>,
 //!     }
 //! }
 //!
-//! impl Clock for Edge {
+//! impl Clock for SiloOf<Edge> {
 //!     type Instant = Duration;
 //!
 //!     fn now(&self) -> Duration {
 //!         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Edge {
-//!     SpawnApi<SendTask> => spawner,
-//!     stored CounterApi = Counter => counters,
-//!     AuthenticateApi<Plant> => authenticate,
-//!     AuthorizeApi<Plant> => authorize,
-//!     AttributesApi<Plant> => attributes,
-//!     SessionsApi<TokioChannels, Plant> => sessions,
-//! });
-//! teatro_silo::tasks!(Edge {
-//!     virtual Counter,
-//!     pinned CertificateAuthenticator<Plant>,
-//!     pinned RulePolicy<Plant>,
-//!     pinned AttributeTable<Plant>,
-//! });
 //!
 //! fn policy() -> RulePolicy<Plant> {
 //!     let anybody = Rule {
@@ -179,35 +141,36 @@
 //!
 //!     let router = RouterConfig::default();
 //!     let exports = Arc::new(Exports::new().call::<CounterApi, Add, _>(Postcard));
-//!     let config = HostConfig::default;
-//!     let mut boot = Boot::new();
-//!     let silo: &'static Edge = Box::leak(Box::new(Edge {
-//!         binding: Tokio::new(tokio::runtime::Handle::current()),
-//!         config: SiloConfig::default(),
-//!         spawner: shared::spawner(&mut boot, config()),
-//!         counters: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-//!         authenticate: shared::pin_all(&mut boot, config(), CertificateAuthenticator::default()),
-//!         authorize: shared::pin_all(&mut boot, config(), policy()),
-//!         attributes: shared::pin_all(&mut boot, config(), AttributeTable::new()),
-//!         sessions: pin_sessions::<Plant, _>(&mut boot, config(), router, &exports),
-//!     }));
-//!     let running = boot.start(silo)?;
-//!
+//!     // Bound before the silo starts: a failure here leaves nothing to drain.
 //!     let listener = Listener::bind(&settings, teatro_tokio::seed()?)?;
+//!     let edge = Edge {
+//!         counters: Stored::new(MemoryStores),
+//!         authenticate: Pinned::new(CertificateAuthenticator::default()),
+//!         authorize: Pinned::new(policy()),
+//!         attributes: Pinned::new(AttributeTable::new()),
+//!         sessions: Sessions::new(router, &exports),
+//!     };
+//!     let running = edge.start(Tokio::new(tokio::runtime::Handle::current()))?;
+//!
 //!     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
 //!     let serving = tokio::spawn(serve::<Plant, _>(
 //!         listener,
-//!         silo,
+//!         running.handle(),
 //!         router,
 //!         OutsideConfig::default(),
 //!         async { _ = stopped.await },
 //!     ));
 //!
 //!     // Drain while the border still serves, then stop serving.
-//!     tokio::signal::ctrl_c().await?;
-//!     running.drain(DrainConfig::default()).await;
+//!     let interrupted = tokio::signal::ctrl_c().await;
+//!     let drained = running.drain(DrainConfig::default()).await;
 //!     _ = stop.send(());
-//!     serving.await??;
+//!     let served = serving.await;
+//!     interrupted?;
+//!     served??;
+//!     if !drained.is_clean() {
+//!         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
+//!     }
 //!     Ok(())
 //! }
 //! ```

@@ -32,17 +32,10 @@
 //! use teatro_router::border::encoded_key;
 //! use teatro_router_certificate::CertificateAuthenticator;
 //! use teatro_postcard::Postcard;
-//! use teatro_silo::Boot;
 //! use teatro_silo::FrameSize;
-//! use teatro_silo::Host;
-//! use teatro_silo::HostConfig;
-//! use teatro_silo::SendTask;
-//! use teatro_silo::Silo;
-//! use teatro_silo::SiloConfig;
-//! use teatro_silo::Standalone;
-//! use teatro_silo::shared;
+//! use teatro_silo::part::Pinned;
+//! use teatro_silo::part::SiloOf;
 //! use teatro_tokio::Tokio;
-//! use teatro::system::spawn::SpawnApi;
 //!
 //! #[teatro::interface(
 //!     name = "doc.device",
@@ -58,49 +51,22 @@
 //! /// Names this border, apart from any other of the same silo.
 //! struct Plant;
 //!
-//! struct Edge {
-//!     binding: Tokio,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<SendTask>, Self>,
-//!     authenticate: Host<AuthenticateApi<Plant>, Self>,
-//!     authorize: Host<AuthorizeApi<Plant>, Self>,
-//!     attributes: Host<AttributesApi<Plant>, Self>,
-//! }
-//!
-//! impl Silo for Edge {
-//!     type Binding = Tokio;
-//!     type Flavor = teatro_silo::binding::Shared;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &Tokio {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     struct Edge on Tokio {
+//!         authenticate: pinned AuthenticateApi<Plant> => CertificateAuthenticator<Plant>,
+//!         authorize: pinned AuthorizeApi<Plant> => RulePolicy<Plant>,
+//!         attributes: pinned AttributesApi<Plant> => AttributeTable<Plant>,
 //!     }
 //! }
 //!
 //! // Certificates expire, so this must be the time since the Unix epoch.
-//! impl Clock for Edge {
+//! impl Clock for SiloOf<Edge> {
 //!     type Instant = Duration;
 //!
 //!     fn now(&self) -> Duration {
 //!         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Edge {
-//!     SpawnApi<SendTask> => spawner,
-//!     AuthenticateApi<Plant> => authenticate,
-//!     AuthorizeApi<Plant> => authorize,
-//!     AttributesApi<Plant> => attributes,
-//! });
-//! teatro_silo::tasks!(Edge {
-//!     pinned CertificateAuthenticator<Plant>,
-//!     pinned RulePolicy<Plant>,
-//!     pinned AttributeTable<Plant>,
-//! });
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -121,22 +87,18 @@
 //!             .build(),
 //!     );
 //!
-//!     let config = HostConfig::default;
-//!     let mut boot = Boot::new();
-//!     let silo: &'static Edge = Box::leak(Box::new(Edge {
-//!         binding: Tokio::new(tokio::runtime::Handle::current()),
-//!         config: SiloConfig::default(),
-//!         spawner: shared::spawner(&mut boot, config()),
-//!         authenticate: shared::pin_all(&mut boot, config(), CertificateAuthenticator::default()),
-//!         authorize: shared::pin_all(&mut boot, config(), policy),
-//!         attributes: shared::pin_all(&mut boot, config(), table),
-//!     }));
-//!     let _running = boot.start(silo)?;
+//!     let edge = Edge {
+//!         authenticate: Pinned::new(CertificateAuthenticator::default()),
+//!         authorize: Pinned::new(policy),
+//!         attributes: Pinned::new(table),
+//!     };
+//!     let _running = edge.start(Tokio::new(tokio::runtime::Handle::current()))?;
 //!     Ok(())
 //! }
 //! ```
 //!
-//! To let the peers in, host the router's sessions and serve the border with
+//! To let the peers in, host the router's sessions with the part
+//! [`Sessions`](teatro_router::part::Sessions) and serve the border with
 //! `teatro-router-tonic`.
 //!
 //! # What a peer must present
