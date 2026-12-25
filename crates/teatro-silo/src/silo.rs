@@ -57,6 +57,18 @@
 //! });
 //! ```
 //!
+//! [`silo!`](crate::silo!) writes all of this, and the start, from a list of the
+//! grains. It is the shorter way to a silo that stands alone and has no topics,
+//! reminders or persistent channels:
+//!
+//! ```ignore
+//! teatro_silo::silo! {
+//!     struct Node on TokioLocal {
+//!         lamps: stored LampApi => Lamp in MemoryStores,
+//!     }
+//! }
+//! ```
+//!
 //! A grain can send to an interface, or use a capability, only on a silo that
 //! has a [`Route`] for it. If one is missing, the silo cannot host the grain:
 //! the program does not compile. [`Cx`] is what the silo gives each turn to
@@ -434,7 +446,7 @@ pub trait Silo: Sized + 'static {
     ///
     /// It must not block, and a panic in it ends the process. What it hears of,
     /// and what not, is under [hearing of lost
-    /// messages](crate::silo#hearing-of-lost-messages).
+    /// messages](mod@crate::silo#hearing-of-lost-messages).
     fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
         let _ = lost;
     }
@@ -483,6 +495,11 @@ pub trait Silo: Sized + 'static {
 ///
 /// Grain contexts implement messaging and capability traits for `I` only
 /// when their silo implements `Route<I>`.
+#[diagnostic::on_unimplemented(
+    message = "the silo `{Self}` hosts no grain of `{I}`",
+    label = "needs a silo that hosts `{I}`",
+    note = "give the silo a field for `{I}` in `silo!`, or a line in `routes!`"
+)]
 pub trait Route<I: GrainInterface>: Silo {
     /// What the mailboxes of grains of `I` carry on this silo: the
     /// interface's requests, or, where the silo hosts a grain that
@@ -514,7 +531,7 @@ pub trait Route<I: GrainInterface>: Silo {
 
 /// Implements [`Route`] for each interface a silo serves, one line per field.
 ///
-/// The [`silo`](crate::silo) page shows it in use. A line is one of:
+/// The [`silo`](mod@crate::silo) page shows it in use. A line is one of:
 ///
 /// | Line                                    | The field holds                                    |
 /// | --------------------------------------- | -------------------------------------------------- |

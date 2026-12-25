@@ -175,6 +175,12 @@ impl<S: Silo> fmt::Debug for Running<S> {
 }
 
 impl<S: Silo> Running<S> {
+    /// A client of the silo, to call its grains with.
+    #[must_use]
+    pub const fn client(&self) -> crate::silo::Client<S> {
+        crate::silo::Client::new(self.silo)
+    }
+
     /// Retire the silo's virtual grains, let what it took in finish or leave,
     /// and tell what stopping now would lose. `config` may bound the wait with
     /// a window.

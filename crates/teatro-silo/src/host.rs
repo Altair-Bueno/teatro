@@ -53,8 +53,8 @@
 //! # assert_eq!(config.store, HostConfig::default());
 //! ```
 //!
-//! - While a mailbox is full, senders [wait](crate::silo#delivery). They do not
-//!   fail at once.
+//! - While a mailbox is full, senders [wait](mod@crate::silo#delivery). They do
+//!   not fail at once.
 //! - With neither `defer_turns` nor `defer_for`, a deferred turn is saved like
 //!   any other.
 //! - A pool takes a [`PoolConfig`], where you must say how many `members` may

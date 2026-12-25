@@ -105,6 +105,7 @@ pub use crate::flavor::Flavor;
 pub use crate::flavor::Local;
 pub use crate::flavor::Shared;
 pub(crate) use crate::host::Capacity;
+pub use crate::part::Threading;
 pub(crate) use crate::silo::Route;
 pub(crate) use crate::silo::Silo;
 pub use crate::spawner::Refused;

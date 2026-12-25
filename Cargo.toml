@@ -114,6 +114,7 @@ tower = { version = "0.5.3", default-features = false }
 tracing = { version = "0.1.44", default-features = false }
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false }
+trybuild = { version = "1.0.128", default-features = false }
 turso = { version = "0.8.4", default-features = false }
 x509-parser = { version = "0.18.1", default-features = false }
 xxhash-rust = { version = "0.8.21", default-features = false }

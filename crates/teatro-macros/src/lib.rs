@@ -7,6 +7,8 @@
 //! - [`Interfaces`](macro@Interfaces): gives a grain interfaces besides its
 //!   own.
 //! - [`Message`](macro@Message): a message declared outside an interface.
+//! - [`silo`](macro@silo): a silo from a list of its grains, which
+//!   `teatro_silo` re-exports.
 //!
 //! [The module `grain`](../teatro/grain/index.html) tells how they are used
 //! to write a grain.
@@ -14,7 +16,8 @@
 //! The code a macro generates names the crate `::teatro`. A crate that depends
 //! on `teatro-core` alone says `crate = ::teatro_core`: in
 //! `#[interface(..)]`, in `#[message(..)]`, or for the three grain derives in
-//! `#[dispatch(..)]`.
+//! `#[dispatch(..)]`. What `silo!` generates names `::teatro_silo`, unless
+//! `#[silo(crate = ..)]` says otherwise.
 
 #![expect(
     clippy::redundant_pub_crate,
@@ -30,6 +33,7 @@ mod args;
 mod dispatch;
 mod mailbox;
 mod message;
+mod silo;
 
 /// Declares a grain interface as a trait whose methods are its messages.
 ///
@@ -475,6 +479,18 @@ pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {
 pub fn derive_dispatch(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     dispatch::derive(&input, dispatch::Flavor::Shared)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Writes a silo from a list of the grains it hosts.
+///
+/// Take it from `teatro_silo`, whose documentation says how it is used.
+#[proc_macro]
+pub fn silo(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as silo::Description);
+    input
+        .expand()
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

@@ -1,0 +1,24 @@
+error[E0119]: conflicting implementations of trait `Route<grains::HelloApi>` for type `NodeSilo`
+  --> tests/silo/two_names.rs:11:24
+   |
+10 |         hellos: stored HelloApi => Hello in MemoryStores,
+   |                        -------- first implementation here
+11 |         others: remote Alias,
+   |                        ^^^^^ conflicting implementation for `NodeSilo`
+   |
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0283]: type annotations needed
+  --> tests/silo/two_names.rs:10:36
+   |
+10 |         hellos: stored HelloApi => Hello in MemoryStores,
+   |                                    ^^^^^ cannot infer type
+   |
+   = note: multiple `impl`s satisfying `_: EncodeMail<Standalone>` found in the `teatro_core` crate:
+           - impl<D, J, T> EncodeMail<D> for Also<J, T>
+             where D: teatro::wire::Codec, J: EncodeRequest<D>, T: EncodeMail<D>;
+           - impl<D> EncodeMail<D> for !
+             where D: teatro::wire::Codec;
+   = note: required for `Anywhere` to implement `Serves<NodeSilo, grains::HelloApi, Local>`
+   = note: required for `grains::Hello` to implement `HostsVirtual<NodeSilo, Local>`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)

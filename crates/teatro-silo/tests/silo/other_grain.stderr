@@ -1,0 +1,25 @@
+error[E0271]: type mismatch resolving `<Keyed<Lamp> as Part<OtherSilo, Local>>::Grain == Torch`
+  --> tests/silo/other_grain.rs:24:34
+   |
+24 |         lamps: hosted LampApi => Torch by Keyed<Lamp>,
+   |                                  ^^^^^ expected `Torch`, found `Lamp`
+   |
+note: required by a bound in `teatro_silo::part::open`
+  --> src/part.rs
+   |
+   | pub fn open<S: Silo, F: Flavor, G, P: Part<S, F, Grain = G>>(
+   |                                                  ^^^^^^^^^ required by this bound in `open`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0271]: type mismatch resolving `<Keyed<Lamp> as Part<UnnamedSilo, Local>>::Grain == ()`
+  --> tests/silo/other_grain.rs:30:23
+   |
+30 |         lamps: hosted LampApi by Keyed<Lamp>,
+   |                       ^^^^^^^ expected `()`, found `Lamp`
+   |
+note: required by a bound in `teatro_silo::part::open`
+  --> src/part.rs
+   |
+   | pub fn open<S: Silo, F: Flavor, G, P: Part<S, F, Grain = G>>(
+   |                                                  ^^^^^^^^^ required by this bound in `open`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)

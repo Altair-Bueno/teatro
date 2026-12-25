@@ -1,0 +1,71 @@
+error: no kind of field is called `persisted`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`
+ --> tests/silo/syntax.rs:5:17
+  |
+5 |         hellos: persisted HelloApi => Hello in MemoryStores,
+  |                 ^^^^^^^^^
+
+error: no kind of field is called `Host`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`
+  --> tests/silo/syntax.rs:11:17
+   |
+11 |         hellos: Host<HelloApi, Self>,
+   |                 ^^^^
+
+error: expected `in` and where the grain is stored, such as `in MemoryStores`
+  --> tests/silo/syntax.rs:17:41
+   |
+17 |         hellos: stored HelloApi => Hello,
+   |                                         ^
+
+error: a `pinned` field names no store
+  --> tests/silo/syntax.rs:23:42
+   |
+23 |         hellos: pinned HelloApi => Hello in MemoryStores,
+   |                                          ^^
+
+error: the part after `by` brings its own store: leave `in` out
+  --> tests/silo/syntax.rs:29:58
+   |
+29 |         hellos: stored HelloApi => Hello in MemoryStores by Mine,
+   |                                                          ^^
+
+error: a `pinned` field has a part of its own: write `hosted` to name another
+  --> tests/silo/syntax.rs:35:42
+   |
+35 |         hellos: pinned HelloApi => Hello by Keyed<Hello>,
+   |                                          ^^
+
+error: expected `by` and the part that hosts it, such as `by Keyed<Grain>`
+  --> tests/silo/syntax.rs:41:41
+   |
+41 |         hellos: hosted HelloApi => Hello,
+   |                                         ^
+
+error: a `pinned` grain serves its own interface alone: write `=>`
+  --> tests/silo/syntax.rs:47:33
+   |
+47 |         hellos: pinned HelloApi as Hello,
+   |                                 ^^
+
+error: a `pool` grain serves its own interface alone: write `=>`
+  --> tests/silo/syntax.rs:53:31
+   |
+53 |         hellos: pool HelloApi as Hello,
+   |                               ^^
+
+error: expected `=>`
+  --> tests/silo/syntax.rs:59:32
+   |
+59 |         hellos: pinned HelloApi,
+   |                                ^
+
+error: expected `on` and the silo's binding, such as `on Tokio`
+  --> tests/silo/syntax.rs:64:22
+   |
+64 |     struct NoBinding {
+   |                      ^
+
+error: a silo borrows nothing, so it takes no lifetimes
+  --> tests/silo/syntax.rs:70:20
+   |
+70 |     struct Borrows<'a> on TokioLocal {
+   |                    ^^

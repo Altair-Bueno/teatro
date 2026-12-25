@@ -118,7 +118,7 @@
 //!
 //! | To                                                         | Open                          |
 //! | ---------------------------------------------------------- | ----------------------------- |
-//! | declare a silo, call grains from outside, know what a send tells | [`silo`]                |
+//! | declare a silo, call grains from outside, know what a send tells | [`silo`](mod@silo)      |
 //! | host grains and set limits                                 | [`host`], [`local`], [`shared`] |
 //! | start and stop, and know what survives a drain or a crash  | [`lifecycle`]                 |
 //! | choose where grains are stored                             | [`store`]                     |
@@ -171,6 +171,7 @@ pub mod host;
 mod lookout;
 #[doc(hidden)]
 pub mod pace;
+pub mod part;
 mod placement;
 #[doc(hidden)]
 pub mod reexport {
@@ -179,6 +180,7 @@ pub mod reexport {
     pub use teatro::runtime::Also;
     pub use teatro::system::ScanApi;
     pub use teatro::system::SetReminderApi;
+    pub use teatro::system::SpawnApi;
     pub use teatro::system::StoreApi;
     pub use teatro::system::StreamApi;
     pub use teatro::system::TopicApi;
@@ -567,6 +569,159 @@ pub use teatro::runtime::activated;
 pub use teatro::system::Loss;
 #[doc(hidden)]
 pub use teatro::system::Undeliverable;
+/// A silo written as the list of the grains it hosts.
+///
+/// You write a struct with a field for each kind of grain. The macro writes the
+/// silo, which holds their hosts, and a method that starts it:
+///
+/// ```
+/// use teatro::grain::{Grain, GrainId, LocalHandle, Virtual};
+/// use teatro::messaging::NoReply;
+/// use teatro::placement::Anywhere;
+/// use teatro_silo::lifecycle::DrainConfig;
+/// use teatro_silo::part::Stored;
+/// use teatro_silo::store::MemoryStores;
+/// use teatro_tokio::TokioLocal;
+///
+/// #[teatro::interface(name = "doc.counter", version = 1, key = u8, placement = Anywhere)]
+/// pub trait CounterApi {
+///     fn add(number: u32) -> u32;
+/// }
+///
+/// #[derive(Clone, Default, teatro::LocalDispatch)]
+/// pub struct Counter(u32);
+///
+/// impl Grain for Counter {
+///     type Interface = CounterApi;
+///     type Error = NoReply;
+/// }
+///
+/// impl Virtual for Counter {}
+///
+/// impl<C> LocalHandle<Add, C> for Counter {
+///     async fn handle(&mut self, Add { number }: Add, _: &mut C) -> Result<u32, NoReply> {
+///         self.0 += number;
+///         Ok(self.0)
+///     }
+/// }
+///
+/// teatro_silo::silo! {
+///     /// Counts.
+///     pub struct Node on TokioLocal {
+///         counters: stored CounterApi => Counter in MemoryStores,
+///     }
+/// }
+///
+/// async fn run() -> Result<(), Box<dyn core::error::Error>> {
+///     let binding = TokioLocal::current()?;
+///     let node = Node { counters: Stored::new(MemoryStores) };
+///     let running = node.start(binding.clone())?;
+///
+///     let serving = async {
+///         let counter = GrainId::<CounterApi>::new(1);
+///         let added = running.client().request_local(&counter, Add { number: 2 }).await;
+///         assert_eq!(added.map_err(|undelivered| undelivered.error())?.reply().await?, 2);
+///
+///         assert!(running.drain(DrainConfig::default()).await.is_clean());
+///         Ok(())
+///     };
+///     binding.run_until(serving).await
+/// }
+/// # fn main() -> Result<(), Box<dyn core::error::Error>> {
+/// #     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+/// #     runtime.block_on(run())
+/// # }
+/// ```
+///
+/// [`SiloOf<Node>`](part::SiloOf) names the silo that `Node` becomes, as in
+/// `Client<SiloOf<Node>>`. The silo stands alone: write one of a cluster by
+/// hand, as [the module `silo`](mod@silo) shows, and also one with topics,
+/// reminders or persistent channels, or one that implements a hook of
+/// [`Silo`]. Without [`Silo::undelivered`] nobody hears of a one-way message
+/// that the silo gives up, such as one that expired in a mailbox.
+///
+/// # Fields
+///
+/// After its name, a field says how the grain is hosted, its interface, and the
+/// grain. You fill it with a [part], which holds the settings:
+///
+/// | Field                             | Hosts                                                    | Filled with         |
+/// | --------------------------------- | -------------------------------------------------------- | ------------------- |
+/// | `stored Api => Grain in Stores`   | a virtual grain, and its store beside it                 | [`part::Stored`]    |
+/// | `virtual Api => Grain`            | a virtual grain; another field hosts `StoreApi<Grain>`   | [`part::Virtual`]   |
+/// | `stateless Api => Grain`          | a stateless grain                                        | [`part::Stateless`] |
+/// | `pinned Api => Grain`             | one grain for every key                                  | [`part::Pinned`]    |
+/// | `pool Api => Grain`               | several equal grains for a key                           | [`part::Pool`]      |
+/// | `remote Api`                      | nothing: it only sends to grains of other silos          | [`part::Remote`]    |
+/// | `hosted Api => Grain by Part`     | a grain, in the way of `Part`                            | `Part`              |
+///
+/// - `as` in place of `=>` is for a grain with interfaces besides its own: its
+///   mailbox takes the messages of them all, as `stored Api as Grain` does in
+///   [`routes!`]. A `pinned` or `pool` grain serves its own interface alone, so
+///   it takes `=>`. `remote Api as Grain` is for a grain that other silos host
+///   so.
+/// - `by Part` names what a `hosted` field is filled with: `hosted Api => Grain
+///   by Keyed<Grain>` with [`part::Keyed`], a grain for each key. It can be a
+///   type of your own that implements [`Part`](part::Part). The field names the
+///   grain that the part hosts, or none for a part that hosts none: `hosted Api
+///   by Part`.
+/// - A `stored` field takes `by Part` in place of `in Stores`, for a part that
+///   brings the store itself. The other kinds take no `by`.
+/// - An interface has one field. Attributes and documentation of the struct and
+///   its fields stay on them, and `#[cfg(..)]` removes a field from the silo
+///   too.
+///
+/// A silo alone has no other silo to send to, so a call to a `remote` field
+/// ends in [`Refused`](teatro::messaging::CallError::Refused). The field is for a grain
+/// that asks for a route its silo has no use for.
+///
+/// # The binding
+///
+/// What comes after `on` is the [binding] that `start` takes. It says
+/// whether grains may move between threads, through
+/// [`Threading`](binding::Threading). Say it yourself where the binding does not,
+/// because it is a type parameter or runs both kinds: `on local B` keeps grains
+/// on their thread, and `on shared B` lets them move.
+///
+/// ```
+/// use teatro_silo::binding::SpawnLocal;
+/// # use teatro::grain::{Grain, Virtual};
+/// # use teatro::messaging::NoReply;
+/// # use teatro::placement::Anywhere;
+/// # use teatro_silo::store::MemoryStores;
+/// # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+/// # pub trait LampApi {}
+/// # #[derive(Clone, Default, teatro::LocalDispatch)]
+/// # pub struct Lamp;
+/// # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
+/// # impl Virtual for Lamp {}
+///
+/// teatro_silo::silo! {
+///     pub struct Lamps<B> where B: SpawnLocal, on local B {
+///         lamps: stored LampApi => Lamp in MemoryStores,
+///     }
+/// }
+/// ```
+///
+/// A bound of such a silo can't name the silo itself. So a store that is a
+/// parameter says which grain it makes, as in
+/// `P: Stores<Lamp, Grain = MemoryStore<Lamp>>`.
+///
+/// # Starting it
+///
+/// The struct gets two methods, as visible as it is:
+///
+/// - `start(binding)`, with the default settings;
+/// - `start_with(binding, config)`, with those of a
+///   [`StartConfig`](part::StartConfig).
+///
+/// Both give back the [`Running`] silo, or what
+/// [`Boot::start`](lifecycle::Boot::start) refuses.
+///
+/// `#[silo(crate = path)]` on the struct names this crate where it is not
+/// `::teatro_silo`.
+#[doc(inline)]
+pub use teatro_macros::silo;
 #[doc(hidden)]
 pub use topic::Enlists;
 #[doc(hidden)]

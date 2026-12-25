@@ -196,14 +196,17 @@ use std::time::UNIX_EPOCH;
 pub use channels::MAX_BOUNDED;
 pub use channels::TokioChannels;
 use teatro_silo::Binding;
+use teatro_silo::Local;
 use teatro_silo::LocalTask;
 #[doc(hidden)]
 pub use teatro_silo::MemoryStore;
 #[doc(hidden)]
 pub use teatro_silo::MemoryStores;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
+use teatro_silo::binding::Threading;
 use tokio::runtime::Handle;
 use tokio::runtime::TryCurrentError;
 use tokio::task::JoinHandle;
@@ -231,11 +234,11 @@ pub fn seed() -> Result<teatro_silo::Seed, getrandom::Error> {
 /// The clock grain of a silo: it sleeps on tokio's timer until the next
 /// reminder is due.
 ///
-/// `K` is [`Local`](teatro_silo::Local) for a silo on [`TokioLocal`], hosted
+/// `K` is [`Local`] for a silo on [`TokioLocal`], hosted
 /// with [`local::clock`](teatro_silo::local::clock), and
-/// [`Shared`](teatro_silo::Shared) for one on [`Tokio`], hosted with
+/// [`Shared`] for one on [`Tokio`], hosted with
 /// [`shared::clock`](teatro_silo::shared::clock).
-pub type TokioClock<K = teatro_silo::Local> = teatro_silo::Clock<K, TokioChannels>;
+pub type TokioClock<K = Local> = teatro_silo::Clock<K, TokioChannels>;
 
 /// The clock of the runtime behind a handle, read in that runtime's context
 /// so that paused time applies on every thread.
@@ -371,6 +374,10 @@ impl Binding for Tokio {
     }
 }
 
+impl Threading for Tokio {
+    type Flavor = Shared;
+}
+
 impl Spawn for Tokio {
     fn spawn(&self, task: SendTask) -> Result<(), SendTask> {
         let _detached = self.clock.handle.spawn(task);
@@ -478,6 +485,10 @@ impl Binding for TokioLocal {
     fn since_epoch(&self) -> Option<Duration> {
         self.clock.since_epoch()
     }
+}
+
+impl Threading for TokioLocal {
+    type Flavor = Local;
 }
 
 impl SpawnLocal for TokioLocal {

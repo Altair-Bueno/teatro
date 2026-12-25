@@ -1,0 +1,50 @@
+error[E0277]: the binding `Mine` does not say whether its grains may move between threads
+  --> tests/silo/no_threading.rs:34:20
+   |
+34 |     struct Node on Mine {
+   |                    ^^^^ no `Threading` for this binding
+   |
+help: the trait `Threading` is not implemented for `Mine`
+  --> tests/silo/no_threading.rs:8:1
+   |
+ 8 | struct Mine(TokioLocal);
+   | ^^^^^^^^^^^
+   = note: write `on local Mine` for grains that stay on their thread, or `on shared Mine` for grains that may move
+   = note: or implement `teatro_silo::binding::Threading` for `Mine`
+help: the following other types implement trait `Threading`
+  --> $WORKSPACE/crates/teatro-tokio/src/lib.rs
+   |
+   | impl Threading for Tokio {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^ `Tokio`
+...
+   | impl Threading for TokioLocal {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `teatro_tokio::TokioLocal`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the binding `Mine` does not say whether its grains may move between threads
+  --> tests/silo/no_threading.rs:33:1
+   |
+33 | / teatro_silo::silo! {
+34 | |     struct Node on Mine {
+35 | |         hellos: stored HelloApi => Hello in MemoryStores,
+36 | |         far: remote FarApi,
+37 | |     }
+38 | | }
+   | |_^ no `Threading` for this binding
+   |
+help: the trait `Threading` is not implemented for `Mine`
+  --> tests/silo/no_threading.rs:8:1
+   |
+ 8 | struct Mine(TokioLocal);
+   | ^^^^^^^^^^^
+   = note: write `on local Mine` for grains that stay on their thread, or `on shared Mine` for grains that may move
+   = note: or implement `teatro_silo::binding::Threading` for `Mine`
+help: the following other types implement trait `Threading`
+  --> $WORKSPACE/crates/teatro-tokio/src/lib.rs
+   |
+   | impl Threading for Tokio {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^ `Tokio`
+...
+   | impl Threading for TokioLocal {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `teatro_tokio::TokioLocal`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)

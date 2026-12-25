@@ -6,6 +6,7 @@ extern crate alloc;
 mod bundles;
 mod cluster;
 mod crashes;
+mod described;
 mod directory;
 mod epoch;
 mod reminders;

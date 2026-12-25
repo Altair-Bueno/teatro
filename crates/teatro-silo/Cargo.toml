@@ -15,6 +15,7 @@ tracing = ["dep:tracing"]
 
 [dependencies]
 teatro = { workspace = true }
+teatro-macros = { workspace = true }
 backon = { workspace = true }
 bon = { workspace = true }
 derive-where = { workspace = true }
@@ -36,6 +37,7 @@ teatro-tokio = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 opentelemetry_sdk = { workspace = true, features = ["testing", "trace"] }
 tracing-subscriber = { workspace = true, features = ["registry", "std"] }
+trybuild = { workspace = true }
 
 [[test]]
 name = "opentelemetry"

@@ -9,8 +9,8 @@ use syn::meta::ParseNestedMeta;
 use syn::parse_quote;
 use syn::punctuated::Punctuated;
 
-/// The path of the teatro crate the expansion names, `::teatro` unless an
-/// attribute says `crate = path`.
+/// The path of the crate the expansion names, `::teatro` or, for `silo!`,
+/// `::teatro_silo`, unless an attribute says `crate = path`.
 pub(crate) struct Krate(Path);
 
 impl Default for Krate {
@@ -20,6 +20,11 @@ impl Default for Krate {
 }
 
 impl Krate {
+    /// `::teatro_silo`, unless told otherwise.
+    pub(crate) fn silo() -> Self {
+        Self(parse_quote!(::teatro_silo))
+    }
+
     /// Take `crate = path` if `meta` is it.
     pub(crate) fn parse(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<bool> {
         if !meta.path.is_ident("crate") {

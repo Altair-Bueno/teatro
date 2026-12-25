@@ -1,0 +1,19 @@
+error[E0308]: mismatched types
+  --> tests/silo/swapped.rs:34:9
+   |
+34 |         lamps: pinned LampApi => Horn,
+   |         ^^^^^ expected `Host<LampApi, NodeSilo, LampApiRequest>`, found `Host<HornApi, NodeSilo, HornApiRequest>`
+   |
+   = note: expected struct `Host<LampApi, NodeSilo, LampApiRequest>`
+              found struct `Host<HornApi, NodeSilo, HornApiRequest>`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0308]: mismatched types
+  --> tests/silo/swapped.rs:35:9
+   |
+35 |         horns: pinned HornApi => Lamp,
+   |         ^^^^^ expected `Host<HornApi, NodeSilo, HornApiRequest>`, found `Host<LampApi, NodeSilo, LampApiRequest>`
+   |
+   = note: expected struct `Host<HornApi, NodeSilo, HornApiRequest>`
+              found struct `Host<LampApi, NodeSilo, LampApiRequest>`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)

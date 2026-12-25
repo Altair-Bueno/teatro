@@ -7,6 +7,7 @@ mod capacity;
 mod channels;
 #[path = "../harness/clock.rs"]
 mod clock;
+mod described;
 #[path = "../harness/pool.rs"]
 mod pool;
 mod primitives;

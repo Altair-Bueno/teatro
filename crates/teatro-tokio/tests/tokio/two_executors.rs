@@ -80,8 +80,14 @@ use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
+use teatro_silo::binding::Flavor;
+use teatro_silo::binding::Local;
+use teatro_silo::host::PinsAll;
 use teatro_silo::local;
+use teatro_silo::part;
+use teatro_silo::part::Part;
 use teatro_silo::shared;
+use teatro_silo::store::MemoryStores;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioChannels;
@@ -462,6 +468,85 @@ where
         .await
         .map_err(|_| CallError::Refused(Refusal::Other))?;
     awaiting.reply().await
+}
+
+/// Hosts the sensors on the second thread, whatever the flavour of the silo.
+struct OnSecond;
+
+impl<S: Silo<Binding: SpawnLocal>, F: Flavor> Part<S, F> for OnSecond
+where
+    Sensor: PinsAll<S, Local>,
+{
+    type Grain = Sensor;
+    type Hosted = Host<SensorApi, S>;
+
+    fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
+        let scale = Rc::new(SCALE);
+        Part::<S, Local>::open(part::Pinned::new(Sensor { scale }), boot)
+    }
+}
+
+teatro_silo::silo! {
+    /// [`Cores`] spawns both ways, so the silo says how its grains run.
+    struct Described on shared Cores {
+        sensors: hosted SensorApi => Sensor by OnSecond,
+        gauges: stored GaugeApi => Gauge in MemoryStores,
+    }
+}
+
+#[test]
+fn a_described_silo_runs_on_two_executors() {
+    let fast = runtime(1);
+    let described = Described {
+        sensors: OnSecond,
+        gauges: part::Stored::new(MemoryStores),
+    };
+    fast.block_on(LocalSet::new().run_until(async {
+        let binding = Cores(Tokio::new(fast.handle().clone()));
+        let running = described.start(binding).unwrap();
+        let gauge = GrainId::<GaugeApi>::new(1);
+        let asked = running.client().request_local(&gauge, Read { raw: 2 });
+        let Ok(awaiting) = asked.await else {
+            panic!("the silo hosts gauges");
+        };
+        let reading = awaiting.reply().await.unwrap();
+        assert_eq!(reading.value, 2 * SCALE);
+        assert_eq!(reading.sensor, thread::current().id());
+        assert_ne!(reading.gauge, reading.sensor);
+        assert!(running.drain(DrainConfig::default()).await.is_clean());
+    }));
+}
+
+teatro_silo::silo! {
+    /// Keeps every grain on the second thread, although [`Cores`] spawns both
+    /// ways.
+    struct Still on local Cores {
+        sensors: pinned SensorApi => Sensor,
+        gauges: remote GaugeApi,
+    }
+}
+
+#[test]
+fn a_described_silo_can_keep_its_grains_on_one_of_two_executors() {
+    let fast = runtime(1);
+    let scale = Rc::new(SCALE);
+    let still = Still {
+        sensors: part::Pinned::new(Sensor { scale }),
+        gauges: part::Remote::default(),
+    };
+    fast.block_on(LocalSet::new().run_until(async {
+        let binding = Cores(Tokio::new(fast.handle().clone()));
+        let running = still.start(binding).unwrap();
+        let sensor = GrainId::<SensorApi>::new(1);
+        let asked = running.client().request_local(&sensor, Measure { raw: 2 });
+        let Ok(awaiting) = asked.await else {
+            panic!("the silo hosts sensors");
+        };
+        let measured = awaiting.reply().await.unwrap();
+        assert_eq!(measured.value, 2 * SCALE);
+        assert_eq!(measured.thread, thread::current().id());
+        assert!(running.drain(DrainConfig::default()).await.is_clean());
+    }));
 }
 
 #[test]

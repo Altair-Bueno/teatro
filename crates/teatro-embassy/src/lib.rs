@@ -267,6 +267,7 @@ use sleep::Sleepers;
 use sleep::Sleeps;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
+use teatro_silo::Local;
 use teatro_silo::LocalDriver;
 use teatro_silo::LocalTask;
 use teatro_silo::LocalTasks;
@@ -275,6 +276,7 @@ pub use teatro_silo::MemoryStore;
 #[doc(hidden)]
 pub use teatro_silo::MemoryStores;
 use teatro_silo::SpawnLocal;
+use teatro_silo::binding::Threading;
 
 /// Default capacity of every channel of an [`Embassy`] binding; see
 /// [Capacity](crate#capacity).
@@ -290,8 +292,7 @@ pub const TASK_CAPACITY: usize = 16;
 /// Host it with [`local::clock`](teatro_silo::local::clock), and bound how
 /// many grains it wakes with
 /// [`ClockConfig::entries`](teatro_silo::ClockConfig::entries).
-pub type EmbassyClock<const N: usize = CAPACITY> =
-    teatro_silo::Clock<teatro_silo::Local, EmbassyChannels<N>>;
+pub type EmbassyClock<const N: usize = CAPACITY> = teatro_silo::Clock<Local, EmbassyChannels<N>>;
 
 /// The activations of an [`Embassy`] binding and its clones, and their
 /// sleeps, for one embassy task to run with [`drive`].
@@ -407,6 +408,10 @@ impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
         let (since_epoch, read) = self.epoch?;
         since_epoch.checked_add(elapsed(read))
     }
+}
+
+impl<const N: usize, const T: usize> Threading for Embassy<N, T> {
+    type Flavor = Local;
 }
 
 impl<const N: usize, const T: usize> SpawnLocal for Embassy<N, T> {

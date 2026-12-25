@@ -1,0 +1,5 @@
+error[E0063]: missing field `far` in initializer of `Node`
+  --> tests/silo/field_left_out.rs:14:13
+   |
+14 |     let _ = Node {
+   |             ^^^^ missing `far`

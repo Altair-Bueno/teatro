@@ -1,0 +1,37 @@
+error[E0277]: the silo `NodeSilo` hosts no grain of `grains::FarApi`
+  --> tests/silo/not_hosted.rs:14:34
+   |
+14 |     let _ = client.request_local(&far, Ring);
+   |                    ------------- ^^^^ needs a silo that hosts `grains::FarApi`
+   |                    |
+   |                    required by a bound introduced by this call
+   |
+help: the trait `Route<grains::FarApi>` is not implemented for `NodeSilo`
+  --> tests/silo/not_hosted.rs:7:20
+   |
+ 7 |     struct Node on TokioLocal {
+   |                    ^^^^^^^^^^
+   = note: give the silo a field for `grains::FarApi` in `silo!`, or a line in `routes!`
+help: `NodeSilo` implements trait `Route<I>`
+  --> tests/silo/not_hosted.rs:6:1
+   |
+ 6 | / teatro_silo::silo! {
+ 7 | |     struct Node on TokioLocal {
+ 8 | |         hellos: stored HelloApi => Hello in MemoryStores,
+   | |                        ^^^^^^^^ `Route<grains::HelloApi>`
+ 9 | |     }
+10 | | }
+   | | ^
+   | | |
+   | |_`Route<SpawnApi<Pin<Box<dyn Future<Output = ()>>>>>`
+   |   `Route<StoreApi<grains::Hello>>`
+note: required by a bound in `teatro_silo::context::client::<impl Client<S>>::request_local`
+  --> src/context/client.rs
+   |
+   | impl<S: Silo> Client<S> {
+...
+   |     pub fn request_local<J, M>(
+...
+   |         S: Route<J>,
+   |            ^^^^^^^^ required by this bound in `teatro_silo::context::client::<impl Client<S>>::request_local`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)

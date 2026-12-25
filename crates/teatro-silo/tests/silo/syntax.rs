@@ -1,0 +1,75 @@
+//! What the macro does not read.
+
+teatro_silo::silo! {
+    struct UnknownKind on TokioLocal {
+        hellos: persisted HelloApi => Hello in MemoryStores,
+    }
+}
+
+teatro_silo::silo! {
+    struct NoKind on TokioLocal {
+        hellos: Host<HelloApi, Self>,
+    }
+}
+
+teatro_silo::silo! {
+    struct NoStore on TokioLocal {
+        hellos: stored HelloApi => Hello,
+    }
+}
+
+teatro_silo::silo! {
+    struct StoreOfNone on TokioLocal {
+        hellos: pinned HelloApi => Hello in MemoryStores,
+    }
+}
+
+teatro_silo::silo! {
+    struct TwoStores on TokioLocal {
+        hellos: stored HelloApi => Hello in MemoryStores by Mine,
+    }
+}
+
+teatro_silo::silo! {
+    struct PartOfPinned on TokioLocal {
+        hellos: pinned HelloApi => Hello by Keyed<Hello>,
+    }
+}
+
+teatro_silo::silo! {
+    struct NoPart on TokioLocal {
+        hellos: hosted HelloApi => Hello,
+    }
+}
+
+teatro_silo::silo! {
+    struct WholePinned on TokioLocal {
+        hellos: pinned HelloApi as Hello,
+    }
+}
+
+teatro_silo::silo! {
+    struct WholePool on TokioLocal {
+        hellos: pool HelloApi as Hello,
+    }
+}
+
+teatro_silo::silo! {
+    struct NoGrain on TokioLocal {
+        hellos: pinned HelloApi,
+    }
+}
+
+teatro_silo::silo! {
+    struct NoBinding {
+        hellos: pinned HelloApi => Hello,
+    }
+}
+
+teatro_silo::silo! {
+    struct Borrows<'a> on TokioLocal {
+        hellos: pinned HelloApi => Hello<'a>,
+    }
+}
+
+fn main() {}
