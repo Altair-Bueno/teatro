@@ -21,7 +21,9 @@
 //!
 //! A silo pins the log and a [`channel`](teatro_silo::shared::channel), and
 //! routes the interfaces whose one-way messages are to outlive it `through`
-//! the channel. It also joins a network, as with any cluster:
+//! the channel. The messages are kept in the codec of its network, as here, or,
+//! on a silo that is alone, in the one it returns from
+//! [`Silo::codec`](teatro_silo::Silo::codec):
 //!
 //! ```
 //! use async_nats::jetstream;

@@ -188,8 +188,10 @@
 //! A [`MessageLog`] keeps the one-way messages of a persistent channel until
 //! they are handled. Give it a database file of its own: it is there to keep
 //! messages while the other one fails. A silo pins the log and a
-//! [`channel`](teatro_silo::shared::channel), routes the interfaces to protect
-//! `through` the channel, and joins a network as in any cluster.
+//! [`channel`](teatro_silo::shared::channel), and routes the interfaces to
+//! protect `through` the channel. The messages are kept in the codec of its
+//! network, as here, or, on a silo that is alone, in the one it returns from
+//! [`Silo::codec`](teatro_silo::Silo::codec).
 //!
 //! ```
 //! use serde::Deserialize;

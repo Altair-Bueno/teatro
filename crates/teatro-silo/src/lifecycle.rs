@@ -167,7 +167,8 @@
 //! A woken grain cannot reach a virtual grain of the silo that is not active,
 //! nor start or stop a reminder. The turn that tries hears so at once: a send
 //! or a `call_into` returns [`Undelivered`](teatro::messaging::Undelivered),
-//! and no outcome follows.
+//! and no outcome follows. A send through a [persistent channel](crate::channel)
+//! is [kept](#kept-messages) instead, and runs once the silo starts again.
 //!
 //! In a cluster, outcomes go to the grain's next silo. Where no other silo
 //! hosts the grain, they are given up, and the drain is cut short.
