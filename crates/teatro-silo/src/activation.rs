@@ -105,6 +105,8 @@ pub mod shared {
     pub use crate::activation::pinned::shared::blocking;
     pub use crate::activation::pinned::shared::pin;
     pub use crate::activation::pinned::shared::pin_all;
+    pub use crate::activation::pinned::shared::pin_all_by;
+    pub use crate::activation::pinned::shared::pin_by;
     pub use crate::activation::pinned::shared::pool;
     pub use crate::activation::pinned::shared::spawner;
     pub use crate::activation::stateless::shared::host_stateless;

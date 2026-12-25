@@ -573,6 +573,7 @@ pub(super) mod shared {
     use super::*;
     #[cfg(doc)]
     use crate::activation::activators::shared::host_remote;
+    use crate::binding::Spawn;
 
     /// Host pinned grains, each serving the grain of its key, and started
     /// once the silo is shared. Once the silo joins a cluster, it serves them
@@ -603,6 +604,52 @@ pub(super) mod shared {
         grain: G,
     ) -> Host<Of<G>, S> {
         grain.pin_all(boot, config, Of::<G>::NAME)
+    }
+
+    /// [`pin`](fn@pin), for a library that hosts a grain of its own on any
+    /// silo: `make` makes the task of each grain.
+    ///
+    /// For [`pin`](fn@pin) the silo says how the task is made, with
+    /// [`tasks!`](crate::tasks). A library cannot say it for silos it does not
+    /// know, and its users cannot where the grain is private. So the library
+    /// makes the task here, where the grain is known:
+    ///
+    /// ```text
+    /// shared::pin_by(boot, config, shards, |job| Box::pin(job.run()))
+    /// ```
+    ///
+    /// The bounds of the function that calls this say what of the silo must be
+    /// `Send`, such as [`SharedRoute`](crate::SharedRoute) for the interface of
+    /// the grain.
+    pub fn pin_by<G, S>(
+        boot: &mut Boot<S>,
+        config: HostConfig,
+        grains: impl IntoIterator<Item = (Key<G>, G)>,
+        make: impl FnOnce(PinnedJob<G, S>) -> SendTask + Copy + 'static,
+    ) -> Host<Of<G>, S>
+    where
+        G: Pinned,
+        <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, Shared>,
+        Key<G>: Hash,
+        S: Silo<Binding: Spawn>,
+    {
+        super::pin_by::<Shared, G, S>(boot, config, grains, make)
+    }
+
+    /// [`pin_all`], for a library that hosts a grain of its own on any silo:
+    /// `make` makes its task, as [`pin_by`] tells.
+    pub fn pin_all_by<G, S>(
+        boot: &mut Boot<S>,
+        config: HostConfig,
+        grain: G,
+        make: impl FnOnce(PinnedJob<G, S>) -> SendTask + 'static,
+    ) -> Host<Of<G>, S>
+    where
+        G: Pinned,
+        <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, Shared>,
+        S: Silo<Binding: Spawn>,
+    {
+        super::pin_all_by::<Shared, G, S>(boot, config, Of::<G>::NAME, grain, make)
     }
 
     /// A pinned grain that [`pin_all`] can host on silo `S`: the bound that
