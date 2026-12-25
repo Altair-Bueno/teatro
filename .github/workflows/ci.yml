@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+# A newer push to a pull request cancels the older run. Every other run has a
+# group of its own, so a run on master is never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+# Each job installs only the tools that `MISE_ENABLE_TOOLS` names, both in
+# mise-action and in `mise run`. Cargo runs through mr-boxington, so every job
+# that runs Cargo needs it too. Without a history of its builds, it gives each
+# compile an equal share of the memory and each link two, which keeps the
+# large test programs from being linked all at once.
+#
+# The jobs that save a build cache do so only on pushes to master. The others
+# restore it in pull requests.
+jobs:
+  fmt:
+    name: Formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MISE_ENABLE_TOOLS: rust,mr-boxington,aqua:oxc-project/oxc/oxfmt
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.7.0
+        with:
+          cache_key_prefix: mise-${{ github.job }}
+          cache_save: ${{ github.ref == 'refs/heads/master' }}
+      - run: mise run check-fmt
+
+  typos:
+    name: Spelling
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MISE_ENABLE_TOOLS: typos
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.7.0
+        with:
+          cache_key_prefix: mise-${{ github.job }}
+          cache_save: ${{ github.ref == 'refs/heads/master' }}
+      - run: mise run typos
+
+  deny:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MISE_ENABLE_TOOLS: rust,mr-boxington,cargo-deny
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.7.0
+        with:
+          cache_key_prefix: mise-${{ github.job }}
+          cache_save: ${{ github.ref == 'refs/heads/master' }}
+      - run: mise run deny
+
+  lint:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MISE_ENABLE_TOOLS: rust,mr-boxington
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.7.0
+        with:
+          cache_key_prefix: mise-${{ github.job }}
+          cache_save: ${{ github.ref == 'refs/heads/master' }}
+      - uses: jdx/mr-boxington-action@v1.10.2
+        with:
+          cache-key-suffix: lint
+          incremental: "false"
+      - run: mise run lint
+
+  docs:
+    name: Documentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MISE_ENABLE_TOOLS: rust,mr-boxington
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.7.0
+        with:
+          cache_key_prefix: mise-${{ github.job }}
+          cache_save: ${{ github.ref == 'refs/heads/master' }}
+      - uses: jdx/mr-boxington-action@v1.10.2
+        if: github.event_name != 'push'
+        with:
+          cache-key-suffix: lint
+          incremental: "false"
+      - run: mise run check-docs
+
+  groups:
+    name: Test groups
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.groups.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: groups
+        run: |
+          matrix="$(.github/test-groups.sh)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Tests (${{ matrix.group }})
+    needs: groups
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.groups.outputs.matrix) }}
+    env:
+      MISE_ENABLE_TOOLS: rust,mr-boxington,cargo-nextest,github:etcd-io/etcd,github:nats-io/nats-server
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.7.0
+        with:
+          cache_key_prefix: mise-${{ github.job }}
+          cache_save: ${{ github.ref == 'refs/heads/master' }}
+      - uses: jdx/mr-boxington-action@v1.10.2
+        if: github.event_name != 'push' || matrix.save
+        with:
+          cache-key-suffix: ${{ matrix.group }}
+          incremental: "false"
+      - run: mise run test $PACKAGES
+        env:
+          PACKAGES: ${{ matrix.packages }}
+
+  ci-check:
+    name: Check all statuses are green
+    if: always()
+    needs:
+      - fmt
+      - typos
+      - deny
+      - lint
+      - docs
+      - groups
+      - test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: re-actors/alls-green@v1.3.0
+        with:
+          jobs: ${{ toJSON(needs) }}

@@ -58,16 +58,44 @@ daemons = ["otel-desktop-viewer"]
 
 [tasks.test]
 description = "Run the workspace's tests with nextest, then its doctests, with every feature"
+usage = '''
+arg "[packages]" var=#true help="Test only these packages, one Cargo call each; the whole workspace by default"
+'''
 run = '''
 status=0
-cargo nextest run --workspace --all-features || status=1
-cargo test --workspace --all-features --doc || status=1
+if [ -z "${usage_packages:-}" ]; then
+  cargo nextest run --workspace --all-features || status=1
+  cargo test --workspace --all-features --doc || status=1
+else
+  # `cargo test --doc` fails for a package without a library.
+  libraries="$(cargo metadata --no-deps --format-version 1 |
+    jq -r '.packages[] | select(any(.targets[].kind[]; . == "lib" or . == "proc-macro")) | .name')"
+  for package in $usage_packages; do
+    cargo nextest run -p "$package" --all-features --no-tests=pass || status=1
+    if printf '%s\n' "$libraries" | grep -qxF -- "$package"; then
+      cargo test -p "$package" --all-features --doc || status=1
+    fi
+  done
+fi
 exit $status
 '''
 
 [tasks.test-failover]
 description = "Run the tests that stop or kill NATS servers and wait for them to recover"
-run = "cargo nextest run --workspace --all-features --profile failover"
+usage = '''
+arg "[packages]" var=#true help="Test only these packages, one Cargo call each; the whole workspace by default"
+'''
+run = '''
+status=0
+if [ -z "${usage_packages:-}" ]; then
+  cargo nextest run --workspace --all-features --profile failover || status=1
+else
+  for package in $usage_packages; do
+    cargo nextest run -p "$package" --all-features --profile failover --no-tests=pass || status=1
+  done
+fi
+exit $status
+'''
 
 [tasks.lint]
 description = "Lint every target of the workspace with clippy, with every feature, and of examples/embassy"

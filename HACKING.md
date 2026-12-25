@@ -41,6 +41,8 @@ The checks that compile do so once, with every feature, as no member turns some 
 
 A compile error or warning that shows only with a feature off, or on thumb, is left to `mise run check-matrix`, which checks the libraries and binaries with every combination of features of each crate, and the embedded crates for thumb, and which neither verify nor a hook runs. Tests, benches and examples are not compiled with a feature off, and Clippy lints and documentation links that show only then are not checked. Run `check-matrix` when a change touches `[features]`, optional dependencies, `#[cfg(feature)]`, or the dependencies of an embedded crate or of a crate it builds on, and before a release.
 
+On GitHub, [ci.yml](.github/workflows/ci.yml) runs the tasks `check-fmt`, `typos`, `deny`, `lint`, `check-docs` and `test`, the last split into jobs by package. It does not run `test-failover` or `check-matrix`.
+
 `pitchfork` runs the etcd, NATS and trace viewer daemons that `mise.toml` declares. Benchmarks: [teatro-bench](crates/teatro-bench/README.md).
 
 ## Tests

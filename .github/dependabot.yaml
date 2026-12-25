@@ -1,0 +1,39 @@
+# Dependabot
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    # examples/embassy has a workspace of its own.
+    directories:
+      - /
+      - /examples/embassy
+    schedule:
+      interval: weekly
+      day: friday
+    allow:
+      - dependency-type: all
+    groups:
+      patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+      minor-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+      major-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions-updates:
+        patterns:
+          - "*"
