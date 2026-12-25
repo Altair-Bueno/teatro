@@ -179,6 +179,7 @@ pub use crate::routes::ReplaceRoutes;
 pub use crate::routes::RouteTable;
 pub use crate::routes::Routes;
 pub use crate::routes::RoutesApi;
+pub use crate::routes::RoutesRef;
 
 /// A directory with routes beyond the domain: a grain that the silo's
 /// [`Routes`] name lives at the peers they say, and everything else is up to

@@ -135,6 +135,7 @@
 pub use crate::identity::Attributes;
 pub use crate::identity::Authenticate;
 pub use crate::identity::AuthenticateApi;
+pub use crate::identity::AuthenticateRef;
 pub use crate::identity::Credentials;
 pub use crate::identity::FrontName;
 pub use crate::identity::Identity;

@@ -219,6 +219,7 @@ use teatro::system::Topic;
 
 pub use crate::attributes::AttributeTable;
 pub use crate::attributes::AttributesApi;
+pub use crate::attributes::AttributesRef;
 pub use crate::attributes::FindAttributes;
 pub use crate::attributes::ReplaceAttributes;
 use crate::exports::Refusal;

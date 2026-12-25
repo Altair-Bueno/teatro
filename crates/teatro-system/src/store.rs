@@ -165,6 +165,7 @@ pub use crate::scan::Scan;
 pub use crate::scan::ScanApi;
 pub use crate::scan::ScanCursor;
 pub use crate::scan::ScanPage;
+pub use crate::scan::ScanRef;
 
 /// The store of virtual grains of type `G`, which the runtime uses to load and
 /// save them, keyed by the grain stored.

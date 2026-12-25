@@ -222,6 +222,7 @@ use teatro_core::runtime::Pick;
 use xxhash_rust::const_xxh64::xxh64;
 
 pub use crate::set_reminder::SetReminderApi;
+pub use crate::set_reminder::SetReminderRef;
 pub use crate::set_reminder::Start;
 pub use crate::set_reminder::Stop;
 

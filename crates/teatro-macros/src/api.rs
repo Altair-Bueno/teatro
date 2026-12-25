@@ -31,6 +31,8 @@ use crate::args::Krate;
 use crate::mailbox;
 use crate::mailbox::Variant;
 use crate::mailbox::Wire;
+use crate::reference;
+use crate::reference::Call;
 
 /// The arguments of `#[interface(..)]`.
 #[derive(Default)]
@@ -45,6 +47,7 @@ struct Args {
     mailbox: Vec<Path>,
     private: bool,
     lane: bool,
+    reference: Option<Ident>,
 }
 
 fn paths(meta: &ParseNestedMeta<'_>) -> syn::Result<Punctuated<Path, Token![,]>> {
@@ -70,6 +73,8 @@ impl Args {
             self.placement = Some(meta.value()?.parse()?);
         } else if meta.path.is_ident("params") {
             self.params = Some(meta.value()?.parse()?);
+        } else if meta.path.is_ident("reference") {
+            self.reference = Some(meta.value()?.parse()?);
         } else if meta.path.is_ident("derive") {
             self.derives.extend(paths(meta)?);
         } else if meta.path.is_ident("mailbox") {
@@ -83,7 +88,7 @@ impl Args {
             })?;
         } else {
             return Err(meta.error(
-                "expected `private`, `name`, `version`, `key`, `placement`, `params`, `lane`, `derive`, `mailbox` or `crate`",
+                "expected `private`, `name`, `version`, `key`, `placement`, `params`, `lane`, `reference`, `derive`, `mailbox` or `crate`",
             ));
         }
         Ok(())
@@ -96,6 +101,7 @@ struct Entry {
     variant: Variant,
     read: bool,
     callback: bool,
+    call: Call,
 }
 
 /// How a method of the interface declares its message.
@@ -294,6 +300,7 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
             return Err(syn::Error::new(method.span(), "a message has no body"));
         }
         let (markers, docs) = markers(&method.attrs)?;
+        let mut declared = None;
         let (ident, message): (Ident, Type) = if markers.accepts {
             let types: Vec<&Type> = method
                 .sig
@@ -324,6 +331,12 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
         } else {
             let (ident, tokens) = message(cx, method, &markers, &docs)?;
             generated.extend(tokens);
+            declared = Some(
+                fields(method)?
+                    .into_iter()
+                    .map(|(name, ty)| (name.clone(), ty.clone()))
+                    .collect(),
+            );
             (ident.clone(), parse_quote!(#ident))
         };
         let named = markers.accepts || markers.name.is_some();
@@ -332,6 +345,11 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
             Naming::Literal(_) | Naming::Private(_) | Naming::Explicit => Wire::Request,
         });
         let callback = markers.callback || matches!(wire, Wire::Outcome(_));
+        let call = Call {
+            docs: docs.into_iter().cloned().collect(),
+            name: method.sig.ident.clone(),
+            fields: declared,
+        };
         entries.push(Entry {
             variant: Variant {
                 ident,
@@ -340,6 +358,7 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
             },
             read: markers.read,
             callback,
+            call,
         });
     }
     Ok((entries, generated))
@@ -390,6 +409,7 @@ fn identity_private(args: &Args, item: &ItemTrait) -> syn::Result<(TokenStream, 
         (args.placement.is_some(), "placement"),
         (args.params.is_some(), "params"),
         (args.lane, "lane"),
+        (args.reference.is_some(), "reference"),
     ];
     if let Some((_, arg)) = given.iter().find(|(given, _)| *given) {
         return Err(syn::Error::new(
@@ -411,11 +431,11 @@ fn identity_private(args: &Args, item: &ItemTrait) -> syn::Result<(TokenStream, 
 }
 
 /// What the expansion names, gathered once.
-struct Names<'a> {
-    krate: &'a Path,
-    interface: Type,
+pub(crate) struct Names<'a> {
+    pub(crate) krate: &'a Path,
+    pub(crate) interface: Type,
     request: Ident,
-    generics: &'a Generics,
+    pub(crate) generics: &'a Generics,
     phantom: Option<TokenStream>,
 }
 
@@ -479,6 +499,8 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
     let holds = holds(&names, &entries);
     let wire = wire(&names, &entries);
     let catalog = catalog(&names, &entries);
+    let reference = (!args.private)
+        .then(|| reference::expand(&names, item, args.reference.as_ref(), calls(&entries)));
     let serves: TokenStream = [Turns::Declared, Turns::Reads, Turns::Writes]
         .into_iter()
         .flat_map(|turns| {
@@ -527,8 +549,18 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
 
         #catalog
 
+        #reference
+
         #serves
     })
+}
+
+/// The messages a caller may send, and how the methods of a reference look.
+fn calls(entries: &[Entry]) -> impl Iterator<Item = (&Call, &Type)> {
+    entries
+        .iter()
+        .filter(|entry| !entry.callback)
+        .map(|entry| (&entry.call, &entry.variant.message))
 }
 
 /// `Catalog` of the interface, listing every message.

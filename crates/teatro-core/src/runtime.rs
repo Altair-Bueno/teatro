@@ -88,6 +88,10 @@ pub use crate::mail::EncodeMail;
 pub use crate::mail::EncodeRequest;
 use crate::placement::Capability;
 #[doc(hidden)]
+pub use crate::reference::Asks;
+#[doc(hidden)]
+pub use crate::reference::ask;
+#[doc(hidden)]
 pub use crate::wire::Acknowledgement;
 #[doc(hidden)]
 pub use crate::wire::Catalog;

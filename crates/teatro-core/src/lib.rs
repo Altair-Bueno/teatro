@@ -23,6 +23,7 @@ mod mail;
 pub mod messaging;
 pub mod persistence;
 pub mod placement;
+mod reference;
 pub mod runtime;
 pub mod time;
 pub mod wire;

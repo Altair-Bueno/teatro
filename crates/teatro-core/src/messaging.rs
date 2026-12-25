@@ -280,6 +280,9 @@ use crate::grain::GrainInterface;
 use crate::grain::Message;
 use crate::grain::Receives;
 use crate::placement::Remote;
+pub use crate::reference::GrainContext;
+pub use crate::reference::Referable;
+pub use crate::reference::Reference;
 
 /// A message that teatro could not take charge of, handed back to its sender.
 ///
@@ -411,7 +414,9 @@ impl Error for CallError {}
 ///
 /// See [sending one way](crate::messaging#sending-one-way). [`Messenger`] is
 /// the same with `Send` futures.
-pub trait LocalMessenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
+pub trait LocalMessenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message>:
+    GrainContext
+{
     /// Send `msg`. `Ok` means that teatro has taken charge of it, not that it
     /// was handled.
     fn send(&mut self, to: &GrainId<I>, msg: M)
@@ -433,7 +438,9 @@ pub trait Messenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Messag
 /// Where to wait for it:
 /// [waiting for a reply](crate::messaging#waiting-for-a-reply). [`Caller`] is
 /// the same with `Send` futures.
-pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
+pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message>:
+    GrainContext
+{
     /// The future of the reply. It gives [`CallError::NoReply`] if none arrived
     /// by the response timeout. Drop it to ignore the reply.
     type Pending: Future<Output = Result<M::Reply, CallError>>;

@@ -33,6 +33,7 @@ mod args;
 mod dispatch;
 mod mailbox;
 mod message;
+mod reference;
 mod silo;
 
 /// Declares a grain interface as a trait whose methods are its messages.
@@ -73,6 +74,8 @@ mod silo;
 ///   are public, its reply is the method's return type, and its wire name is
 ///   `<interface name>.<method>`. Two interfaces with a method of the same name
 ///   need a module each.
+/// - `LampRef`, a reference to a grain of the interface, which `grain` on a
+///   client or a context returns: see [References](#references).
 /// - `LampApiRequest`, the hidden mailbox of the interface. It is for the
 ///   runtime: you need not name it.
 ///
@@ -88,6 +91,8 @@ mod silo;
 /// - `placement = P`: where its grains run, such as `Anywhere` or `SiloOnly`.
 /// - `params = ..`: the interfaces a generic one is generic over, so that each
 ///   choice has its own identity on the wire.
+/// - `reference = Name`: the name of the type of its references, instead of the
+///   interface's without `Api` and with `Ref`.
 /// - `derive(..)`: derives on every message struct.
 /// - `mailbox(derive(..))`: derives on the mailbox, such as `Clone` for
 ///   reminders.
@@ -132,13 +137,49 @@ mod silo;
 /// send::<LampApi, Switched>();
 /// ```
 ///
+/// # References
+///
+/// `LampRef<C>` calls one grain from the context `C`. It has an `async` method
+/// for each message a caller may send, so not for an `#[outcome]` or a
+/// `#[callback]`. Its arguments are the fields of the message, or the message
+/// itself if it is an `#[accepts]` one:
+///
+/// ```
+/// use teatro::messaging::{CallError, LocalCaller};
+/// use teatro::placement::Anywhere;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = String, placement = Anywhere)]
+/// trait LampApi {
+///     fn dim(percent: u8) -> bool;
+/// }
+///
+/// async fn dim_desk<C: LocalCaller<LampApi, Dim>>(cx: &mut C) -> Result<bool, CallError> {
+///     cx.grain::<LampApi>("desk").dim(20).await
+/// }
+/// ```
+///
+/// A method asks of `C` what its message needs: `LocalCaller`, or
+/// `LocalOnSilo` if the interface is placed `SiloOnly`. The placement's type
+/// decides, so an alias of `SiloOnly` counts as `SiloOnly`. A `#[silo_only]`
+/// message has its method too. On an interface whose grains may live on another
+/// silo, calling it doesn't compile with the contexts of teatro-silo, as with
+/// any other way to send it.
+///
+/// It dereferences to `Reference<LampApi, C>`, whose `request` hands a message
+/// over and returns a future of the reply, and whose `post` sends one way. A
+/// message named like a method of `Reference` takes its place, and
+/// `Reference::request(&mut lamp, msg)` still reaches the other. In turn, a
+/// message named `into` or `try_into` is hidden by the method every type has:
+/// write `LampRef::into(&mut lamp)`.
+///
 /// # Private interfaces
 ///
 /// `#[interface(private)]` declares an interface that is never addressed or
 /// routed. A grain implements it besides its own, with
 /// [`Interfaces`](macro@Interfaces), for example for the messages of its
-/// reminders. It takes no `name`, `version`, `key`, `placement`, `params` or
-/// `lane`: it is named after its module and trait. No grain id of it exists:
+/// reminders. It takes no `name`, `version`, `key`, `placement`, `params`,
+/// `lane` or `reference`: it is named after its module and trait. No grain id
+/// of it exists, nor a type for references:
 ///
 /// ```compile_fail,E0308
 /// #[teatro::interface(private)]

@@ -1447,3 +1447,326 @@ fn grains_may_implement_their_own_interface_alone() {
     assert!(matches!(mail, Also::Here(LookupApiRequest::Look(Look))));
     Stage::with(Alone(4), ()).deliver(Look).replies(4).run();
 }
+
+/// References to grains, called as clients and grains do.
+mod references {
+    use core::fmt::Debug;
+    use core::future::Future;
+    use core::future::Ready;
+    use core::future::ready;
+
+    use teatro::Accepts;
+    use teatro::Anywhere;
+    use teatro::CallError;
+    use teatro::Capability;
+    use teatro::GrainId;
+    use teatro::GrainInterface;
+    use teatro::LocalCaller;
+    use teatro::LocalMessenger;
+    use teatro::LocalOnSilo;
+    use teatro::Message;
+    use teatro::Refusal;
+    use teatro::Remote;
+    use teatro::SiloOnly;
+    use teatro::Undelivered;
+    use teatro::messaging::GrainContext as _;
+    use teatro::messaging::Reference;
+
+    #[teatro::interface(
+        name = "test.greeter",
+        version = 1,
+        key = String,
+        placement = Anywhere,
+        derive(Debug, PartialEq, Eq),
+    )]
+    trait GreeterApi {
+        fn greet() -> u32;
+        /// Rename the greeter, `times` over.
+        fn rename(name: String, times: u8) -> String;
+        /// Also a method of every reference.
+        fn request(post: u8);
+        /// Also a method of every type.
+        fn into(clone: u8);
+        #[accepts]
+        fn wave(_: Wave);
+        #[outcome(Greet)]
+        fn greeted(from: u8);
+        #[callback]
+        fn heard(item: u8);
+    }
+
+    #[derive(Debug, PartialEq, Eq, teatro::Message)]
+    #[message(name = "test.wave", reply = u32)]
+    struct Wave(u8);
+
+    impl teatro::Outcome<Greet> for Greeted {
+        type Context = u8;
+    }
+
+    impl From<(u8, Result<u32, CallError>)> for Greeted {
+        fn from((from, _): (u8, Result<u32, CallError>)) -> Self {
+            Self { from }
+        }
+    }
+
+    /// Two type parameters named as the macro would name the context.
+    #[teatro::interface(name = "test.box", version = 1, key = u8, placement = Anywhere, derive(Debug))]
+    trait BoxApi<C: 'static, Context: 'static = C> {
+        fn open(lid: u8) -> u32;
+    }
+
+    type Here = SiloOnly;
+
+    #[teatro::interface(name = "test.bus", version = 1, key = u8, placement = SiloOnly, derive(Debug))]
+    trait BusApi {
+        fn write(byte: u8) -> u32;
+    }
+
+    #[teatro::interface(name = "test.pin", version = 1, key = u8, placement = Here, derive(Debug))]
+    trait PinApi {
+        #[silo_only]
+        fn raise() -> u32;
+    }
+
+    #[teatro::interface(
+        name = "test.named",
+        version = 1,
+        key = u8,
+        placement = Anywhere,
+        reference = Handyman,
+        derive(Debug),
+    )]
+    trait NamedApi {
+        fn mend() -> u32;
+    }
+
+    #[teatro::interface(name = "test.plain", version = 1, key = u8, placement = Anywhere, derive(Debug))]
+    trait Plain {
+        fn look() -> u32;
+    }
+
+    /// How a message left, for which grain, and the message.
+    type Left = (&'static str, String, String);
+
+    /// A context written by hand. It tells what left through it, and answers
+    /// with the default reply, or hands every message back with an error.
+    #[derive(Default)]
+    struct Line {
+        left: Vec<Left>,
+        refuses: Option<CallError>,
+        fails: Option<CallError>,
+    }
+
+    impl Line {
+        fn leave<K: Debug, M: Debug>(&mut self, how: &'static str, key: &K, msg: &M) {
+            self.left
+                .push((how, format!("{key:?}"), format!("{msg:?}")));
+        }
+    }
+
+    impl<I, M> LocalMessenger<I, M> for Line
+    where
+        I: Accepts<M> + GrainInterface<Placement: Remote, Key: Debug>,
+        M: Message + Debug,
+    {
+        fn send(
+            &mut self,
+            to: &GrainId<I>,
+            msg: M,
+        ) -> impl Future<Output = Result<(), Undelivered<M>>> {
+            self.leave("send", to.key(), &msg);
+            ready(
+                self.refuses
+                    .map_or(Ok(()), |error| Err(Undelivered::new(msg, error))),
+            )
+        }
+    }
+
+    impl<I, M> LocalCaller<I, M> for Line
+    where
+        I: Accepts<M> + GrainInterface<Placement: Remote, Key: Debug>,
+        M: Message<Reply: Default> + Debug,
+    {
+        type Pending = Ready<Result<M::Reply, CallError>>;
+
+        fn call(
+            &mut self,
+            to: &GrainId<I>,
+            msg: M,
+        ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>> {
+            self.leave("call", to.key(), &msg);
+            ready(match self.refuses {
+                Some(error) => Err(Undelivered::new(msg, error)),
+                None => Ok(ready(
+                    self.fails.map_or_else(|| Ok(M::Reply::default()), Err),
+                )),
+            })
+        }
+    }
+
+    impl<I, M> LocalOnSilo<I, M> for Line
+    where
+        I: Capability<Key: Debug> + Accepts<M>,
+        M: Message<Reply: Default> + Debug,
+    {
+        fn call_on_silo(
+            &mut self,
+            key: &I::Key,
+            msg: M,
+        ) -> impl Future<Output = Result<M::Reply, CallError>> {
+            self.leave("on silo", key, &msg);
+            ready(self.fails.map_or_else(|| Ok(M::Reply::default()), Err))
+        }
+    }
+
+    fn left(how: &'static str, key: &str, msg: &str) -> Left {
+        (how, key.into(), msg.into())
+    }
+
+    #[test]
+    fn each_message_a_caller_may_send_is_a_method() {
+        let mut line = Line::default();
+        pollster::block_on(async {
+            let mut alice = line.grain::<GreeterApi>("Alice");
+            assert_eq!(alice.id(), &GrainId::new("Alice".into()));
+            assert_eq!(alice.greet().await, Ok(0));
+            assert_eq!(alice.rename("Bob".into(), 2).await, Ok(String::new()));
+            assert_eq!(alice.wave(Wave(3)).await, Ok(0));
+        });
+        assert_eq!(
+            line.left,
+            [
+                left("call", "\"Alice\"", "Greet"),
+                left("call", "\"Alice\"", "Rename { name: \"Bob\", times: 2 }"),
+                left("call", "\"Alice\"", "Wave(3)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn requests_are_handed_over_and_posts_go_one_way() {
+        let mut line = Line::default();
+        pollster::block_on(async {
+            let mut plain = line.grain::<Plain>(1_u8);
+            let reply = plain.request(Look).await.unwrap();
+            plain.post(Look).await.unwrap();
+            assert_eq!(reply.await, Ok(0));
+        });
+        assert_eq!(
+            line.left,
+            [left("call", "1", "Look"), left("send", "1", "Look")]
+        );
+    }
+
+    #[test]
+    fn a_message_wins_over_a_method_of_every_reference() {
+        let mut line = Line::default();
+        pollster::block_on(async {
+            let mut alice = line.grain::<GreeterApi>("Alice");
+            assert_eq!(alice.request(7).await, Ok(()));
+            assert_eq!(GreeterRef::into(&mut alice, 8).await, Ok(()));
+            let reply = Reference::request(&mut alice, Greet).await.unwrap();
+            assert_eq!(reply.await, Ok(0));
+        });
+        assert_eq!(
+            line.left,
+            [
+                left("call", "\"Alice\"", "Request { post: 7 }"),
+                left("call", "\"Alice\"", "Into { clone: 8 }"),
+                left("call", "\"Alice\"", "Greet"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_ends_with_the_very_error_it_got() {
+        for error in [
+            CallError::Refused(Refusal::Full),
+            CallError::Refused(Refusal::Other),
+            CallError::NoReply,
+        ] {
+            let mut line = Line {
+                refuses: Some(error),
+                ..Line::default()
+            };
+            pollster::block_on(async {
+                let mut plain = line.grain::<Plain>(1_u8);
+                assert_eq!(plain.look().await, Err(error));
+                assert_eq!(plain.request(Look).await.unwrap_err().error(), error);
+                assert_eq!(plain.post(Look).await.unwrap_err().error(), error);
+            });
+            let mut line = Line {
+                fails: Some(error),
+                ..Line::default()
+            };
+            let looked = pollster::block_on(line.grain::<Plain>(1_u8).look());
+            assert_eq!(looked, Err(error), "the reply");
+            let wrote = pollster::block_on(line.grain::<BusApi>(1_u8).write(2));
+            assert_eq!(wrote, Err(error), "the grain of this silo");
+        }
+    }
+
+    #[test]
+    fn grains_of_this_silo_are_called_on_it() {
+        let mut line = Line::default();
+        pollster::block_on(async {
+            assert_eq!(line.grain::<BusApi>(1_u8).write(2).await, Ok(0));
+            assert_eq!(line.grain::<PinApi>(3_u8).raise().await, Ok(0));
+        });
+        assert_eq!(
+            line.left,
+            [
+                left("on silo", "1", "Write { byte: 2 }"),
+                left("on silo", "3", "Raise"),
+            ]
+        );
+    }
+
+    #[test]
+    fn generic_interfaces_have_references() {
+        let mut line = Line::default();
+        let mut open: BoxRef<u8, u16, &mut Line> = line.grain::<BoxApi<u8, u16>>(1_u8);
+        assert_eq!(pollster::block_on(open.open(2)), Ok(0));
+        assert_eq!(line.left, [left("call", "1", "Open { lid: 2 }")]);
+    }
+
+    #[test]
+    fn references_are_named_after_their_interface() {
+        let mut line = Line::default();
+        let _: PlainRef<&mut Line> = line.grain::<Plain>(1_u8);
+        let mut handyman: Handyman<&mut Line> = line.grain::<NamedApi>(1_u8);
+        assert_eq!(pollster::block_on(handyman.mend()), Ok(0));
+    }
+
+    /// A handler's context: grains are called without an import of the trait
+    /// that has `grain`, and a reference can be kept between calls.
+    mod handler {
+        use teatro::LocalCaller;
+        use teatro::LocalOnSilo;
+
+        use super::BusApi;
+        use super::Greet;
+        use super::GreeterApi;
+        use super::Rename;
+        use super::Write;
+
+        pub(super) async fn meet<C>(cx: &mut C) -> Result<u32, teatro::NoReply>
+        where
+            C: LocalCaller<GreeterApi, Greet>
+                + LocalCaller<GreeterApi, Rename>
+                + LocalOnSilo<BusApi, Write>,
+        {
+            let mut alice = cx.grain::<GreeterApi>("Alice");
+            alice.rename("Bob".into(), 1).await?;
+            let greeted = alice.greet().await?;
+            Ok(greeted + cx.grain::<BusApi>(1_u8).write(2).await?)
+        }
+    }
+
+    #[test]
+    fn handlers_refer_to_grains_through_the_bounds_they_have() {
+        let mut line = Line::default();
+        assert_eq!(pollster::block_on(handler::meet(&mut line)), Ok(0));
+        assert_eq!(line.left.len(), 3);
+    }
+}

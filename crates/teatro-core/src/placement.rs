@@ -93,6 +93,7 @@ use crate::grain::GrainId;
 use crate::grain::GrainInterface;
 use crate::grain::Message;
 use crate::messaging::CallError;
+use crate::messaging::GrainContext;
 use crate::runtime::Capabilities;
 
 /// Where the grains of an interface may run.
@@ -240,7 +241,7 @@ impl<I: GrainInterface<Placement = SiloOnly>> Capability for I {}
 ///
 /// See [capabilities](crate::placement#capabilities). [`OnSilo`] is the same
 /// with `Send` futures.
-pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message> {
+pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message>: GrainContext {
     /// Ask the grain `key` of the capability to handle `msg`, and wait for its
     /// reply.
     ///
