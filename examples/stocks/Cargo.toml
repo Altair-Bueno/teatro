@@ -12,6 +12,8 @@ teatro = { workspace = true }
 teatro-silo = { workspace = true }
 teatro-tokio = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 xxhash-rust = { workspace = true, features = ["xxh64"] }
 
 [dev-dependencies]

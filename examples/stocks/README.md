@@ -25,44 +25,43 @@ Nothing else has to be installed or running. It takes about twelve seconds. Afte
 cargo's own lines it prints:
 
 ```text
-round  symbol   price  quote   read took  fetch took
-    1  ACME         -      -     1519 us           -
-    1  GLOBEX       -      -      339 us           -
-    1  HOOLI        -      -      284 us           -
-    2  ACME    452.39      1      163 us      303 ms
-    2  GLOBEX  151.71      1      187 us      303 ms
-    2  HOOLI   124.80      1       84 us      303 ms
-    3  ACME    452.32      2      163 us      305 ms
-    3  GLOBEX  150.69      2       91 us      305 ms
-    3  HOOLI   123.36      2       89 us      305 ms
-    4  ACME    451.53      3      166 us      301 ms
-    4  GLOBEX  152.38      3      163 us      301 ms
-    4  HOOLI    (nobody asks)
-    5  ACME    449.82      4      160 us      300 ms
-    5  GLOBEX  153.22      4      155 us      300 ms
-    5  HOOLI    (nobody asks)
-    6  ACME    447.96      5      155 us      302 ms
-    6  GLOBEX  151.27      5       95 us      302 ms
-    6  HOOLI    (nobody asks)
-    7  ACME    446.71      6      176 us      302 ms
-    7  GLOBEX  150.10      6       88 us      301 ms
-    7  HOOLI    (nobody asks)
-    8  ACME    446.44      7      171 us      300 ms
-    8  GLOBEX  150.41      7      111 us      300 ms
-    8  HOOLI    (nobody asks)
-    9  ACME    445.11      8      164 us      302 ms
-    9  GLOBEX  149.92      8      105 us      300 ms
-    9  HOOLI    (nobody asks)
-   10  ACME    443.57      9      204 us      302 ms
-   10  GLOBEX  149.06      9      137 us      300 ms
-   10  HOOLI   122.35      5      299 us      302 ms
-   11  ACME    443.01     10      163 us      304 ms
-   11  GLOBEX  149.36     10       87 us      304 ms
-   11  HOOLI   121.04      6       79 us      304 ms
-   12  ACME    444.22     11      153 us      300 ms
-   12  GLOBEX  149.46     11      125 us      300 ms
-   12  HOOLI   120.06      7       93 us      300 ms
-Silo drained.
+ INFO no price yet round=1 symbol="ACME" read_us=2934
+ INFO no price yet round=1 symbol="GLOBEX" read_us=4624
+ INFO no price yet round=1 symbol="HOOLI" read_us=3563
+ INFO priced round=2 symbol="ACME" price=452.39 quote=1 read_us=290 fetch_ms=303
+ INFO priced round=2 symbol="GLOBEX" price=151.71 quote=1 read_us=117 fetch_ms=301
+ INFO priced round=2 symbol="HOOLI" price=124.80 quote=1 read_us=89 fetch_ms=300
+ INFO priced round=3 symbol="ACME" price=452.32 quote=2 read_us=163 fetch_ms=305
+ INFO priced round=3 symbol="GLOBEX" price=150.69 quote=2 read_us=105 fetch_ms=305
+ INFO priced round=3 symbol="HOOLI" price=123.36 quote=2 read_us=96 fetch_ms=300
+ INFO priced round=4 symbol="ACME" price=451.53 quote=3 read_us=341 fetch_ms=301
+ INFO priced round=4 symbol="GLOBEX" price=152.38 quote=3 read_us=119 fetch_ms=302
+ INFO nobody asks round=4 symbol="HOOLI"
+ INFO priced round=5 symbol="ACME" price=449.82 quote=4 read_us=199 fetch_ms=306
+ INFO priced round=5 symbol="GLOBEX" price=153.22 quote=4 read_us=181 fetch_ms=305
+ INFO nobody asks round=5 symbol="HOOLI"
+ INFO priced round=6 symbol="ACME" price=447.96 quote=5 read_us=170 fetch_ms=308
+ INFO priced round=6 symbol="GLOBEX" price=151.27 quote=5 read_us=110 fetch_ms=305
+ INFO nobody asks round=6 symbol="HOOLI"
+ INFO priced round=7 symbol="ACME" price=446.71 quote=6 read_us=169 fetch_ms=306
+ INFO priced round=7 symbol="GLOBEX" price=150.10 quote=6 read_us=119 fetch_ms=306
+ INFO nobody asks round=7 symbol="HOOLI"
+ INFO priced round=8 symbol="ACME" price=446.44 quote=7 read_us=134 fetch_ms=303
+ INFO priced round=8 symbol="GLOBEX" price=150.41 quote=7 read_us=79 fetch_ms=303
+ INFO nobody asks round=8 symbol="HOOLI"
+ INFO priced round=9 symbol="ACME" price=445.11 quote=8 read_us=165 fetch_ms=304
+ INFO priced round=9 symbol="GLOBEX" price=149.92 quote=8 read_us=87 fetch_ms=304
+ INFO nobody asks round=9 symbol="HOOLI"
+ INFO priced round=10 symbol="ACME" price=443.57 quote=9 read_us=154 fetch_ms=308
+ INFO priced round=10 symbol="GLOBEX" price=149.06 quote=9 read_us=94 fetch_ms=303
+ INFO priced round=10 symbol="HOOLI" price=122.35 quote=5 read_us=173 fetch_ms=301
+ INFO priced round=11 symbol="ACME" price=443.01 quote=10 read_us=159 fetch_ms=303
+ INFO priced round=11 symbol="GLOBEX" price=149.36 quote=10 read_us=90 fetch_ms=300
+ INFO priced round=11 symbol="HOOLI" price=121.04 quote=6 read_us=81 fetch_ms=307
+ INFO priced round=12 symbol="ACME" price=444.22 quote=11 read_us=167 fetch_ms=302
+ INFO priced round=12 symbol="GLOBEX" price=149.46 quote=11 read_us=97 fetch_ms=300
+ INFO priced round=12 symbol="HOOLI" price=120.06 quote=7 read_us=80 fetch_ms=302
+ INFO silo drained
 ```
 
 ## How to read it
@@ -70,13 +69,13 @@ Silo drained.
 - `price` and `quote` are what the grain held when asked. `quote` counts the
   fetches, so it shows how fresh the price is. Round 1 has none yet: the reader
   did not wait for the first fetch.
-- `read took` is the time the reader waited. `fetch took` is what the exchange
+- `read_us` is the time the reader waited. `fetch_ms` is what the exchange
   spent on the quote shown. The read times vary with the machine, and the first
   ones include activating the grains.
 - Nobody asks for `HOOLI` in rounds 4 to 9. In round 10 it answers with an old
   quote, and in round 11 it has moved on: the reminder is back.
 - The exchange walks at random from a fixed seed, so quote 3 of `ACME` has the
-  same price in every run. Which quote a row shows depends on timing.
+  same price in every run. Which quote a line shows depends on timing.
 
 ## Read the code
 
@@ -86,7 +85,7 @@ Silo drained.
    reads in between. `Refresh` is in a private interface, so only the grain's
    reminder sends it.
 2. [`src/main.rs`](src/main.rs): a standalone silo on tokio with the grains, the
-   reminders and a clock, and the loop that prints the table. Before it drains,
+   reminders and a clock, and the loop that logs the prices. Before it drains,
    it sends every stock `Stop`, which forgets the reminder. The drain itself
    waits for the quotes still being fetched, and hands them to their stocks.
 3. [`tests/stock.rs`](tests/stock.rs): the stock's logic, without a silo, an

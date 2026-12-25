@@ -12,8 +12,6 @@ use core::time::Duration;
 use std::fs;
 use std::fs::File;
 use std::io::Write as _;
-use std::io::stderr;
-use std::io::stdout;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -60,6 +58,8 @@ use teatro_turso::LogConfig;
 use teatro_turso::MessageLog;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
+use tracing::error;
+use tracing::info;
 
 // Where the grains, the channel's log and the sender's notes are kept.
 const DATA: &str = ".data/stock-reservations";
@@ -129,7 +129,7 @@ impl Silo for Node {
 
     // Told of a message that the channel cannot deliver.
     fn undelivered(&'static self, lost: &Undeliverable<Peer>) {
-        let _closed = writeln!(stderr(), "undelivered: {lost:?}");
+        error!(?lost, "undelivered");
     }
 }
 
@@ -144,6 +144,12 @@ teatro_silo::routes!(Node {
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
+    tracing_subscriber::fmt()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .init();
+
     let args = Args::parse();
     let data = Path::new(DATA);
     match args.send {
@@ -192,31 +198,30 @@ async fn main() -> Result<(), Failure> {
     }));
     let running = boot.start(node)?;
     let client = Client::new(node);
-    let mut out = stdout();
 
     // One byte for each order the channel said `Ok` to, so that the next run
     // knows how many there must be.
     let notes = data.join("sent");
     if let Some(orders) = args.send {
-        writeln!(out, "Sending {orders} orders one way...")?;
+        info!(orders, "sending one way");
         send(client, orders, &notes).await?;
-        writeln!(out, "All {orders} are sent.")?;
+        info!(orders, "all sent");
     }
     // There are no notes if the run that sends was killed before it made them.
     let sent = u32::try_from(fs::metadata(&notes).map_or(0, |notes| notes.len()))?;
 
     let books = follow(client, sent, args.crash_after).await?;
     for (product, ledger) in PRODUCTS.iter().zip(&books) {
-        writeln!(
-            out,
-            "{product}: {} orders accepted, {} rejected, {} units left",
-            ledger.accepted.len(),
-            ledger.rejected.len(),
-            ledger.left,
-        )?;
+        info!(
+            product,
+            accepted = ledger.accepted.len(),
+            rejected = ledger.rejected.len(),
+            units_left = ledger.left,
+            "books"
+        );
     }
     check(&books, sent)?;
-    writeln!(out, "Every order was counted exactly once.")?;
+    info!(sent, "every order counted exactly once");
 
     let drained = running.drain(DrainConfig::default()).await;
     if !drained.is_clean() {
@@ -262,7 +267,6 @@ async fn follow(
     sent: u32,
     crash_after: Option<usize>,
 ) -> Result<Vec<Ledger>, Failure> {
-    let mut out = stdout();
     let mut before = None;
     loop {
         // Asked in this order, so that the books hold whatever left the log.
@@ -270,11 +274,11 @@ async fn follow(
         let books = books(client).await?;
         let counted: usize = books.iter().map(Ledger::orders).sum();
         if before != Some(counted) {
-            writeln!(out, "{counted} of {sent} orders counted")?;
+            info!(counted, sent, "orders counted");
             before = Some(counted);
         }
         if crash_after.is_some_and(|after| counted >= after) {
-            writeln!(out, "Crashing now.")?;
+            info!("crashing now");
             std::process::abort();
         }
         if waiting == 0 {

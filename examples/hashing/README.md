@@ -28,32 +28,29 @@ hash takes half a second here, and the program ends with `Error: NoReply` (see
 other builds:
 
 ```text
-Cores: 10. Pool members: 10.
-One hash (500000 rounds of SHA-256) takes 16 ms here.
-Each of the three is asked for 64 hashes at once.
-
-hasher                   batch  most at once slowest pulse meanwhile
-one virtual grain      1110 ms             1                  0.3 ms
-stateless grains        149 ms            53                 24.7 ms
-pool                    162 ms            10                 43.5 ms
-
-Silo drained.
+ INFO one hash took_ms=18 rounds=500000
+ INFO silo started cores=10 members=10
+ INFO asking each of the three at once hashes=64
+ INFO measured hasher="one virtual grain" batch_ms=1191 most_at_once=1 slowest_pulse_ms=2.4
+ INFO measured hasher="stateless grains" batch_ms=143 most_at_once=61 slowest_pulse_ms=70.7
+ INFO measured hasher="pool" batch_ms=173 most_at_once=10 slowest_pulse_ms=54.6
+ INFO silo drained
 ```
 
-The figures depend on the CPU, its cores and what else it is doing. The last
-column varies most: in nine runs it went from under 1 ms to 13 ms for the
-virtual grain, and from a few ms to 80 ms for the other two.
+The figures depend on the CPU, its cores and what else it is doing.
+`slowest_pulse_ms` varies most: in nine runs it went from under 1 ms to 13 ms
+for the virtual grain, and from a few ms to 80 ms for the other two.
 
 ## Read it
 
-- **batch** is the time until all 64 hashes were back. One grain runs one
+- **`batch_ms`** is the time until all 64 hashes were back. One grain runs one
   writing turn at a time, so it takes 64 hashes' worth of time on any number
   of cores. The other two use every core.
-- **most at once** is how many hashes had a thread at the same moment. The
+- **`most_at_once`** is how many hashes had a thread at the same moment. The
   stateless grains start one for every request, far more than there are cores,
   which share the cores and finish no sooner. The pool never goes beyond its
   size, and the other requests wait in its mailbox.
-- **slowest pulse** is the longest the small grain took to answer. It does
+- **`slowest_pulse_ms`** is the longest the small grain took to answer. It does
   answer all along, because the hashing is not done on tokio's worker threads:
   a turn hands it to `tokio::task::spawn_blocking` and awaits it. It is slower
   while more threads compete for the cores.

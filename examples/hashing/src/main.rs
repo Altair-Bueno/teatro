@@ -5,8 +5,6 @@ use core::error::Error;
 use core::future::Future;
 use core::num::NonZeroUsize;
 use core::time::Duration;
-use std::io::Write as _;
-use std::io::stdout;
 use std::thread::available_parallelism;
 use std::time::Instant;
 
@@ -43,6 +41,7 @@ use teatro_silo::silo::SiloConfig;
 use teatro_silo::store::MemoryStores;
 use teatro_tokio::Tokio;
 use tokio::task::JoinSet;
+use tracing::info;
 
 // How many hashes each of the three is asked for, all at once.
 const BATCH: u32 = 64;
@@ -83,6 +82,12 @@ teatro_silo::routes!(Node {
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
+    tracing_subscriber::fmt()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .init();
+
     let cores = available_parallelism()?;
     // As many members as there are cores: more could not hash any faster.
     let members: NonZeroUsize = cores;
@@ -107,26 +112,16 @@ async fn main() -> Result<(), Failure> {
     }));
     let running = boot.start(node)?;
     let client = Client::new(node);
-    let mut out = stdout();
 
     let asked = Instant::now();
     let _digest = slow_hash("warm-up");
-    writeln!(out, "Cores: {cores}. Pool members: {members}.")?;
-    writeln!(
-        out,
-        "One hash ({ROUNDS} rounds of SHA-256) takes {} ms here.",
-        asked.elapsed().as_millis(),
-    )?;
-    writeln!(
-        out,
-        "Each of the three is asked for {BATCH} hashes at once."
-    )?;
-    writeln!(out)?;
-    writeln!(
-        out,
-        "{:<20} {:>9} {:>13} {:>23}",
-        "hasher", "batch", "most at once", "slowest pulse meanwhile",
-    )?;
+    info!(
+        took_ms = asked.elapsed().as_millis(),
+        rounds = ROUNDS,
+        "one hash"
+    );
+    info!(cores, members, "silo started");
+    info!(hashes = BATCH, "asking each of the three at once");
 
     measure(client, "one virtual grain", ask_virtual).await?;
     measure(client, "stateless grains", ask_stateless).await?;
@@ -136,8 +131,7 @@ async fn main() -> Result<(), Failure> {
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
-    writeln!(out)?;
-    writeln!(out, "Silo drained.")?;
+    info!("silo drained");
     Ok(())
 }
 
@@ -157,7 +151,7 @@ async fn ask(client: Client<Node>, data: String) -> Result<Hashed, Failure> {
 }
 
 // Send the batch through `ask`, keep asking the small grain until every hash
-// is back, and print one line.
+// is back, and log what was measured.
 async fn measure<F>(
     client: Client<Node>,
     label: &str,
@@ -187,13 +181,15 @@ where
         }
     }
 
-    writeln!(
-        stdout(),
-        "{label:<20} {:>6} ms {:>13} {:>20.1} ms",
-        started.elapsed().as_millis(),
-        most_at_once(&hashed),
-        slowest_beat.as_secs_f64() * 1000.0,
-    )?;
+    let batch_ms = started.elapsed().as_millis();
+    let slowest_pulse_ms = slowest_beat.as_secs_f64() * 1000.0;
+    info!(
+        hasher = label,
+        batch_ms,
+        most_at_once = most_at_once(&hashed),
+        slowest_pulse_ms = %format!("{slowest_pulse_ms:.1}"),
+        "measured"
+    );
     Ok(())
 }
 

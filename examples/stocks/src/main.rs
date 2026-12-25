@@ -1,10 +1,8 @@
-//! A silo with the exchange and the stocks, and a reader that prints a table
-//! of prices once a second.
+//! A silo with the exchange and the stocks, and a reader that logs their prices
+//! once a second.
 
 use core::error::Error;
 use core::time::Duration;
-use std::io::Write as _;
-use std::io::stdout;
 use std::time::Instant;
 
 use stocks::Exchange;
@@ -35,6 +33,7 @@ use teatro_silo::silo::SiloConfig;
 use teatro_silo::store::MemoryStores;
 use teatro_tokio::Tokio;
 use tokio::time::interval;
+use tracing::info;
 
 // The symbols that are followed. The last one is left alone for a while.
 const SYMBOLS: [&str; 3] = ["ACME", "GLOBEX", "HOOLI"];
@@ -83,6 +82,12 @@ teatro_silo::routes!(Node {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    tracing_subscriber::fmt()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .init();
+
     let mut boot = Boot::new();
     let exchange = Exchange {
         seed: SEED,
@@ -105,20 +110,18 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let running = boot.start(node)?;
 
     let client = Client::new(node);
-    let mut out = stdout();
-    writeln!(out, "round  symbol   price  quote   read took  fetch took")?;
     let mut rounds = interval(ROUND);
     for round in 1..=ROUNDS {
         rounds.tick().await;
         for symbol in SYMBOLS {
             if symbol == SYMBOLS[2] && IGNORED.contains(&round) {
-                writeln!(out, "{round:>5}  {symbol:<7}  (nobody asks)")?;
+                info!(round, symbol, "nobody asks");
                 continue;
             }
             let started = Instant::now();
             let quote = price(client, symbol).await?;
             let read = started.elapsed();
-            writeln!(out, "{}", row(round, symbol, quote, read))?;
+            report(round, symbol, quote, read);
         }
     }
 
@@ -132,7 +135,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
-    writeln!(out, "Silo drained.")?;
+    info!("silo drained");
     Ok(())
 }
 
@@ -145,18 +148,25 @@ async fn price(
     Ok(pending.reply().await?)
 }
 
-fn row(round: u32, symbol: &str, quote: Option<Quote>, read: Duration) -> String {
-    let read = format!("{} us", read.as_micros());
-    match quote {
-        Some(Quote {
-            number,
-            cents,
-            took,
-        }) => {
-            let price = format!("{}.{:02}", cents / 100, cents % 100);
-            let took = format!("{} ms", took.as_millis());
-            format!("{round:>5}  {symbol:<7}{price:>7}  {number:>5}  {read:>10}  {took:>10}")
-        }
-        None => format!("{round:>5}  {symbol:<7}      -      -  {read:>10}           -"),
+fn report(round: u32, symbol: &str, quote: Option<Quote>, read: Duration) {
+    let read_us = read.as_micros();
+    if let Some(Quote {
+        number,
+        cents,
+        took,
+    }) = quote
+    {
+        let price = format!("{}.{:02}", cents / 100, cents % 100);
+        info!(
+            round,
+            symbol,
+            %price,
+            quote = number,
+            read_us,
+            fetch_ms = took.as_millis(),
+            "priced"
+        );
+    } else {
+        info!(round, symbol, read_us, "no price yet");
     }
 }

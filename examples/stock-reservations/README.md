@@ -21,27 +21,32 @@ are SQLite files in `.data/stock-reservations`, under the directory you run it
 from. After cargo's own lines the first run prints this, and aborts:
 
 ```text
-Sending 300 orders one way...
-All 300 are sent.
-43 of 300 orders counted
-91 of 300 orders counted
-139 of 300 orders counted
-Crashing now.
+ INFO sending one way orders=300
+ INFO all sent orders=300
+ INFO orders counted counted=27 sent=300
+ INFO orders counted counted=51 sent=300
+ INFO orders counted counted=75 sent=300
+ INFO orders counted counted=99 sent=300
+ INFO orders counted counted=123 sent=300
+ INFO crashing now
 ```
 
 The second run sends nothing, and finishes the orders the first one left:
 
 ```text
-147 of 300 orders counted
-160 of 300 orders counted
-210 of 300 orders counted
-258 of 300 orders counted
-297 of 300 orders counted
-300 of 300 orders counted
-apples: 75 orders accepted, 25 rejected, 0 units left
-pears: 75 orders accepted, 25 rejected, 0 units left
-plums: 75 orders accepted, 25 rejected, 0 units left
-Every order was counted exactly once.
+ INFO orders counted counted=123 sent=300
+ INFO orders counted counted=135 sent=300
+ INFO orders counted counted=154 sent=300
+ INFO orders counted counted=194 sent=300
+ INFO orders counted counted=218 sent=300
+ INFO orders counted counted=242 sent=300
+ INFO orders counted counted=266 sent=300
+ INFO orders counted counted=290 sent=300
+ INFO orders counted counted=300 sent=300
+ INFO books product="apples" accepted=75 rejected=25 units_left=0
+ INFO books product="pears" accepted=75 rejected=25 units_left=0
+ INFO books product="plums" accepted=75 rejected=25 units_left=0
+ INFO every order counted exactly once sent=300
 ```
 
 The numbers on the way differ from run to run. The last four lines do not. If
@@ -71,18 +76,18 @@ in memory. A crash loses every one that had not run, although its sender heard
 
 ```sh
 cargo run -p stock-reservations -- --send 300
-# press Ctrl-C a few seconds after "All 300 are sent."
+# press Ctrl-C a few seconds after "all sent"
 cargo run -p stock-reservations
 ```
 
 One such run ended like this:
 
 ```text
-95 of 300 orders counted
-apples: 31 orders accepted, 0 rejected, 89 units left
-pears: 32 orders accepted, 0 rejected, 87 units left
-plums: 32 orders accepted, 0 rejected, 87 units left
-Error: "MISMATCH: 205 orders missing, 0 counted twice"
+ INFO orders counted counted=108 sent=300
+ INFO books product="apples" accepted=36 rejected=0 units_left=78
+ INFO books product="pears" accepted=36 rejected=0 units_left=78
+ INFO books product="plums" accepted=36 rejected=0 units_left=78
+Error: "MISMATCH: 192 orders missing, 0 counted twice"
 ```
 
 The channel is not free: each message is encoded and written to the log before
@@ -94,7 +99,7 @@ its sender goes on.
   and run it again without `--send`.
 - Kill it while it still sends. The orders not yet sent are gone, as nobody took
   them. The last lines may count one order more than the program noted, such as
-  `13 of 12`: the channel had stored it, and the process died before noting so.
+  `counted=13 sent=12`: the channel had stored it, and the process died before noting so.
 - Run it once more after it finished: nothing is left to do, and the books are
   the same.
 - Send 3600 orders. A channel keeps 1024 messages for one grain unless told

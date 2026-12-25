@@ -1892,6 +1892,8 @@ dependencies = [
  "teatro-test",
  "teatro-tokio",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4080,6 +4082,8 @@ dependencies = [
  "teatro-tonic",
  "teatro-turso",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4091,6 +4095,8 @@ dependencies = [
  "teatro-test",
  "teatro-tokio",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "xxhash-rust",
 ]
 
