@@ -73,10 +73,5 @@ does not format its Rust.
 
 ## Try
 
-Change `AT_ONCE` in `src/lib.rs`:
-
-- 1000: all are counted.
-- 10000: the program fails with `Error: "no reply"` after about 30 seconds (in a
-  debug build). A channel holds 8 messages, and teatro-embassy wakes every sender that
-  waits for room whenever there is some, so the time grows much faster than the
-  number of senders, until calls outlast their timeout.
+Change `AT_ONCE` in `src/lib.rs` to 10000: all are counted. A channel holds 8
+messages, and the calls that find no room in one wait in line.
