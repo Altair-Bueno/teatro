@@ -63,6 +63,7 @@ async fn run(client: Client<SiloOf<Node>>) -> Result<(), Failure> {
     info!(name = "Alice", times = AT_ONCE, "greeting at once");
     let mut greetings = JoinSet::new();
     for _ in 0..AT_ONCE {
+        let client = client.clone();
         greetings.spawn(async move { client.grain::<HelloApi>("Alice").greet().await });
     }
     while let Some(greeting) = greetings.join_next().await {

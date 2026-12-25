@@ -363,6 +363,7 @@ impl CloudSilo {
         let client = self.client();
         let retry = self.retry;
         for &(device, installation) in &edge.devices {
+            let client = client.clone();
             self.chores.spawn(async move {
                 while client
                     .grain::<ClimateApi>(installation)
@@ -405,8 +406,9 @@ impl CloudSilo {
     async fn route(&self) -> Result<(), &'static str> {
         let routes = routes(self.edges.known(), self.key_size);
         let table = GrainId::<RoutesApi<Peer>>::new(());
-        let replaced = self.client().request_local(&table, ReplaceRoutes(routes));
-        replaced
+        let client = self.client();
+        client
+            .request_local(&table, ReplaceRoutes(routes))
             .await
             .map_err(|_undelivered| "the routes were not taken")?
             .reply()

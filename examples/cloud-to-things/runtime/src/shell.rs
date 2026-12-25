@@ -243,7 +243,7 @@ fn done(change: Result<String, String>) -> String {
 }
 
 async fn run_device<S: Wired>(
-    client: Client<S>,
+    client: &Client<S>,
     command: DeviceCommand,
 ) -> Result<Next, CallError> {
     Ok(Next::Continue(match command {
@@ -277,7 +277,7 @@ async fn run_device<S: Wired>(
 }
 
 async fn run_cloud<S: Operated>(
-    client: Client<S>,
+    client: &Client<S>,
     me: &Peer,
     edges: &mut impl Edges,
     command: CloudCommand,
@@ -392,7 +392,7 @@ pub async fn cloud_shell<S: Operated>(
 ) -> io::Result<Exit> {
     let exit = example_prompt::run(prompt, GREETING, &mut events, async |line: &str| {
         match CloudLine::try_parse_from(line.split_whitespace()) {
-            Ok(CloudLine { command }) => said(run_cloud(client, me, edges, command).await),
+            Ok(CloudLine { command }) => said(run_cloud(&client, me, edges, command).await),
             Err(error) => usage(&error),
         }
     })
@@ -412,7 +412,7 @@ pub async fn edge_shell<S: Wired>(
 ) -> io::Result<Exit> {
     let exit = example_prompt::run(prompt, GREETING, &mut events, async |line: &str| {
         match EdgeLine::try_parse_from(line.split_whitespace()) {
-            Ok(EdgeLine { command }) => said(run_device(client, command).await),
+            Ok(EdgeLine { command }) => said(run_device(&client, command).await),
             Err(error) => usage(&error),
         }
     })
