@@ -6,7 +6,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 Wanted by the owner, and done before items 31 and 179.
 
-- **202. A stopped silo keeps its memory.** The engine counts the silo, but a line in `Boot::start` keeps each one for good, so another leaks with each restart: 11,300 bytes for a silo of a few grains on embassy on a 64-bit host, and 16,180 with every feature of the workspace. A silo is to give its memory back, as for a second silo on the performance core of a microcontroller that runs only while the device is active. What is left to build is in [design/silo-memory.md](design/silo-memory.md).
+- **202. A stopped silo keeps its memory.** The engine counts the silo, but a line in `Boot::start` keeps each one for good, so another leaks with each restart: 11,316 bytes for a silo of a few grains on embassy on a 64-bit host, and 16,196 with every feature of the workspace. A silo is to give its memory back, as for a second silo on the performance core of a microcontroller that runs only while the device is active. What is left to build is in [design/silo-memory.md](design/silo-memory.md).
 
 ## Delivery, drains and fences
 

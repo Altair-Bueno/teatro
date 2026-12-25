@@ -65,9 +65,9 @@ const RESTARTS: usize = 100;
 
 /// An upper bound on the bytes each restart leaves allocated, as measured on
 /// a 64-bit host with every feature of the workspace, which is how all tests
-/// run together. With this crate's features alone it is 11,300. Item 202 of
+/// run together. With this crate's features alone it is 11,316. Item 202 of
 /// the backlog is to bring it to zero.
-const HELD_PER_RESTART_AT_MOST: usize = 16_180;
+const HELD_PER_RESTART_AT_MOST: usize = 16_196;
 
 #[interface(name = "memory.lamp", version = 1, key = u8, placement = Anywhere, derive(Debug))]
 trait LampApi {

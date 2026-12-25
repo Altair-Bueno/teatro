@@ -338,7 +338,7 @@ impl<S: Silo> Running<S> {
     /// to stop it.
     ///
     /// The silo's memory is not given back yet: a silo of a few grains keeps
-    /// about 11 KB, 11,300 bytes on embassy on a 64-bit host, each time one is
+    /// about 11 KB, 11,316 bytes on embassy on a 64-bit host, each time one is
     /// started and stopped.
     ///
     /// See [stopping a silo](crate::lifecycle#stopping-a-silo).

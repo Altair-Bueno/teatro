@@ -4,7 +4,7 @@ Backlog item 202. `Boot::start` takes the silo by value and counts it through ha
 
 ## What stays allocated today
 
-[silo_memory](../../crates/teatro-embassy/tests/silo_memory/main.rs) holds an upper bound: a standalone silo of a spawner, a pinned grain, a pool of two and a virtual grain with a `MemoryStores`, on embassy with the default channel sizes and a 64-bit host. With the features of teatro-embassy alone, each restart leaves 11,300 bytes:
+[silo_memory](../../crates/teatro-embassy/tests/silo_memory/main.rs) holds an upper bound: a standalone silo of a spawner, a pinned grain, a pool of two and a virtual grain with a `MemoryStores`, on embassy with the default channel sizes and a 64-bit host. With the features of teatro-embassy alone, each restart leaves 11,316 bytes:
 
 | Bytes | What                                                                                                                                                                   |
 | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -12,10 +12,10 @@ Backlog item 202. `Boot::start` takes the silo by value and counts it through ha
 | 1,008 | the two other queues of the activators                                                                                                                                 |
 | 1,264 | the two queues of 16 slots of the binding's driver                                                                                                                     |
 | 480   | the sender tokens and waiting lists of those ten channels                                                                                                              |
-| 760   | `size_of` of the silo's struct                                                                                                                                         |
+| 776   | `size_of` of the silo's struct, 760, and the two counts of its `Rc`                                                                                                    |
 | 284   | the binding's sleepers and task group, and the pool's table of keys                                                                                                    |
 
-With every feature of the workspace a restart leaves 16,180 bytes, which were not broken down. Not measured: a 32-bit target or a board, tokio, a cluster, reminders, topics and persistent channels.
+With every feature of the workspace a restart leaves 16,196 bytes, which were not broken down. Not measured: a 32-bit target or a board, tokio, a cluster, reminders, topics and persistent channels.
 
 ## The rule to keep
 
