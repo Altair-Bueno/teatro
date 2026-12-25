@@ -4,19 +4,10 @@ use core::error::Error;
 
 use hello_world::Hello;
 use hello_world::HelloApi;
-use teatro::system::spawn::SpawnApi;
-use teatro_silo::binding::SendTask;
-use teatro_silo::cluster::Standalone;
-use teatro_silo::host::Host;
-use teatro_silo::host::HostConfig;
-use teatro_silo::host::Stored;
-use teatro_silo::host::StoredConfig;
-use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
-use teatro_silo::shared;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::Stored;
 use teatro_silo::silo::Client;
-use teatro_silo::silo::Silo;
-use teatro_silo::silo::SiloConfig;
 use teatro_silo::store::MemoryStores;
 use teatro_tokio::Tokio;
 use tokio::task::JoinSet;
@@ -25,60 +16,44 @@ use tracing::info;
 // How many greetings are sent without waiting for one another.
 const AT_ONCE: u32 = 1000;
 
-// The silo: the process that hosts grains. It runs their turns on tokio and
-// holds one host for each interface it serves.
-struct Node {
-    binding: Tokio,
-    config: SiloConfig,
-    // Starts the tasks that activations run in.
-    spawner: Host<SpawnApi<SendTask>, Self>,
-    // The `Hello` grains, together with the store of their state.
-    hellos: Stored<Hello, Self>,
-}
-
-impl Silo for Node {
-    type Binding = Tokio;
-    type Flavor = teatro_silo::binding::Shared;
-    // This silo is on its own, without a cluster.
-    type Cluster = Standalone;
-
-    fn binding(&self) -> &Tokio {
-        &self.binding
-    }
-
-    fn config(&self) -> &SiloConfig {
-        &self.config
+teatro_silo::silo! {
+    // The silo: the process that hosts grains. It runs their turns on tokio.
+    struct Node on Tokio {
+        // The `Hello` grains, and the store of their state: here, memory.
+        hellos: stored HelloApi => Hello in MemoryStores,
     }
 }
 
-// Which field serves which interface.
-teatro_silo::routes!(Node {
-    SpawnApi<SendTask> => spawner,
-    stored HelloApi = Hello => hellos,
-});
-teatro_silo::tasks!(Node {
-    virtual Hello,
-});
+type Failure = Box<dyn Error + Send + Sync>;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn main() -> Result<(), Failure> {
     tracing_subscriber::fmt()
         .compact()
         .without_time()
         .with_target(false)
         .init();
 
-    let mut boot = Boot::new();
-    // A silo lives as long as the program, so it is leaked on purpose.
-    let node: &'static Node = Box::leak(Box::new(Node {
-        binding: Tokio::current()?,
-        config: SiloConfig::default(),
-        spawner: shared::spawner(&mut boot, HostConfig::default()),
-        hellos: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-    }));
-    let running = boot.start(node)?;
+    let node = Node {
+        hellos: Stored::new(MemoryStores),
+    };
+    let running = node.start(Tokio::current()?)?;
 
-    let client = Client::new(node);
+    let ran = run(running.client()).await;
+
+    // Draining lets every grain finish and save before the program ends, after
+    // a greeting that failed too.
+    let drained = running.drain(DrainConfig::default()).await;
+    ran?;
+    if !drained.is_clean() {
+        return Err(format!("the silo did not drain cleanly: {drained:?}").into());
+    }
+    info!("silo drained");
+    Ok(())
+}
+
+// Greet some grains, and ask them how often they were greeted.
+async fn run(client: Client<SiloOf<Node>>) -> Result<(), Failure> {
     for name in ["Alice", "Bob"] {
         // Nobody creates the grain: its key is all it takes to call it.
         let greeting = client.grain::<HelloApi>(name).greet().await?;
@@ -98,12 +73,5 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         let count = client.grain::<HelloApi>(name).greetings().await?;
         info!(name, count, "greetings received");
     }
-
-    // Draining lets every grain finish and save before the program ends.
-    let drained = running.drain(DrainConfig::default()).await;
-    if !drained.is_clean() {
-        return Err(format!("the silo did not drain cleanly: {drained:?}").into());
-    }
-    info!("silo drained");
     Ok(())
 }
