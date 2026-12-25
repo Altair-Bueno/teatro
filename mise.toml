@@ -70,8 +70,12 @@ description = "Run the tests that stop or kill NATS servers and wait for them to
 run = "cargo nextest run --workspace --all-features --profile failover"
 
 [tasks.lint]
-description = "Lint every target of the workspace with clippy, with every feature"
-run = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
+description = "Lint every target of the workspace with clippy, with every feature, and of examples/embassy"
+run = [
+  "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+  # A workspace of its own, which `--workspace` does not reach.
+  "cargo clippy --locked --manifest-path examples/embassy/Cargo.toml --all-targets -- -D warnings",
+]
 
 [tasks.check-docs]
 description = "Build the workspace's documentation with every feature and rustdoc warnings denied"

@@ -66,9 +66,10 @@ What differs from tokio:
   client calls `request_local`.
 
 It is a workspace of its own, with its own `Cargo.lock` and `target`, because
-embassy-time's `std` driver must not reach the tests of the main workspace. So
-`mise run verify` neither builds, lints nor audits it, and `mise run fmt` does
-not format its Rust.
+embassy-time's `std` driver must not reach the tests of the main workspace. The
+task `lint` checks it with Clippy, so `mise run verify` does too, but `verify`
+neither builds it for the board, documents nor audits it, and `mise run fmt`
+does not format its Rust.
 
 ## Try
 
