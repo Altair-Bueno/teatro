@@ -193,10 +193,12 @@ pub(crate) fn need_of<S: Silo>(frame: &Frame<BufferOf<S>, PeerOf<S>>) -> Need {
         Kind::Call(_) => crate::reminders::is_due(header.message),
         Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => false,
     };
-    if expendable {
-        Need::Expendable
-    } else {
-        Need::Needed
+    match header.kind {
+        _ if expendable => Need::Expendable,
+        Kind::Outcome | Kind::NoOutcome(_) => Need::Outcome,
+        Kind::Send | Kind::Call(_) | Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => {
+            Need::Needed
+        }
     }
 }
 

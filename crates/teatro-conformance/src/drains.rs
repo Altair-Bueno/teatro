@@ -160,12 +160,17 @@ pub(crate) mod cuts;
 pub(crate) mod handover;
 pub(crate) mod ingress;
 pub(crate) mod last_host;
+pub(crate) mod last_silo;
 pub(crate) mod one_silo;
 pub(crate) mod outcomes;
 pub(crate) mod releasing;
 pub(crate) mod retiring;
 pub(crate) mod windows;
 
+pub use last_silo::last_silos_give_up_outcomes_past_their_window;
+pub use last_silo::last_silos_hand_outcomes_to_their_grains;
+pub use last_silo::last_silos_that_drain_at_once_hand_over_outcomes;
+pub use last_silo::silos_joining_as_the_last_one_drains_take_its_outcomes;
 pub use outcomes::drains_after_one_cut_short_hand_over_its_outcomes;
 pub use outcomes::drains_end_although_outcomes_go_on_calling;
 pub use outcomes::drains_hand_outcomes_to_grains_gone_idle;

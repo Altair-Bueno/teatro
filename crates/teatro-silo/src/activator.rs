@@ -19,6 +19,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::config::Locating;
+use crate::delivery::Need;
 use crate::host::Activate;
 use crate::host::Allows;
 use crate::host::Asker;
@@ -261,8 +262,8 @@ struct Asking<I: GrainInterface, S: Silo, Q: 'static> {
     reply: Resolver<I, S, Q>,
     /// The silo its message came from, as in [`Resolve`].
     from: Option<PeerOf<S>>,
-    /// Whether giving its message up is no loss, as in [`Resolve`].
-    expendable: bool,
+    /// What its message is to the grain, as in [`Resolve`].
+    need: Need,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> Asking<I, S, Q> {
@@ -273,6 +274,11 @@ impl<I: GrainInterface, S: Silo, Q: 'static> Asking<I, S, Q> {
     /// Whether the sender still waits for the answer.
     fn waits(&self) -> bool {
         ChannelsOf::<S>::room(&self.reply).is_some()
+    }
+
+    /// Whether it still waits, for the outcome of a call.
+    fn wants_waking(&self) -> bool {
+        self.need == Need::Outcome && self.waits()
     }
 }
 
@@ -296,7 +302,8 @@ enum Stage {
     /// One began, for an activator of stateless grains: those of peers go to
     /// other silos.
     Leaving,
-    /// One began, for an activator of virtual grains: it starts none.
+    /// One began, for an activator of virtual grains: it starts none, but for
+    /// the outcomes of calls when the grain can live nowhere else.
     Draining,
     /// The window of a drain passed while no other one waited here, and none
     /// began since: senders to grains still retiring are dropped, until the
@@ -328,6 +335,12 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// The highest number the activator ever asked to claim a grain under.
     claimed: Option<ClaimNumber>,
     stage: Stage,
+    /// The number of the last question asked before the silo drained: a claim
+    /// with a higher one is for the outcome of a call.
+    drained_at: u64,
+    /// Whether a drain of a silo with a network is about to end the lease, so
+    /// that no outcome activates a grain any more.
+    closed: bool,
     /// The drains that wait and when their windows pass, held until every
     /// activation ended and its claim's release reached the directory, and
     /// no sender waits for the directory to say where a grain lives.
@@ -432,6 +445,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             questions: 0,
             claimed: None,
             stage: Stage::Serving,
+            drained_at: 0,
+            closed: false,
             drains: Vec::new(),
             handing: Vec::new(),
             asking: Vec::new(),
@@ -516,8 +531,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Handing<S>, I,
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Drain<S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, _: &'static S, drain: Drain<S>) -> Plan<I, S, Q> {
-        self.drain(drain);
+    fn decide(&mut self, silo: &'static S, drain: Drain<S>) -> Plan<I, S, Q> {
+        self.drain(silo, drain);
         Plan::Done
     }
 }

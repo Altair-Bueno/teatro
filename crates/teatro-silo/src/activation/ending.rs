@@ -93,14 +93,17 @@ where
     /// whether that came first: see
     /// [`Running::drain`](crate::Running::drain). What was lost
     /// meanwhile, the activator [tells](Ask::Look) as the drain is
-    /// about to return.
-    pub(super) async fn drain(silo: &'static S, until: Option<Duration>) -> Drained {
+    /// about to return. After the `last` time, no outcome activates a grain any
+    /// more.
+    pub(super) async fn drain(silo: &'static S, until: Option<Duration>, last: bool) -> Drained {
         let (done, finished) = ChannelsOf::<S>::channel(Capacity::ONE);
-        if !Self::tell(silo, Drain::<S> { done, until }).await {
+        if !Self::tell(silo, Drain::<S> { done, until, last }).await {
             return Drained::default();
         }
         let finished = crate::host::finished::<S>(finished);
-        let Some(until) = until else {
+        // The activator waits for nothing once the last one is late.
+        let late = |until: &Duration| last && *until <= silo.binding().now();
+        let Some(until) = until.filter(|until| !late(until)) else {
             finished.await;
             return Drained::default();
         };

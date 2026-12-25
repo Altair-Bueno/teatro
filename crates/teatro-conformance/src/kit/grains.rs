@@ -88,7 +88,7 @@ use crate::Unlisten;
 pub struct Counter {
     pub(crate) count: u32,
     activations: u32,
-    report: Option<Result<u32, CallError>>,
+    pub(crate) report: Option<Result<u32, CallError>>,
 }
 
 impl Grain for Counter {

@@ -39,6 +39,7 @@ use super::Activator;
 use super::Decide as _;
 use super::Drain;
 use super::Mode;
+use super::Overdue;
 use super::Parked;
 use super::Plan;
 use super::Question;
@@ -191,6 +192,8 @@ enum Event {
     },
     /// A message arrives that the other silo sent on, or handed back.
     Arrives,
+    /// The outcome of a call asks for the grain while the silo drains.
+    Outcome,
     /// The last question went unanswered for the response timeout.
     TimesOut,
     /// The directory serves a request.
@@ -215,6 +218,13 @@ enum Event {
     /// The claims of the fenced silo lapse in the directory.
     Lapse,
     Drain,
+    /// The last round of the drain, before the lease ends.
+    LastRound,
+    /// The window of the drains passes.
+    Passes,
+    /// The silo leaves the directory, once that round is over, unless an
+    /// activation outlasted a window.
+    Leaves,
     /// The spawner takes the next activation no more.
     Refuses,
     /// These happen to the silo's lease while the activator next asks the
@@ -242,6 +252,8 @@ const MEANWHILE: [&[Lease]; 3] = [
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Budget {
     asks: u8,
+    outcomes: u8,
+    windows: u8,
     arrivals: u8,
     draws: u8,
     timeouts: u8,
@@ -277,6 +289,24 @@ struct Sender {
     fenced: bool,
     /// Whether the other silo sent its message on.
     sent_on: bool,
+    /// What its message is to the grain.
+    need: Need,
+}
+
+/// Whether the window of the drains passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    Ahead,
+    Passed,
+}
+
+/// How far a silo that drains is with leaving the directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    Not,
+    /// It drains for the last time.
+    LastRound,
+    Left,
 }
 
 struct World {
@@ -294,10 +324,19 @@ struct World {
     senders: Vec<Sender>,
     /// Where each activation that ended hears of the messages to send on.
     offers: Vec<<Wires as Channels>::Receiver<Parked<ModelApi, Node, u32>>>,
-    /// Where each drain hears that it may end, in the order they began in.
-    drains: Vec<Finished<Node>>,
-    /// How often a drain could end while an activation still ran.
+    /// Where each drain hears that it may end, in the order they began in, and
+    /// the last activation it asked to retire.
+    drains: Vec<(Finished<Node>, u64)>,
+    /// How often a drain could end while an activation it asked to retire
+    /// still ran.
     early: usize,
+    /// How far the end of the lease got.
+    leaving: Leaving,
+    window: Window,
+    /// The oldest activation that still ran as the window of a drain passed.
+    outlasted: Option<u64>,
+    /// Outcomes that got the mailbox of an activation.
+    heard: usize,
     /// Messages taken in for the grain while it retired, and those of them
     /// handed to the activation that ended or given up.
     taken_in: usize,
@@ -324,6 +363,8 @@ struct World {
     refusing: bool,
     /// What happens to the lease while the activator next asks the spawner.
     meanwhile: &'static [Lease],
+    /// How often each event may happen, and how often it still may.
+    given: Budget,
     left: Budget,
 }
 
@@ -358,6 +399,10 @@ impl World {
             offers: Vec::new(),
             drains: Vec::new(),
             early: 0,
+            leaving: Leaving::Not,
+            window: Window::Ahead,
+            outlasted: None,
+            heard: 0,
             taken_in: 0,
             accounted: 0,
             dropped: 0,
@@ -371,6 +416,7 @@ impl World {
             lapsed: false,
             refusing: false,
             meanwhile: &[],
+            given: left,
             left,
         }
     }
@@ -380,7 +426,14 @@ impl World {
         match plan {
             Plan::Done => {}
             Plan::Claim(_, claim) => {
-                self.late += usize::from(self.activator.stage.draining());
+                let wakes = self.leaving == Leaving::Not
+                    && self.window == Window::Ahead
+                    && !self.fenced
+                    && self
+                        .senders
+                        .iter()
+                        .any(|sender| sender.need == Need::Outcome);
+                self.late += usize::from(self.activator.stage.draining() && !wakes);
                 self.requests.push(Request::Claim(claim));
             }
             Plan::Locate(_, question) => self.requests.push(Request::Lookup(question)),
@@ -467,7 +520,7 @@ impl World {
         match request {
             Request::Claim(claim) => {
                 let settlement = match &mut self.holder {
-                    _ if self.lapsed => Settlement::Failed,
+                    _ if self.lapsed || self.leaving == Leaving::Left => Settlement::Failed,
                     Some((THIS, number)) => {
                         *number = claim.max(*number);
                         Settlement::Claimed
@@ -537,12 +590,22 @@ impl World {
     /// to live unless `fresh`. The message came `from` the other silo, or
     /// from this one.
     fn ask(&mut self, crosses: bool, fresh: bool, from: Option<u8>) {
+        self.resolve((crosses, fresh), from, Need::Needed);
+    }
+
+    /// The outcome of a call asks for the grain, as one that asks again does.
+    fn ask_for_outcome(&mut self) {
+        self.resolve((false, true), None, Need::Outcome);
+    }
+
+    fn resolve(&mut self, (crosses, fresh): (bool, bool), from: Option<u8>, need: Need) {
         let (reply, answer) = Wires::channel(Capacity::ONE);
         self.senders.push(Sender {
             answer,
             draining: self.activator.stage.draining(),
             fenced: self.fenced,
             sent_on: from.is_some(),
+            need,
         });
         let resolve = Resolve {
             key: GRAIN,
@@ -551,9 +614,21 @@ impl World {
             crosses,
             foreign: None,
             from,
-            need: Need::Needed,
+            need,
         };
         let plan = self.activator.decide(self.silo, resolve);
+        self.act(plan);
+    }
+
+    /// Have the activator drain, for the `last` time before the lease ends or
+    /// not.
+    fn drain(&mut self, last: bool) {
+        let (done, finished) = Wires::channel(Capacity::ONE);
+        self.drains.push((finished, self.activator.generations));
+        let until = None;
+        let plan = self
+            .activator
+            .decide(self.silo, Drain { done, until, last });
         self.act(plan);
     }
 
@@ -618,12 +693,33 @@ impl World {
             Event::Lapse => self.lease(Lease::Lapse),
             Event::Drain => {
                 self.left.drains -= 1;
-                let (done, finished) = Wires::channel(Capacity::ONE);
-                self.drains.push(finished);
-                let plan = self
-                    .activator
-                    .decide(self.silo, Drain { done, until: None });
+                self.window = Window::Ahead;
+                self.drain(false);
+            }
+            Event::Outcome => {
+                self.left.outcomes -= 1;
+                self.ask_for_outcome();
+            }
+            Event::LastRound => {
+                self.leaving = Leaving::LastRound;
+                self.drain(true);
+            }
+            Event::Passes => {
+                self.left.windows -= 1;
+                self.window = Window::Passed;
+                self.outlasted = self.outlasted.or(self.activator.oldest());
+                self.drains.clear();
+                for activation in &mut self.running {
+                    activation.drains.clear();
+                }
+                let (done, _finished) = Wires::channel(Capacity::ONE);
+                let overdue = Overdue { done, until: NOW };
+                let plan = self.activator.decide(self.silo, overdue);
                 self.act(plan);
+            }
+            Event::Leaves => {
+                self.leaving = Leaving::Left;
+                self.holder = self.holder.filter(|(silo, _)| *silo != THIS);
             }
             Event::Refuses => {
                 self.left.refusals -= 1;
@@ -647,9 +743,13 @@ impl World {
                 activation.drains.push((self.drains.len(), done));
             }
         }
+        self.activator.turned_away.clear();
         let cx = &mut Context::from_waker(Waker::noop());
-        let ended = |drain| matches!(Wires::poll_recv(drain, cx), Poll::Ready(None));
-        let early = self.drains.iter_mut().any(ended) && !self.running.is_empty();
+        let oldest = self.running.iter().map(|it| it.generation).min();
+        let early = self.drains.iter_mut().any(|(drain, asked)| {
+            oldest.is_some_and(|oldest| oldest <= *asked)
+                && matches!(Wires::poll_recv(drain, cx), Poll::Ready(None))
+        });
         self.early += usize::from(early);
         self.senders.retain_mut(|sender| {
             let answer = match Wires::poll_recv(&mut sender.answer, cx) {
@@ -657,6 +757,7 @@ impl World {
                 Poll::Ready(answer) => answer,
             };
             match answer {
+                Some(Resolved::OnSilo(..)) if sender.need == Need::Outcome => self.heard += 1,
                 Some(Resolved::OnSilo(parking, _)) if sender.draining => {
                     let message = Envelope::new(GRAIN, 0, Sink::ignore(), None);
                     let sent = Wires::try_send(&parking, message);
@@ -673,7 +774,9 @@ impl World {
                     self.returned += usize::from(claims && drawn);
                 }
                 Some(_) => {}
-                None => self.dropped += usize::from(sender.draining),
+                None => {
+                    self.dropped += usize::from(sender.draining && self.window == Window::Ahead);
+                }
             }
             false
         });
@@ -707,6 +810,22 @@ impl World {
         }
         if left.arrivals > 0 {
             events.push(Event::Arrives);
+        }
+        if left.outcomes > 0 && self.activator.stage.draining() {
+            events.push(Event::Outcome);
+        }
+        if self.given.outcomes > 0
+            && self.activator.stage.draining()
+            && self.leaving == Leaving::Not
+        {
+            events.push(Event::LastRound);
+        }
+        if left.windows > 0 && self.activator.stage.draining() {
+            events.push(Event::Passes);
+        }
+        let over = self.activator.oldest().is_none();
+        if self.leaving == Leaving::LastRound && over && self.outlasted.is_none() {
+            events.push(Event::Leaves);
         }
         for request in self.requests.iter().copied() {
             events.push(Event::Serves(request));
@@ -861,6 +980,23 @@ impl World {
         if self.holder.is_some_and(|(silo, _)| silo == THIS) {
             return Some("a claim stands in the end");
         }
+        if self.activator.stage.draining()
+            && self.leaving == Leaving::Not
+            && self.window == Window::Ahead
+            && !self.fenced
+            && self.holder.is_none()
+        {
+            let heard = self.heard;
+            self.ask_for_outcome();
+            self.listen();
+            self.run_down();
+            if self.heard == heard {
+                return Some("the outcome of a call reaches no grain");
+            }
+            if self.holder.is_some() {
+                return Some("the claim for the outcome of a call stands in the end");
+            }
+        }
         if !self.senders.is_empty() {
             return Some("a sender waits for nothing");
         }
@@ -897,6 +1033,21 @@ impl World {
             Some(Slot::Elsewhere { .. }) => (3, 0, false, false),
             None => (0, 0, false, false),
         }
+    }
+
+    /// How many outcomes of calls wait in the slot, and how many at all.
+    fn outcomes(&self) -> (usize, usize) {
+        let parked: &[_] = match self.activator.slots.get(&GRAIN) {
+            Some(Slot::Pending { parked, .. }) => parked,
+            Some(Slot::Active(active)) => &active.waiting,
+            Some(Slot::Elsewhere { .. }) | None => &[],
+        };
+        let outcome = |need: Need| usize::from(need == Need::Outcome);
+        let waiting = self.senders.iter().map(|sender| outcome(sender.need));
+        (
+            parked.iter().map(|it| outcome(it.need)).sum(),
+            waiting.sum(),
+        )
     }
 
     /// Everything the rest of an order depends on. Of the numbers of
@@ -984,7 +1135,13 @@ impl World {
                 self.lapsed,
                 self.refusing,
                 self.activator.lapse.is_some(),
+                self.window == Window::Passed,
+                self.outlasted.is_some(),
+                self.leaving == Leaving::LastRound,
+                self.leaving == Leaving::Left,
             ],
+            drained_at: asked.partition_point(|lower| *lower <= self.activator.drained_at),
+            outcomes: self.outcomes(),
             unreleased: self.claim() <= self.unreleased,
             meanwhile: self.meanwhile.len(),
             owed: (
@@ -1025,7 +1182,11 @@ struct State {
     running: Vec<Ran>,
     ended: Vec<usize>,
     holder: Option<(u8, usize)>,
-    flags: [bool; 6],
+    flags: [bool; 10],
+    /// How many of the numbers were asked before the drain began.
+    drained_at: usize,
+    /// How many outcomes wait in the slot, and how many wait at all.
+    outcomes: (usize, usize),
     unreleased: bool,
     /// How much happens to the lease while the activator next asks the
     /// spawner, which tells the lists in [`MEANWHILE`] apart.
@@ -1153,6 +1314,13 @@ impl Explorer {
 #[case::sent_on(Budget { asks: 2, arrivals: 2, draws: 2, timeouts: 1, claims: 1, ..Budget::default() })]
 #[case::sent_on_unanswered(Budget { asks: 1, arrivals: 2, draws: 1, losses: 1, closes: 1, claims: 1, ..Budget::default() })]
 #[case::sent_on_and_fenced(Budget { asks: 2, arrivals: 1, draws: 1, fences: 1, claims: 1, ..Budget::default() })]
+#[case::waking(Budget { outcomes: 3, drains: 1, claims: 1, ..Budget::default() })]
+#[case::waking_beside_messages(Budget { asks: 2, outcomes: 2, drains: 1, ..Budget::default() })]
+#[case::waking_unanswered(Budget { outcomes: 2, timeouts: 1, losses: 1, drains: 1, claims: 1, ..Budget::default() })]
+#[case::waking_as_releases_are_dropped(Budget { asks: 1, outcomes: 2, drops: 1, drains: 1, ..Budget::default() })]
+#[case::waking_and_fenced(Budget { outcomes: 3, fences: 1, drains: 1, claims: 1, ..Budget::default() })]
+#[case::waking_past_the_window(Budget { asks: 1, outcomes: 2, windows: 1, drains: 1, claims: 1, ..Budget::default() })]
+#[case::waking_in_two_drains(Budget { asks: 1, outcomes: 2, windows: 1, drains: 2, ..Budget::default() })]
 #[case::sent_on_and_draining(Budget { asks: 1, arrivals: 2, draws: 1, drains: 1, claims: 1, ..Budget::default() })]
 fn every_order_keeps_one_claim_for_one_activation(
     #[case] budget: Budget,

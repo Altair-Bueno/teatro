@@ -120,7 +120,7 @@
 //!
 //! | Kind | What a drain does |
 //! |---|---|
-//! | Virtual | Each activation handles what was queued, saves its deferred turns and ends, and no new one starts, but for the [outcomes of calls](#outcomes-of-calls) without a cluster. In a cluster, its messages go on to the grain's next silo, so callers see a pause, not an error. |
+//! | Virtual | Each activation handles what was queued, saves its deferred turns and ends, and no new one starts, but for the [outcomes of calls](#outcomes-of-calls) when no other silo hosts the grain. In a cluster, its messages go on to the grain's next silo, so callers see a pause, not an error. |
 //! | With [reminders](crate::reminder) | Where their store outlives the silo, the [silo's clock](crate::clock#drain) hands them to the silos that host them next. Otherwise they are [lost and counted](#unwoken-grains). |
 //! | Stateless | Keep running. From the start of the drain on, requests of peers go to another silo that hosts the grain, and run here when the directory names none in time. The drain waits for the turns of one-way messages. |
 //! | Pinned and pools | Keep running. The drain waits for what they had queued when it got to them, not for what comes later. |
@@ -144,16 +144,17 @@
 //! in a store that outlives it.
 //!
 //! You may drain again, which waits anew. Dropping a drain's future undoes
-//! nothing. Of several drains at once, the window of one ends only its wait. On
-//! a silo without a network it may also cut the others short: once it passed
-//! while activations still ran, [outcomes](#outcomes-of-calls) start no grain
-//! until the silo drains again.
+//! nothing. Of several drains at once, the window of one ends only its wait.
+//! Yet it may cut the others short, as [outcomes](#outcomes-of-calls) may start
+//! no grain from then on.
 //!
 //! ## Outcomes of calls
 //!
-//! On a silo without a network, the outcome of a
-//! [`CallInto`](teatro::messaging::CallInto) starts its grain again when the
-//! grain retired for the drain or was not active. The drain has it retire once
+//! In a cluster, the outcome of a
+//! [`CallInto`](teatro::messaging::CallInto) goes to the grain's next silo.
+//! Where no other silo hosts the grain, as on the last one of a cluster or
+//! without a network, it starts the grain here again when the grain retired
+//! for the drain or was not active. The drain has it retire once
 //! more, and waits for the calls it made and for their outcomes, until an
 //! outcome starts no grain. That ends with the window, or without one a
 //! [`response_timeout`](crate::silo::SiloConfig::response_timeout) after the
@@ -161,17 +162,15 @@
 //! grain is still in a turn or waits for an outcome, the drain is
 //! [cut short](#cut-short). Once a drain gave up waiting for activations, and
 //! until the silo drains again, outcomes start nothing: [`Silo::undelivered`]
-//! hears of them. So it does of outcomes that a grain had queued when its store
-//! refused a turn.
+//! hears of them. In a cluster, they start nothing for good once a drain is
+//! about to end the lease, as the silo then holds no grain. The silo also hears
+//! of outcomes that a grain had queued when its store refused a turn.
 //!
 //! A woken grain cannot reach a virtual grain of the silo that is not active,
 //! nor start or stop a reminder. The turn that tries hears so at once: a send
 //! or a `call_into` returns [`Undelivered`](teatro::messaging::Undelivered),
 //! and no outcome follows. A send through a [persistent channel](crate::channel)
 //! is [kept](#kept-messages) instead, and runs once the silo starts again.
-//!
-//! In a cluster, outcomes go to the grain's next silo. Where no other silo
-//! hosts the grain, they are given up, and the drain is cut short.
 //!
 //! ## Messages a drain refuses
 //!

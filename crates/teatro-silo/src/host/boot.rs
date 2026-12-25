@@ -85,9 +85,10 @@ pub(super) type RetireHook<S> =
     Box<dyn Fn(&'static S, Option<Duration>) -> Pin<Box<dyn Future<Output = Drained>>>>;
 
 /// Retires the activations of one interface, as often as a drain asks, as a
-/// [`RetireHook`] waits.
+/// [`RetireHook`] waits, and says whether that is the last time before the
+/// lease ends.
 pub(super) type Retire<S> =
-    fn(&'static S, Option<Duration>) -> Pin<Box<dyn Future<Output = Drained>>>;
+    fn(&'static S, Option<Duration>, bool) -> Pin<Box<dyn Future<Output = Drained>>>;
 
 /// What a silo's ingress takes from peers no more, for the pinned, pooled
 /// and stateless grains of the silo, once a drain says so.

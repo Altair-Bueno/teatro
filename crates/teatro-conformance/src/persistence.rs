@@ -130,16 +130,25 @@ pub async fn conflicting_saves_discard_the_turn<B: Binding + SpawnLocal>(binding
 
 /// The count the store holds for counter `key`.
 pub(crate) async fn stored<B: Binding>(client: Client<Kit<B>>, key: u32) -> Option<u32> {
+    saved(client, key).await.map(|counter| counter.count)
+}
+
+/// What counter `key` last heard of a call, as the store holds it.
+pub(crate) async fn report_of<B: Binding>(
+    client: Client<Kit<B>>,
+    key: u32,
+) -> Option<Result<u32, CallError>> {
+    saved(client, key).await?.report
+}
+
+/// The counter `key` as the store holds it.
+async fn saved<B: Binding>(client: Client<Kit<B>>, key: u32) -> Option<Counter> {
     let store = GrainId::<StoreApi<Counter>>::new(GrainId::new(key));
     let Ok(awaiting) = client.request_local(&store, Load::new()).await else {
         return None;
     };
-    awaiting
-        .reply()
-        .await
-        .ok()
-        .flatten()
-        .map(|(counter, _)| counter.count)
+    let loaded = awaiting.reply().await.ok().flatten();
+    loaded.map(|(counter, _)| counter)
 }
 
 /// A silo whose counters defer up to `turns` turns for up to `within`.

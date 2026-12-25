@@ -313,17 +313,12 @@ pub async fn messages_between_draining_silos_run_once_whatever_the_directory_nam
 }
 
 /// While no other silo hosts the grain, such a message is given up once its
-/// time ran out, for the drain, and told of once.
+/// time ran out, for the drain, and told of once, unless it is the outcome of
+/// a call.
 pub async fn messages_between_the_last_silos_are_given_up_for_the_drain<H: Harness>(
     binding: H::Binding,
 ) {
-    for sent in [
-        Sent::Post,
-        Sent::Hurry,
-        Sent::Call,
-        Sent::PeerCall,
-        Sent::Outcome,
-    ] {
+    for sent in [Sent::Post, Sent::Hurry, Sent::Call, Sent::PeerCall] {
         let parting = Parting::new::<H>(binding.clone(), false).await;
         let config = DrainConfig::default();
         let locate = in_turn(sent.passed_back(), Located::Nowhere);
@@ -336,6 +331,21 @@ pub async fn messages_between_the_last_silos_are_given_up_for_the_drain<H: Harne
     }
 }
 
+/// The outcome of a call runs once on one of the two then, which claims the
+/// grain for it although it drains, and both drains end clean.
+pub async fn outcomes_between_the_last_silos_run_on_one_of_them<H: Harness>(binding: H::Binding) {
+    let sent = Sent::Outcome;
+    let parting = Parting::new::<H>(binding, false).await;
+    let locate = in_turn(sent.passed_back(), Located::Nowhere);
+    let mut passed = parting.passes(sent, locate, DrainConfig::default()).await;
+    let ran = matches!(passed.end, End::Ran((ONE | TWO, ASTRAY, ran)) if ran == sent.ran());
+    assert!(ran, "{:?}", passed.end);
+    for (drained, _) in &passed.drained {
+        assert_eq!(*drained, Drained::default());
+    }
+    assert!(passed.yard.stays_quiet().await, "it ran twice");
+}
+
 /// The drains of these silos wait for such a message no longer than their
 /// window, and one of them says that it was cut short.
 ///
@@ -343,7 +353,7 @@ pub async fn messages_between_the_last_silos_are_given_up_for_the_drain<H: Harne
 /// `drains_wait_for_calls_sent_on_until_a_silo_took_them` to find.
 pub async fn drains_passing_a_message_back_end_with_their_window<H: Harness>(binding: H::Binding) {
     const WINDOW: Duration = Duration::from_millis(100);
-    for sent in [Sent::Post, Sent::Outcome, Sent::Call, Sent::PeerCall] {
+    for sent in [Sent::Post, Sent::Call, Sent::PeerCall] {
         let parting = Parting::new::<H>(binding.clone(), false).await;
         let config = DrainConfig::builder().window(Some(WINDOW)).build();
         let locate = in_turn(sent.passed_back(), Located::Nowhere);

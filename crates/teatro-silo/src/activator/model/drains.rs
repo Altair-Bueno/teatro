@@ -634,7 +634,11 @@ impl Overlap {
                 let drain = &mut self.drains[at];
                 drain.phase = Phase::Waiting(finished);
                 let until = drain.window;
-                self.mail.push_back(Mail::Drain(Drain { done, until }));
+                self.mail.push_back(Mail::Drain(Drain {
+                    done,
+                    until,
+                    last: false,
+                }));
             }
             Event::Passes(at) => {
                 self.passed = true;

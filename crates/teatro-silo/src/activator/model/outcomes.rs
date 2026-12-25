@@ -17,7 +17,6 @@ use core::pin::pin;
 
 use hashbrown::HashSet;
 
-use super::super::Overdue;
 use super::*;
 use crate::backlog::Backlog;
 use crate::backlog::Glance;
@@ -75,6 +74,8 @@ enum Event {
 enum Mail {
     Drain(Drain<Node>),
     Overdue(Overdue<Node>),
+    /// The directory answers.
+    Settled(Question, Settlement<u8>),
     Resolve(usize),
     Retired(u64),
 }
@@ -83,6 +84,9 @@ enum Phase {
     Idle,
     /// The activators have the activations retire.
     Retires(Finished<Node>),
+    /// They do so for the last time, no activation having been woken since the
+    /// round before.
+    Closes(Finished<Node>),
     /// They gave up waiting for the activations.
     Overdue(Finished<Node>),
     /// The calls that pinned grains still ran end.
@@ -96,6 +100,23 @@ enum Phase {
     Looks,
     LooksAgain,
     Over,
+}
+
+impl Phase {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Retires(_) => "retires",
+            Self::Closes(_) => "closes",
+            Self::Overdue(_) => "overdue",
+            Self::Waits(_) => "waits",
+            Self::Carries(_) => "carries",
+            Self::Asks => "asks",
+            Self::Looks => "looks",
+            Self::LooksAgain => "looks again",
+            Self::Over => "over",
+        }
+    }
 }
 
 /// The time of a drain.
@@ -125,6 +146,8 @@ struct Draining {
     /// How many outcomes had been lost as it began.
     lost: usize,
     rounds: usize,
+    /// Whether it told the activators that the lease ends.
+    closes: bool,
     cut_short: bool,
 }
 
@@ -142,6 +165,16 @@ struct World {
     more: usize,
     idles: usize,
     woken: usize,
+    /// The claim of the grain that stands in the directory, if the silo has
+    /// one.
+    claim: Option<ClaimNumber>,
+    /// Whether the activators heard that the lease is about to end, and whether
+    /// it ended.
+    closed: bool,
+    left: bool,
+    /// Whether an activation ran on past the window of a drain, so that the
+    /// silo keeps its lease.
+    outlasted: bool,
     drains: Vec<Draining>,
     wrong: Option<&'static str>,
 }
@@ -149,6 +182,11 @@ struct World {
 fn over(finished: &mut Finished<Node>) -> bool {
     let cx = &mut Context::from_waker(Waker::noop());
     matches!(Wires::poll_recv(finished, cx), Poll::Ready(None))
+}
+
+/// As [`over`], where only a look is possible.
+fn is_over(finished: &Finished<Node>) -> bool {
+    finished.is_empty() && finished.is_closed()
 }
 
 impl World {
@@ -182,6 +220,7 @@ impl World {
             seen: 0,
             lost: 0,
             rounds: 0,
+            closes: false,
             cut_short: false,
         });
         let mut world = Self {
@@ -196,10 +235,17 @@ impl World {
             more,
             idles,
             woken: 0,
+            claim: None,
+            closed: silo.network().is_none(),
+            left: false,
+            outlasted: false,
             drains: drains.collect(),
             wrong: None,
         };
         let _caller = world.resolve(Need::Needed);
+        while !world.mail.is_empty() {
+            world.turn();
+        }
         world.woken = 0;
         world
     }
@@ -216,7 +262,15 @@ impl World {
             from: None,
             need,
         };
-        match self.activator.decide(self.silo, resolve) {
+        let plan = self.activator.decide(self.silo, resolve);
+        self.act(plan);
+        answer
+    }
+
+    /// Do what a turn of the activator does with its plan. The directory, if
+    /// there is one, serves its requests in the order they are made.
+    fn act(&mut self, plan: Plan<ModelApi, Node, u32>) {
+        match plan {
             Plan::Start(seed, active, replies) => {
                 let Seed { inbox, lineage, .. } = seed;
                 self.lives.push(Life {
@@ -232,17 +286,44 @@ impl World {
                     .started(self.silo, GRAIN, active, &replies, None);
             }
             Plan::Done => {}
-            Plan::StartEach(..)
-            | Plan::Claim(..)
-            | Plan::Locate(..)
-            | Plan::Seek(..)
-            | Plan::Release(..)
-            | Plan::Hand(..) => self.wrong = Some("the activator asked a directory"),
+            _ if self.silo.network().is_none() => {
+                self.wrong = Some("the activator asked a directory");
+            }
+            Plan::Claim(_, claim) => {
+                let settlement = if self.left {
+                    Settlement::Failed
+                } else {
+                    self.claim = Some(claim);
+                    Settlement::Claimed
+                };
+                let question = Question::Claim(claim);
+                self.mail.push_back(Mail::Settled(question, settlement));
+            }
+            Plan::Locate(_, question) => self.locate(question),
+            Plan::Release(_, claim) => self.release(claim),
+            Plan::Hand(_, claim, question) => {
+                self.release(claim);
+                self.locate(question);
+            }
+            Plan::StartEach(..) | Plan::Seek(..) => unreachable!("the grain is not stateless"),
         }
-        answer
+    }
+
+    fn release(&mut self, upto: ClaimNumber) {
+        self.claim = self.claim.filter(|claim| *claim > upto);
+    }
+
+    /// Have the directory say that this silo, which drains, is the only one.
+    fn locate(&mut self, question: Question) {
+        let settlement = match self.claim {
+            Some(_) => Settlement::Placed,
+            None => Settlement::Draining,
+        };
+        self.mail.push_back(Mail::Settled(question, settlement));
     }
 
     fn hear(&mut self) {
+        self.activator.turned_away.clear();
         self.backlog.hear(&mut Context::from_waker(Waker::noop()));
     }
 
@@ -263,11 +344,25 @@ impl World {
             return;
         };
         let plan = match mail {
-            Mail::Drain(drain) => self.activator.decide(self.silo, drain),
-            Mail::Overdue(overdue) => self.activator.decide(self.silo, overdue),
+            Mail::Drain(drain) => {
+                self.outlasted |= drain.until.is_some() && self.activator.oldest().is_some();
+                self.activator.decide(self.silo, drain)
+            }
+            Mail::Overdue(overdue) => {
+                self.outlasted |= self.activator.oldest().is_some();
+                self.activator.decide(self.silo, overdue)
+            }
             Mail::Resolve(call) => {
                 self.calls[call] = Call::Told(self.resolve(Need::Outcome));
                 Plan::Done
+            }
+            Mail::Settled(question, settlement) => {
+                let settled = Settled {
+                    key: GRAIN,
+                    settlement,
+                    question,
+                };
+                self.activator.decide(self.silo, settled)
             }
             Mail::Retired(generation) => {
                 let (offer, _) = Wires::channel(Capacity::ONE);
@@ -279,9 +374,7 @@ impl World {
                 self.activator.decide(self.silo, retired)
             }
         };
-        if !matches!(plan, Plan::Done) {
-            self.wrong = Some("the activator had more to do");
-        }
+        self.act(plan);
         self.activator.settle_drain();
     }
 
@@ -300,16 +393,25 @@ impl World {
                     Call::Asks
                 }
             }
+            Some(Resolved::Draining) => {
+                self.mail.push_back(Mail::Resolve(call));
+                Call::Asks
+            }
             Some(_) | None => Call::Lost,
         };
     }
 
-    /// Have the activations retire, for a drain.
-    fn retire(&mut self, at: usize) {
+    /// Have the activations retire, for a drain, the activators hearing that
+    /// the lease ends if it `closes`.
+    fn retire(&mut self, at: usize, closes: bool) -> Finished<Node> {
         let (done, finished) = Wires::channel(Capacity::ONE);
+        let until = (closes && self.drains[at].time.passed()).then_some(NOW);
+        let last = closes;
         self.mail
-            .push_back(Mail::Drain(Drain { done, until: None }));
-        self.drains[at].phase = Phase::Retires(finished);
+            .push_back(Mail::Drain(Drain { done, until, last }));
+        self.closed |= closes;
+        self.drains[at].closes |= closes;
+        finished
     }
 
     /// The calls that `under_way` says are.
@@ -330,7 +432,9 @@ impl World {
         let drain = &mut self.drains[at];
         match &mut drain.phase {
             Phase::Idle | Phase::Over => false,
-            Phase::Retires(finished) => over(finished) || drain.time.passed(),
+            Phase::Retires(finished) | Phase::Closes(finished) => {
+                over(finished) || drain.time.passed()
+            }
             Phase::Overdue(finished) => over(finished),
             Phase::Waits(calls) => {
                 let runs = |call: &usize| matches!(self.calls[*call], Call::Runs);
@@ -349,16 +453,14 @@ impl World {
         let phase = core::mem::replace(&mut self.drains[at].phase, Phase::Over);
         self.drains[at].phase = match phase {
             Phase::Idle | Phase::Over => phase,
-            Phase::Retires(mut finished) => {
-                if over(&mut finished) {
-                    self.retired(at)
-                } else {
-                    self.drains[at].cut_short = true;
-                    let (done, finished) = Wires::channel(Capacity::ONE);
-                    let until = NOW;
-                    self.mail.push_back(Mail::Overdue(Overdue { done, until }));
-                    Phase::Overdue(finished)
-                }
+            Phase::Retires(finished) if is_over(&finished) => self.retired(at),
+            Phase::Closes(finished) if is_over(&finished) => self.closed(at),
+            Phase::Retires(_) | Phase::Closes(_) => {
+                self.drains[at].cut_short = true;
+                let (done, finished) = Wires::channel(Capacity::ONE);
+                let until = NOW;
+                self.mail.push_back(Mail::Overdue(Overdue { done, until }));
+                Phase::Overdue(finished)
             }
             Phase::Overdue(_) => self.retired(at),
             Phase::Waits(calls) => {
@@ -384,13 +486,22 @@ impl World {
                 });
                 self.drains[at].first = Some(woke.1);
                 self.drains[at].seen = self.woken;
-                if woke.0 {
-                    if self.drains[at].time.passed() {
-                        self.drains[at].time = Time::LastRound;
-                    }
-                    return self.retire(at);
+                let closed = self.silo.network().is_none() || self.drains[at].closes;
+                if closed && !woke.0 {
+                    self.leave();
+                    self.drains[at].phase = Phase::Looks;
+                    return;
                 }
-                Phase::Looks
+                let last = self.drains[at].time.passed();
+                if last {
+                    self.drains[at].time = Time::LastRound;
+                }
+                let finished = self.retire(at, !closed && (last || !woke.0));
+                if woke.0 {
+                    Phase::Retires(finished)
+                } else {
+                    Phase::Closes(finished)
+                }
             }
             Phase::Looks => {
                 let left = |call: &Call| matches!(call, Call::Runs | Call::Asks | Call::Told(_));
@@ -412,16 +523,43 @@ impl World {
     fn retired(&mut self, at: usize) -> Phase {
         if self.drains[at].time == Time::LastRound {
             self.drains[at].cut_short = true;
+            self.leave();
             return Phase::Looks;
         }
         Phase::Waits(self.those(|call| matches!(call, Call::Runs)))
+    }
+
+    /// The activators heard that no outcome wakes an activation any more, none
+    /// having done so before.
+    fn closed(&mut self, at: usize) -> Phase {
+        if self.drains[at].time == Time::LastRound {
+            let woke = self.woken > self.drains[at].seen;
+            self.drains[at].cut_short |= woke;
+            self.leave();
+            return Phase::Looks;
+        }
+        Phase::Asks
+    }
+
+    /// End the lease, unless an activation outlasted a drain.
+    fn leave(&mut self) {
+        if self.silo.network().is_none() || self.outlasted {
+            return;
+        }
+        if self.lives.iter().any(|life| life.held.is_some()) {
+            self.wrong = Some("the lease ends under an activation");
+        }
+        self.left = true;
+        self.claim = None;
     }
 
     /// Whether a drain that returns says the truth.
     fn check(&mut self, at: usize) {
         let heard = |call: &Call| matches!(call, Call::Heard);
         if self.drains[at].cut_short {
-            if !self.drains.iter().any(|drain| drain.time.passed()) {
+            let closed = |drain: &Draining| drain.closes;
+            let others = self.drains.iter().filter(|drain| closed(drain)).count() > 1;
+            if !others && !self.drains.iter().any(|drain| drain.time.passed()) {
                 self.wrong = Some("a drain was cut short although no time passed");
             }
         } else if self.those(heard).len() + self.drains[at].lost != self.calls.len() {
@@ -439,7 +577,7 @@ impl World {
                 self.drains[at].first = Some(first);
                 self.drains[at].seen = self.woken;
                 self.drains[at].lost = self.lost();
-                self.retire(at);
+                self.drains[at].phase = Phase::Retires(self.retire(at, false));
             }
             Event::Steps(at) => self.drain(at),
             Event::Lapses(at) => self.drains[at].time = Time::Passed,
@@ -497,8 +635,10 @@ impl World {
         for (at, call) in self.calls.iter().enumerate() {
             match call {
                 Call::Runs => events.push(Event::Answers(at)),
-                Call::Told(_) => events.push(Event::Delivers(at)),
-                Call::Asks | Call::Queued | Call::Heard | Call::Lost => {}
+                Call::Told(answer) if !answer.is_empty() || answer.is_closed() => {
+                    events.push(Event::Delivers(at));
+                }
+                Call::Told(_) | Call::Asks | Call::Queued | Call::Heard | Call::Lost => {}
             }
         }
         for at in 0..self.lives.len() {
@@ -540,6 +680,7 @@ impl World {
                 Phase::Idle => events.push(Event::Begins(at)),
                 Phase::Over => {}
                 Phase::Retires(_)
+                | Phase::Closes(_)
                 | Phase::Overdue(_)
                 | Phase::Waits(_)
                 | Phase::Carries(_)
@@ -561,7 +702,13 @@ impl World {
         if running > 1 {
             return Some("two activations of a grain run at once");
         }
+        if self.left && self.claim.is_some() {
+            return Some("the silo claimed a grain after its lease ended");
+        }
         if quiet {
+            if self.claim.is_some() {
+                return Some("a claim stands in the end");
+            }
             if !self.drains.iter().all(|it| matches!(it.phase, Phase::Over)) {
                 return Some("a drain does not end");
             }
@@ -573,67 +720,123 @@ impl World {
         self.wrong
     }
 
-    fn state(&mut self) -> String {
-        let calls: Vec<_> = self.calls.iter().map(core::mem::discriminant).collect();
-        let running: Vec<_> = (0..self.lives.len()).map(|at| self.runs(at)).collect();
-        let lives: Vec<_> = self
-            .lives
-            .iter()
-            .map(|life| {
-                let asked = life.held.as_ref().map(|(_, stop)| stop.len());
-                (asked, life.closed, life.inbox.len(), life.drains.len())
-            })
-            .collect();
-        let mail: Vec<_> = self
-            .mail
+    /// What the activator is still to hear, a call standing for its `place`.
+    fn mail_state(&self, place: impl Fn(&usize) -> Option<usize>) -> Vec<String> {
+        let activator = &self.activator;
+        let past = |generation: u64| activator.generations - generation;
+        let asked_in = |question: Question| {
+            let claims = matches!(question, Question::Claim(_));
+            let hands = matches!(question, Question::Handed(_));
+            (claims, hands, activator.questions - question.number())
+        };
+        self.mail
             .iter()
             .map(|mail| match mail {
-                Mail::Drain(drain) => format!("drain {}", drain.done.is_closed()),
+                Mail::Drain(drain) => {
+                    let flags = (drain.last, drain.until.is_some());
+                    format!("drain {} {flags:?}", drain.done.is_closed())
+                }
                 Mail::Overdue(_) => String::from("overdue"),
-                Mail::Resolve(call) => format!("resolve {call}"),
-                Mail::Retired(generation) => format!("retired {generation}"),
+                Mail::Settled(question, settlement) => {
+                    format!("{:?} {settlement:?}", asked_in(*question))
+                }
+                Mail::Resolve(call) => format!("resolve {:?}", place(call)),
+                Mail::Retired(generation) => format!("retired {}", past(*generation)),
             })
-            .collect();
-        let told: Vec<_> = self
-            .calls
+            .collect()
+    }
+
+    /// Everything the rest of an order depends on. What was heard or lost and
+    /// the activations that ended are left out, and numbers count back from the
+    /// last one.
+    fn state(&mut self) -> String {
+        let open = self.those(|call| !matches!(call, Call::Heard | Call::Lost));
+        let place = |call: &usize| open.binary_search(call).ok();
+        let calls: Vec<_> = open
             .iter()
-            .map(|call| match call {
-                Call::Told(answer) => Some((answer.len(), answer.is_closed())),
-                Call::Runs | Call::Asks | Call::Queued | Call::Heard | Call::Lost => None,
+            .map(|call| match &self.calls[*call] {
+                Call::Told(answer) => (2, answer.len(), answer.is_closed()),
+                Call::Runs => (0, 0, false),
+                Call::Asks => (1, 0, false),
+                Call::Queued | Call::Heard | Call::Lost => (3, 0, false),
             })
             .collect();
+        let activator = &self.activator;
+        let past = |generation: u64| activator.generations - generation;
+        let asked = |number: u64| activator.questions - number;
+        let asked_in = |question: Question| {
+            let claims = matches!(question, Question::Claim(_));
+            let hands = matches!(question, Question::Handed(_));
+            (claims, hands, asked(question.number()))
+        };
+        let lives: Vec<_> = self
+            .lives
+            .iter_mut()
+            .filter(|life| life.held.is_some() || !life.inbox.is_empty())
+            .map(|life| {
+                let stops = life.held.as_ref().map(|(_, stop)| stop.len());
+                let waits = life.after.as_mut().is_some_and(|after| !over(after));
+                let flags = (life.closed, waits);
+                let queued = (life.inbox.len(), life.drains.len());
+                (past(life.generation), stops, flags, queued)
+            })
+            .collect();
+        let mail = self.mail_state(place);
         let lost = self.lost();
         let woken = self.woken;
         let drains: Vec<_> = self
             .drains
             .iter()
             .map(|drain| {
+                let waits = |calls: &[usize]| calls.iter().filter_map(place).collect::<Vec<_>>();
                 let phase = match &drain.phase {
-                    Phase::Waits(calls) => format!("waits {calls:?}"),
-                    Phase::Carries(calls) => format!("carries {calls:?}"),
-                    Phase::Idle
-                    | Phase::Retires(_)
+                    Phase::Idle | Phase::Over => return String::from(drain.phase.name()),
+                    Phase::Waits(calls) | Phase::Carries(calls) => waits(calls),
+                    Phase::Retires(_)
+                    | Phase::Closes(_)
                     | Phase::Overdue(_)
                     | Phase::Asks
                     | Phase::Looks
-                    | Phase::LooksAgain
-                    | Phase::Over => format!("{:?}", core::mem::discriminant(&drain.phase)),
+                    | Phase::LooksAgain => Vec::new(),
                 };
-                let rounds = drain.rounds > 0;
-                let flags = (drain.time, drain.cut_short, rounds);
-                (phase, woken - drain.seen, lost - drain.lost, flags)
+                let flags = (drain.cut_short, drain.rounds > 0, drain.closes);
+                let since = (woken > drain.seen, lost > drain.lost);
+                format!(
+                    "{} {phase:?} {:?} {flags:?} {since:?}",
+                    drain.phase.name(),
+                    drain.time
+                )
             })
             .collect();
-        let activator = &self.activator;
-        let slot = activator.oldest();
         let waited: Vec<_> = activator
             .drains
             .iter()
-            .map(|drain| (drain.asked, drain.done.is_closed()))
+            .map(|drain| (past(drain.asked), drain.done.is_closed()))
             .collect();
+        let slot = activator.slots.get(&GRAIN).map(|slot| match slot {
+            Slot::Pending {
+                question,
+                parked,
+                claim,
+                ..
+            } => (Some(asked_in(*question)), parked.len(), *claim),
+            Slot::Active(active) => (None, active.waiting.len(), active.claim),
+            Slot::Elsewhere { .. } => (None, 0, None),
+        });
+        let slot = slot
+            .map(|(question, parked, claim)| (question, parked, claim.map(|claim| asked(claim.0))));
+        let claims = [self.claim, activator.claimed].map(|it| it.map(|claim| asked(claim.0)));
+        let oldest = activator.oldest().map(past);
+        let flags = (
+            self.closed,
+            self.left,
+            self.outlasted,
+            activator.closed,
+            activator.stage,
+        );
+        let budget = (self.more, self.idles);
         format!(
-            "{calls:?} {told:?} {running:?} {lives:?} {mail:?} {drains:?} {slot:?} {waited:?} {:?} {} {}",
-            activator.stage, self.more, self.idles
+            "{calls:?} {lives:?} {mail:?} {drains:?} {waited:?} {slot:?} {claims:?} {oldest:?} {flags:?} {budget:?}"
         )
     }
 }
@@ -641,32 +844,43 @@ impl World {
 /// Of each of the cases, every order of the events ends with every drain
 /// over, and with a report that holds.
 #[rstest]
-#[case::a_call_and_two_drains((1, 0, 1), &[Time::Unbounded, Time::Bounded])]
-#[case::two_calls((2, 0, 0), &[Time::Bounded])]
-#[case::two_calls_in_a_chain((1, 1, 1), &[Time::Unbounded])]
-#[case::two_calls_in_a_chain_and_two_drains((1, 1, 0), &[Time::Unbounded, Time::Unbounded])]
+#[case::a_call_and_two_drains(alone(), (1, 0, 1), &[Time::Unbounded, Time::Bounded])]
+#[case::two_calls(alone(), (2, 0, 0), &[Time::Bounded])]
+#[case::two_calls_in_a_chain(alone(), (1, 1, 1), &[Time::Unbounded])]
+#[case::two_calls_in_a_chain_and_two_drains(alone(), (1, 1, 0), &[Time::Unbounded, Time::Unbounded])]
+#[case::on_a_last_silo(node(), (2, 0, 0), &[Time::Bounded])]
+#[case::on_a_last_silo_in_a_chain(node(), (1, 1, 1), &[Time::Unbounded])]
+#[case::on_a_last_silo_with_two_drains(node(), (1, 0, 0), &[Time::Unbounded, Time::Bounded])]
 fn drains_hand_over_every_outcome_or_say_that_they_did_not(
+    #[case] silo: &'static Node,
     #[case] budget: (usize, usize, usize),
     #[case] times: &[Time],
 ) {
-    let silo = alone();
     let mut seen = HashSet::new();
-    let mut orders = VecDeque::from([Vec::new()]);
-    while let Some(order) = orders.pop_front() {
-        let mut world = World::new(silo, budget, times);
-        for event in &order {
-            world.step(*event);
-        }
+    let mut first = World::new(silo, budget, times);
+    seen.insert(first.state());
+    let mut orders = VecDeque::from([(Vec::new(), first)]);
+    while let Some((order, mut world)) = orders.pop_front() {
         let next = world.events();
         if let Some(wrong) = world.wrong(next.is_empty()) {
             panic!("{wrong} after{}", listed(&order));
         }
-        if seen.insert(world.state()) {
-            for event in next {
+        let mut world = Some(world);
+        for event in next {
+            let mut following = world.take().unwrap_or_else(|| {
+                let mut again = World::new(silo, budget, times);
+                for event in &order {
+                    again.step(*event);
+                }
+                again
+            });
+            following.step(event);
+            if following.wrong.is_some() || seen.insert(following.state()) {
                 let mut longer = order.clone();
                 longer.push(event);
-                orders.push_back(longer);
+                orders.push_back((longer, following));
             }
         }
     }
+    std::eprintln!("{} states", seen.len());
 }

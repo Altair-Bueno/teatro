@@ -46,13 +46,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             need,
         }: Resolve<I, S, Q>,
     ) -> Plan<I, S, Q> {
-        let reply = Asking {
-            reply,
-            from,
-            expendable: need == Need::Expendable,
-        };
+        let reply = Asking { reply, from, need };
         let draining = self.stage.draining();
-        if draining && !(need == Need::Outcome && self.wakes(silo)) {
+        let standalone = silo.network().is_none();
+        if draining && !(standalone && need == Need::Outcome && self.wakes()) {
             return self.redirect(silo, key, reply, (fresh, crosses));
         }
         if self.stage == Stage::Leaving && self.on_silo(silo, &key) {
@@ -116,20 +113,25 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 self.place(silo, key, (reply, sent_on), (None, None))
             }
         };
-        if draining
-            && matches!(plan, Plan::Start(..))
-            && let Some(waking) = &self.waking
-        {
-            let _read_before_the_next_turn = ChannelsOf::<S>::try_send(waking, Ask::Woke);
+        if draining && matches!(plan, Plan::Start(..)) {
+            self.woke();
         }
         plan
     }
 
+    /// Tell the activator's own loop that an outcome starts an activation while
+    /// the silo drains.
+    pub(super) fn woke(&self) {
+        if let Some(waking) = &self.waking {
+            let _read_before_the_next_turn = ChannelsOf::<S>::try_send(waking, Ask::Woke);
+        }
+    }
+
     /// Whether the outcome of a call starts an activation on this silo, which
-    /// drains: only where the grain can live nowhere else, and until a drain
-    /// gave up waiting for the activations.
-    fn wakes(&self, silo: &S) -> bool {
-        silo.network().is_none() && self.lapse.is_none() && self.stage == Stage::Draining
+    /// drains, where the grain can live nowhere else: until a drain gave up
+    /// waiting for the activations, or is about to end the lease.
+    pub(super) fn wakes(&self) -> bool {
+        self.lapse.is_none() && self.stage == Stage::Draining && !self.closed
     }
 
     /// On a silo that drains or did: answer `reply`, for a message that a peer
@@ -217,12 +219,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// `key`, with the mailbox kept for the messages of an activation still
     /// retiring when its message `crosses` to another silo, or park it with
     /// that activation, or with a question to the directory; or else ask
-    /// the directory where the grain lives, claiming nothing. Unless
+    /// the directory where the grain lives, claiming nothing. The outcome of a
+    /// call goes to an activation that another outcome started, as long as that
+    /// takes messages: it may be asked to retire only once this one arrived.
+    /// Unless
     /// `fresh`, the silo remembered to hold the grain is trusted. A
     /// standalone silo has nowhere to send it. While the silo is fenced, only
     /// the senders to a grain whose activation still runs here wait for the
-    /// claims to lapse: a draining silo claims nothing, and may stay fenced
-    /// for good.
+    /// claims to lapse: a draining silo claims nothing for the others, and may
+    /// stay fenced for good.
     fn redirect(
         &mut self,
         silo: &'static S,
@@ -238,6 +243,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let ttl = self.locating.ttl;
         let most = self.mailbox;
         let overdue = self.stage == Stage::Overdue;
+        let drained_at = self.drained_at;
         match self.slots.get_mut(&key) {
             Some(
                 Slot::Active(_)
@@ -249,9 +255,18 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 return Plan::Done;
             }
             Some(Slot::Active(_)) if overdue => {
-                if !reply.expendable {
+                if reply.need != Need::Expendable {
                     self.turned_away.push(reply);
                 }
+                return Plan::Done;
+            }
+            Some(Slot::Active(active))
+                if reply.need == Need::Outcome
+                    && active.claim.is_some_and(|claim| claim.0 > drained_at)
+                    && !active.fenced
+                    && ChannelsOf::<S>::room(&active.mailbox).is_some() =>
+            {
+                reply.answer(active.resolved());
                 return Plan::Done;
             }
             Some(Slot::Active(active)) if crosses => {

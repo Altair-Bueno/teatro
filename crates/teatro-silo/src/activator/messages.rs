@@ -67,7 +67,8 @@ pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface
     /// What the message is to its grain. Giving an
     /// [expendable](Need::Expendable) one up is no loss, so no drain hears of
     /// its sender when that is dropped. For the [outcome](Need::Outcome) of a
-    /// call, a silo without a network starts an activation while it drains too.
+    /// call, a silo starts an activation while it drains too, if the grain can
+    /// live nowhere else.
     pub(crate) need: Need,
 }
 
@@ -158,9 +159,11 @@ impl<S: Silo> fmt::Debug for Handing<S> {
 /// Retire every activation and start no more: each activation holds a
 /// clone of `done` until it ends. Every later [`Resolve`] goes to the silo
 /// holding the grain, without claiming the grain; on a standalone silo it
-/// is dropped unanswered, unless it is for the outcome of a call. The
-/// activation started for one is left to the next `Drain`, and the activator
-/// [tells](crate::host::Sight::woken) that there is one. Messages for an
+/// is dropped unanswered. That for the outcome of a call still activates its
+/// grain, on a standalone silo or when no other silo may host the grain, which
+/// this one then claims. The activation is left to the next `Drain`, and the
+/// activator [tells](crate::host::Sight::woken) that there is one, until the
+/// [last](Self::last) `Drain`. Messages for an
 /// activation still retiring that can cross to another silo are taken into a
 /// mailbox kept for them, and [handed](Parked) to that activation once it
 /// ended, to send them to the grain's next one; the senders of others wait for
@@ -175,12 +178,17 @@ pub struct Drain<S: Silo> {
     pub done: Done<S>,
     /// When the drain's window passes, if it has one.
     pub until: Option<Duration>,
+    /// Whether the silo's lease ends once `done` is dropped: from now on, no
+    /// outcome activates a grain any more, whatever drain comes later, and
+    /// only the activations hold `done`, not the senders that wait.
+    pub last: bool,
 }
 
 impl<S: Silo> fmt::Debug for Drain<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Drain")
             .field("until", &self.until)
+            .field("last", &self.last)
             .finish_non_exhaustive()
     }
 }

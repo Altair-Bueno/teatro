@@ -22,19 +22,40 @@ use super::Slot;
 use super::Stage;
 use super::Whereabouts;
 use super::directory::is_me;
+use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
+use crate::delivery::Need;
 use crate::host::ChannelsOf;
 use crate::host::Stopper;
 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q> {
     /// Hand every activation a clone of `done` to hold until it ends, and
-    /// start no more. That goes for a fenced one too while the directory is
-    /// asked about its grain.
-    pub(super) fn drain(&mut self, Drain { done, until }: Drain<S>) {
-        self.stage = Stage::Draining;
+    /// start no more, but for the outcomes of calls. That goes for a fenced
+    /// one too while the directory is asked about its grain. The
+    /// [last](Drain::last) drain waits for no sender, as a pinned grain may go
+    /// on sending, and what a sender waits for starts nothing any more. If its
+    /// window passed already, it waits for no activation either: the silo's
+    /// membership hears of one that still runs, so that it keeps the claims,
+    /// and unlike [`overdue`](Self::overdue) that gives up no message.
+    pub(super) fn drain(&mut self, silo: &'static S, Drain { done, until, last }: Drain<S>) {
+        if !self.stage.draining() {
+            self.drained_at = self.questions;
+        }
+        // Once a drain gave up waiting, the last one still finds it so.
+        if !last || !self.stage.draining() {
+            self.stage = Stage::Draining;
+        }
+        self.closed |= last;
+        let late = last && until.is_some_and(|until| until <= silo.binding().now());
+        let done = if late {
+            self.outlast(silo);
+            ChannelsOf::<S>::channel(Capacity::ONE).0
+        } else {
+            done
+        };
         for slot in self.slots.values() {
             if let Slot::Active(active)
             | Slot::Pending {
@@ -46,11 +67,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
         }
         self.forget_gone();
+        if late {
+            return;
+        }
         let handing = self.handing.iter();
         self.asking
             .extend(handing.map(|(stopper, _)| (stopper.clone(), done.clone())));
         let asked = self.generations;
-        self.drains.push(Draining { done, until, asked });
+        if !last {
+            self.drains.push(Draining { done, until, asked });
+        }
     }
 
     /// Forget the drains that no longer wait, and the activations that
@@ -138,6 +164,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
     }
 
+    /// Have the silo keep its claims if an activation still runs as the window
+    /// of a drain passed.
+    fn outlast(&self, silo: &'static S) {
+        if self.oldest().is_some()
+            && let Some(network) = silo.network()
+        {
+            let _membership_gone = ChannelsOf::<S>::try_send(&network.outlasted, ());
+        }
+    }
+
     /// The window of a drain passed at `until`: let the drain go once the
     /// activations that send messages of their grains on until then gave up
     /// the rest. When an activation still runs, the silo's membership hears of
@@ -146,11 +182,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// activations still retiring, and drop every sender waiting for such an
     /// activation or for the directory.
     pub(super) fn overdue(&mut self, silo: &'static S, Overdue { done, until }: Overdue<S>) {
-        if self.oldest().is_some()
-            && let Some(network) = silo.network()
-        {
-            let _membership_gone = ChannelsOf::<S>::try_send(&network.outlasted, ());
-        }
+        self.outlast(silo);
         self.forget_gone();
         if self.drains.is_empty() {
             self.stage = Stage::Overdue;
@@ -164,7 +196,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                     Slot::Pending { parked, .. } => parked,
                     Slot::Elsewhere { .. } => continue,
                 };
-                let lost = |asking: &Asking<I, S, Q>| asking.waits() && !asking.expendable;
+                let lost =
+                    |asking: &Asking<I, S, Q>| asking.waits() && asking.need != Need::Expendable;
                 self.turned_away.extend(waiting.drain(..).filter(lost));
             }
         }

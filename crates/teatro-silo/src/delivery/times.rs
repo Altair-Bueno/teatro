@@ -31,7 +31,7 @@ pub(crate) enum Need {
     /// Wait for a host, as the delivery's [`Patience`] says.
     Needed,
     /// [`Needed`](Self::Needed), for the outcome of a call, which activates
-    /// its grain on a silo without a network while that drains too.
+    /// its grain while the silo drains too, if the grain can live nowhere else.
     Outcome,
     /// Hand the value back as refused at that answer: it is
     /// [expendable](crate::host::Sink::expendable), and a drain is not to

@@ -171,6 +171,7 @@ pub use elsewhere::passed_back::drains_wait_for_the_notice_that_a_call_sent_on_f
 pub use elsewhere::passed_back::messages_between_draining_silos_run_once_whatever_the_directory_names;
 pub use elsewhere::passed_back::messages_between_the_last_silos_are_given_up_for_the_drain;
 pub use elsewhere::passed_back::one_way_messages_passed_back_by_draining_silos_run_once;
+pub use elsewhere::passed_back::outcomes_between_the_last_silos_run_on_one_of_them;
 pub use elsewhere::pools::drains_of_one_silo_serving_a_grain_lose_no_message;
 pub use elsewhere::pools::full_pools_pass_messages_on_to_pools_with_room;
 pub use elsewhere::pools::messages_reach_every_silo_serving_their_grain;
@@ -446,6 +447,7 @@ pub use persistence::deferred_turns_are_saved_after_waiting;
 pub use persistence::failed_clears_are_reported_like_failed_saves;
 pub use persistence::failed_saves_lose_deferred_turns;
 pub use persistence::failed_write_turns_are_saved_without_a_reply;
+use persistence::report_of;
 pub use persistence::retired_grains_reload_their_saved_state;
 pub use persistence::retiring_activations_save_deferred_turns;
 pub use persistence::saved_turns_store_deferred_ones;

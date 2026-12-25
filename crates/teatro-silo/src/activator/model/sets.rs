@@ -710,7 +710,11 @@ fn drawn(drains: bool, peers: &'static [u8], from: &[Option<u8>]) -> [Vec<(Optio
     let (done, _finished) = Wires::channel(Capacity::ONE);
     if drains {
         world.activator = activator(Mode::PerKey, true, Capacity::Unbounded);
-        let drain = Drain { done, until: None };
+        let drain = Drain {
+            done,
+            until: None,
+            last: false,
+        };
         assert!(matches!(world.activator.decide(silo, drain), Plan::Done));
     }
     for from in from {

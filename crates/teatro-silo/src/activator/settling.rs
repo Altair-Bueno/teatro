@@ -21,6 +21,7 @@ use super::directory::is_me;
 use crate::binding::Binding as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
+use crate::delivery::Need;
 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q> {
     /// Act on the directory's answer about `key`, if it answers what the slot
@@ -81,6 +82,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         };
         let elsewhere = matches!(settlement, Settlement::Held(_) | Settlement::Among(_));
         if self.stage.draining() && !elsewhere {
+            if let Question::Claim(claim) = answered
+                && claim.0 > self.drained_at
+            {
+                let granted = settlement == Settlement::Claimed && !fenced;
+                return self.wake(silo, key, claim, parked, granted);
+            }
             let answer = (answered, settlement);
             return self.settle_draining(silo, key, parked, (previous, claim), answer);
         }
@@ -189,14 +196,20 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// or is claimed here, a release may have been lost, or a claim served
     /// after it, and other silos would send the grain's messages here until
     /// this one left. So it releases the grain again, up to the highest number
-    /// it ever asked any claim under. That number stands since the drain
-    /// began, as a draining silo claims nothing, so no newer claim exists that
-    /// the release could remove; and a release removes only claims of the
+    /// it ever asked any claim under. The slot asked the last question about
+    /// the grain, so every claim of it was made before, and one made later has
+    /// a higher number, which the release leaves alone however late it is
+    /// served; and a release removes only claims of the
     /// silo that asks, never another's. It does so once per lookup, since the
     /// directory may also name this silo for an advertisement made before the
     /// drain, which the one that says that it drains did not replace yet.
     /// Outside a drain a lost release needs nothing: the silo is
     /// sent the grain's messages and claims it again.
+    ///
+    /// When no other silo may host the grain, this one claims it for the
+    /// outcomes of calls among `parked`, if it still [`wakes`](Self::wakes)
+    /// grains for those, and [`wake`](Self::wake) acts on the answer. Only
+    /// then does a draining silo claim anything.
     fn settle_draining(
         &mut self,
         silo: &'static S,
@@ -214,6 +227,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             return self.hand(silo, key, claim, parked);
         }
         let nowhere = matches!(settlement, Settlement::Nowhere | Settlement::Draining);
+        if nowhere
+            && previous.is_none()
+            && self.wakes()
+            && self.on_silo(silo, &key)
+            && parked.iter().any(Asking::wants_waking)
+        {
+            let parked = Self::outcomes(parked);
+            return self.claim(silo, key, parked, None);
+        }
         for reply in &parked {
             match self.lapse.filter(|_| previous.is_some()) {
                 Some(lapse) => Self::refuse(silo, reply, lapse),
@@ -222,6 +244,43 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
         }
         self.leave(key, (previous, claim))
+    }
+
+    /// Act on the answer to `claim`, made for the outcomes of calls while the
+    /// silo drains: activate the grain for those among `parked` if it was
+    /// `granted` and the silo still [`wakes`](Self::wakes) grains. Otherwise
+    /// give it back, and have the senders ask again, which they do after a
+    /// rest.
+    fn wake(
+        &mut self,
+        silo: &'static S,
+        key: I::Key,
+        claim: ClaimNumber,
+        parked: Vec<Asking<I, S, Q>>,
+        granted: bool,
+    ) -> Plan<I, S, Q> {
+        if granted && self.wakes() && parked.iter().any(Asking::wants_waking) {
+            self.woke();
+            let parked = Self::outcomes(parked);
+            return self.prepare(silo, key, Some(claim), None, parked);
+        }
+        for reply in &parked {
+            Self::ask_again(reply);
+        }
+        Plan::Release(key, claim)
+    }
+
+    /// Those of `parked` that wait for the outcome of a call, the others told
+    /// that no silo may host the grain.
+    fn outcomes(mut parked: Vec<Asking<I, S, Q>>) -> Vec<Asking<I, S, Q>> {
+        parked.retain(|reply| {
+            let outcome = reply.need == Need::Outcome;
+            if !outcome {
+                Self::nowhere(reply);
+            }
+            outcome
+        });
+        parked
     }
 
     /// Release the claims of `key` up to `claim`, and then ask where it lives,

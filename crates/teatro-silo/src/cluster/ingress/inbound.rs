@@ -138,7 +138,10 @@ impl<S: Silo> Terms<S> {
             header,
             origin: frame.peer.as_ref().unwrap_or(peer).clone(),
             need,
-            pressing: if waits { need } else { Need::Needed },
+            pressing: match need {
+                Need::Expendable if !waits => Need::Needed,
+                Need::Needed | Need::Outcome | Need::Expendable => need,
+            },
             patience: if declines && foreign && arrival.times.leave.is_none() {
                 Patience::Hasty
             } else {
