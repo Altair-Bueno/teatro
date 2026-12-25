@@ -690,6 +690,37 @@ impl Fate {
         });
         aftermath
     }
+
+    /// [`aftermath`](Self::aftermath) of `frame`, which a link that finds
+    /// grains by name took `elapsed` ago, and which the peer `by` answered, if
+    /// any did. Nobody else knows where it went.
+    ///
+    /// Without an answer, a request that no silo took is
+    /// [retried](Aftermath::retry) as if this silo had refused it, as there is
+    /// no peer to name: the directory says where its grain lives. One that may
+    /// have arrived leaves a notice from this silo to itself that this silo
+    /// holds the grain, whoever answered: no silo sends that otherwise, and the
+    /// grain's activator hears from it to send nothing by name for a while.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn addressed<B: Clone, P: Clone + PartialEq>(
+        self,
+        me: P,
+        by: Option<P>,
+        frame: Frame<B, P>,
+        empty: B,
+        elapsed: Duration,
+    ) -> Aftermath<B, P> {
+        let unheard = by.is_none();
+        let to = by
+            .filter(|_| self != Self::Unknown)
+            .unwrap_or_else(|| me.clone());
+        let mut aftermath = self.aftermath(me, to, frame, empty, elapsed);
+        if unheard && self == Self::Gone {
+            aftermath.forget = None;
+        }
+        aftermath
+    }
 }
 
 /// The link from this silo to a peer of address type `P`, moving frames in
@@ -883,6 +914,9 @@ pub struct Retry<B, P> {
     /// Whether a drain is known to leave the grain without a host, which the
     /// silo then waits for while the directory names none.
     pub drained: bool,
+    /// Whether the directory is asked at once rather than after a pause: no
+    /// silo refused the frame, as nobody listened for its grain.
+    pub at_once: bool,
 }
 
 impl<B: 'static, P: 'static> Message for Retry<B, P> {
@@ -1154,6 +1188,52 @@ mod tests {
                 assert_eq!((unanswered, lost), (None, None), "{fate:?} {kind:?}");
                 assert_eq!(forget.is_some(), fate == Fate::Gone, "{fate:?} {kind:?}");
             }
+        }
+    }
+
+    /// There is no peer to forget, nor one that could be named.
+    #[test]
+    fn requests_by_name_that_nobody_took_are_retried_from_this_silo() {
+        for fate in [Fate::Unreachable, Fate::Gone] {
+            let sent = frame(Kind::Call(7), None, None);
+            let after = fate.addressed(ME, None, sent.clone(), EMPTY, Duration::from_secs(1));
+            let mut retried = sent;
+            retried.peer = Some(ME);
+            let expected = Aftermath {
+                retry: Some((ME, retried, Duration::ZERO, Loss::Unreachable)),
+                ..Aftermath::default()
+            };
+            assert_eq!(after, expected, "{fate:?}");
+        }
+    }
+
+    #[test]
+    fn requests_by_name_that_may_have_arrived_are_doubted_by_this_silo() {
+        for by in [None, Some(PEER)] {
+            let sent = frame(Kind::Send, None, None);
+            let header = sent.header;
+            let after = Fate::Unknown.addressed(ME, by, sent, EMPTY, Duration::from_secs(1));
+            let doubt = Frame::moved(header, &b"key"[..], EMPTY, ME);
+            assert_eq!(after.forget, Some((ME, doubt)), "{by:?}");
+            assert_eq!(after.retry, None, "{by:?}");
+            let lost = after.lost.map(|lost| (lost.origin, lost.loss));
+            assert_eq!(lost, Some((Some(ME), Loss::Lost)), "{by:?}");
+        }
+    }
+
+    #[test]
+    fn requests_by_name_that_a_peer_answered_fare_as_over_its_link() {
+        for fate in [
+            Fate::Arrived,
+            Fate::Declined,
+            Fate::Full,
+            Fate::Gone,
+            Fate::Fenced(Duration::from_secs(5)),
+        ] {
+            let sent = frame(Kind::Call(7), None, None);
+            let elapsed = Duration::from_secs(1);
+            let after = fate.addressed(ME, Some(PEER), sent.clone(), EMPTY, elapsed);
+            assert_eq!(after, aftermath(fate, sent), "{fate:?}");
         }
     }
 

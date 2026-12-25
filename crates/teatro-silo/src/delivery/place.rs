@@ -10,6 +10,7 @@ use crate::cluster::Board;
 use crate::cluster::Load;
 use crate::cluster::PeerOf;
 use crate::cluster::Rider;
+use crate::cluster::Toward;
 use crate::cluster::calls;
 use crate::delivery::Delivery;
 use crate::delivery::turn::nudge;
@@ -134,8 +135,9 @@ impl<F> Delivery<F> {
         } else {
             Load::Outcome
         };
+        let toward = Toward::Peer(peer);
         let berth = Some(Berth {
-            peer: peer.clone(),
+            toward: toward.clone(),
             rider,
         });
         let place = Place {
@@ -147,7 +149,11 @@ impl<F> Delivery<F> {
             silo,
             calls::<S>,
             (),
-            Board::<S> { peer, load, grant },
+            Board::<S> {
+                toward,
+                load,
+                grant,
+            },
             Some(until),
             |key, msg| Envelope::internal(key, msg.into()),
         )
@@ -170,8 +176,9 @@ impl<F> Delivery<F> {
         F: Crosses<S>,
     {
         let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let toward = Toward::Peer(peer);
         let berth = Some(Berth {
-            peer: peer.clone(),
+            toward: toward.clone(),
             rider: if offered {
                 Rider::Outcome
             } else {
@@ -200,7 +207,11 @@ impl<F> Delivery<F> {
             silo,
             mailbox,
             None,
-            Board::<S> { peer, load, grant },
+            Board::<S> {
+                toward,
+                load,
+                grant,
+            },
             |msg| Envelope::internal((), msg.into()),
         )
         .await;

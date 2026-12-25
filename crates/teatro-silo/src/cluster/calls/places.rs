@@ -1,6 +1,7 @@
 //! The places of requests, of outcomes and of calls sent on, and how they and
 //! turns come back to the calls grain.
 
+use teatro::runtime::Fingerprint;
 use teatro::system::CallId;
 
 use super::Freed;
@@ -24,11 +25,23 @@ pub(crate) enum Rider {
     SentOn,
 }
 
+/// Where what leaves this silo goes, among whose requests it counts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Toward<P> {
+    /// To this peer.
+    Peer(P),
+    /// To whichever peer listens for a grain of this interface, over a link
+    /// that finds grains by name. Nobody knows which until it answers, so all
+    /// that goes by name to grains of one interface counts as if it went to
+    /// one peer.
+    Name(Fingerprint),
+}
+
 /// A place that is out.
 #[derive(Debug, Clone)]
 pub(crate) struct Berth<P> {
-    /// The peer what holds it goes to, or came from.
-    pub(crate) peer: P,
+    /// Where what holds it goes to, or came from.
+    pub(crate) toward: Toward<P>,
     /// What holds it.
     pub(crate) rider: Rider,
 }

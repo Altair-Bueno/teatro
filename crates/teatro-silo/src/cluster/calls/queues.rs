@@ -896,6 +896,7 @@ mod tests {
     use crate::cluster::calls::Calls;
     use crate::cluster::calls::Landing;
     use crate::cluster::calls::Sort;
+    use crate::cluster::calls::Toward;
     use crate::cluster::calls::tests::Probe;
     use crate::host::ChannelsOf;
     use crate::host::Inbox;
@@ -1058,7 +1059,9 @@ mod tests {
                 to: grain(to),
                 queues,
                 place,
-                sort: Sort::OneWay { peer: PEER },
+                sort: Sort::OneWay {
+                    toward: Toward::Peer(PEER),
+                },
                 until,
                 grant,
             };

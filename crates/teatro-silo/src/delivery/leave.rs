@@ -16,6 +16,7 @@ use crate::cluster::InLine;
 use crate::cluster::PeerOf;
 use crate::cluster::Rider;
 use crate::cluster::Sort;
+use crate::cluster::Toward;
 use crate::cluster::Waits;
 use crate::cluster::calls;
 use crate::delivery::Delivery;
@@ -28,12 +29,12 @@ use crate::host::Envelope;
 use crate::host::ReplyReceiver;
 use crate::host::recv_until;
 
-/// A call, or a one-way message to `peer`, that asked the calls grain to leave.
-/// Dropped before it heard that it may, it gives back the turn or the place it
-/// may have been granted meanwhile.
+/// A call, or a one-way message that goes `toward` a peer, that asked the calls
+/// grain to leave. Dropped before it heard that it may, it gives back the turn
+/// or the place it may have been granted meanwhile.
 struct Asking<S: Silo> {
     silo: &'static S,
-    peer: Option<PeerOf<S>>,
+    toward: Option<Toward<PeerOf<S>>>,
     granted: ReplyReceiver<S>,
 }
 
@@ -62,17 +63,21 @@ impl<S: Silo> Asking<S> {
         let id = departure.id?;
         let silo = self.silo;
         let turn = departure.turn.map(|ends| {
-            let origin = self.peer.is_some().then(|| silo.network());
+            let origin = self.toward.is_some().then(|| silo.network());
             let origin = origin.flatten().map(|network| network.me.clone());
             Turn::of(silo, teatro::system::CallId { origin, id }, ends)
         });
-        let place = self.peer.as_ref().filter(|_| turn.is_none()).map(|peer| {
-            let berth = Berth {
-                peer: peer.clone(),
-                rider: Rider::Request,
-            };
-            Place::settling(silo, berth, false)
-        });
+        let place = self
+            .toward
+            .as_ref()
+            .filter(|_| turn.is_none())
+            .map(|toward| {
+                let berth = Berth {
+                    toward: toward.clone(),
+                    rider: Rider::Request,
+                };
+                Place::settling(silo, berth, false)
+            });
         Some(Leaving {
             to: departure.to,
             id,
@@ -118,13 +123,13 @@ impl<F> Delivery<F> {
         F: Crosses<S>,
     {
         let (grant, granted) = ChannelsOf::<S>::channel(Capacity::from_const(3));
-        let peer = match &sort {
+        let toward = match &sort {
             Sort::Call { .. } => None,
-            Sort::OneWay { peer } => Some(peer.clone()),
+            Sort::OneWay { toward } => Some(toward.clone()),
         };
         let mut asking = Asking {
             silo,
-            peer,
+            toward,
             granted,
         };
         let until = until(silo, deadline);

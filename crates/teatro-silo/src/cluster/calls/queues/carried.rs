@@ -31,6 +31,7 @@ use crate::cluster::calls::Berth;
 use crate::cluster::calls::Lane;
 use crate::cluster::calls::Rider;
 use crate::cluster::calls::Sound;
+use crate::cluster::calls::Toward;
 use crate::cluster::calls::tests::Probe;
 use crate::host::ChannelsOf;
 use crate::host::ReplyReceiver;
@@ -217,7 +218,7 @@ impl World {
                 let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
                 call.grant = Some(granted);
                 let board = Board {
-                    peer: call.peer,
+                    toward: Toward::Peer(call.peer),
                     load: Load::SentOn,
                     grant,
                 };
@@ -273,7 +274,7 @@ impl World {
     fn give_back(&mut self, at: usize, returned: bool) {
         self.calls[at].placed = false;
         let berth = Berth {
-            peer: self.calls[at].peer,
+            toward: Toward::Peer(self.calls[at].peer),
             rider: Rider::SentOn,
         };
         assert!(self.on.landing.give_back(berth, returned));
@@ -378,8 +379,8 @@ impl World {
             format!("{has:?} {kept} {asks} {waits} {placed} {landing:?} {unheard}")
         });
         let calls: Vec<_> = calls.collect();
-        let stranded: Vec<_> = grain.stranded.iter().map(|(peer, _)| *peer).collect();
-        let soundings: Vec<_> = grain.soundings.iter().map(|it| &it.peers).collect();
+        let stranded: Vec<_> = grain.stranded.iter().map(|(toward, _)| toward).collect();
+        let soundings: Vec<_> = grain.soundings.iter().map(|it| &it.toward).collect();
         format!(
             "{drain} {} {calls:?} {stranded:?} {soundings:?}",
             self.known

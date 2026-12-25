@@ -623,12 +623,14 @@ where
             wait,
             loss,
             drained,
+            at_once,
         } = retry;
         let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
         let offered = frame.header.leave.take().is_some();
         let times = Times::of(silo, &frame.header, &origin, true);
         let floor = silo
             .network()
+            .filter(|_| !at_once)
             .map_or(Duration::ZERO, |network| network.fenced_retry);
         let to = Callee {
             interface: frame.header.interface,
@@ -827,6 +829,7 @@ where
                             wait,
                             loss,
                             drained,
+                            at_once: _,
                         } = retry;
                         let sink = Sink::nobody();
                         let attempt = Attempt::Again {

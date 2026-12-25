@@ -61,6 +61,7 @@ use crate::cluster::calls::Berth;
 use crate::cluster::calls::Forget;
 use crate::cluster::calls::Rider;
 use crate::cluster::calls::Sound;
+use crate::cluster::calls::Toward;
 use crate::cluster::calls::tests::Probe;
 use crate::host::ChannelsOf;
 use crate::host::ReplyReceiver;
@@ -552,7 +553,7 @@ impl World {
     /// A place comes back, and the grain takes it in.
     fn land(&mut self, returned: bool) {
         let berth = Berth {
-            peer: PEER,
+            toward: Toward::Peer(PEER),
             rider: Rider::Request,
         };
         assert!(self.on.landing.give_back(berth, returned));
@@ -804,7 +805,7 @@ impl World {
         if !queues.stuck && queues.next.is_some() && queues.next != queues.asked {
             return Some("nobody wakes the grain for what comes next");
         }
-        let lane = calls.lanes.get(&PEER);
+        let lane = calls.lanes.get(&Toward::Peer(PEER));
         let held = lane.map_or(0, |lane| lane.requests);
         if held != self.placed() || calls.requests.out != held {
             return Some("another number of places is out");

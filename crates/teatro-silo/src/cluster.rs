@@ -276,6 +276,7 @@ pub use calls::Sort;
 pub use calls::Sound;
 #[doc(hidden)]
 pub use calls::TimeOut;
+pub use calls::Toward;
 pub(crate) use calls::Waits;
 pub use companion::Accompanied;
 #[doc(hidden)]

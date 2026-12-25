@@ -417,6 +417,8 @@ pub use cluster::Standalone;
 #[doc(hidden)]
 pub use cluster::TimeOut;
 #[doc(hidden)]
+pub use cluster::Toward;
+#[doc(hidden)]
 pub use cluster::Unencodable;
 #[doc(hidden)]
 pub use cluster::Unencoded;

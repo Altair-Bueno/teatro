@@ -26,6 +26,7 @@ use crate::cluster::PeerOf;
 use crate::cluster::Rider;
 use crate::cluster::Sends;
 use crate::cluster::Sort;
+use crate::cluster::Toward;
 use crate::cluster::boards;
 use crate::cluster::calls;
 use crate::cluster::links;
@@ -98,7 +99,9 @@ impl<F> Delivery<F> {
                     interface: frame.header.interface,
                     key: frame.key,
                 };
-                let sort = Sort::OneWay { peer: peer.clone() };
+                let sort = Sort::OneWay {
+                    toward: Toward::Peer(peer.clone()),
+                };
                 let order = frame.id.map(|sent| sent.id);
                 let gives_up = match (frame.id, frame.header.ttl) {
                     (None, _) => self::until(silo, Some(until)),
@@ -346,7 +349,12 @@ impl<F> Delivery<F> {
         }
         let mut place = None;
         let (sort, stuck) = match (sink.awaited(), terms.decode.or_else(|| sink.decoder())) {
-            (None, _) => (Sort::OneWay { peer: peer.clone() }, Loss::Unreachable),
+            (None, _) => (
+                Sort::OneWay {
+                    toward: Toward::Peer(peer.clone()),
+                },
+                Loss::Unreachable,
+            ),
             (Some(_), None) => return Offered::Failed((), sink, Loss::Refused),
             (Some(reply), Some(decode)) => (Sort::Call { reply, decode }, Loss::Refused),
         };

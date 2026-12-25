@@ -271,18 +271,18 @@ impl<F> Delivery<F> {
     /// being fenced or, when `wait` is zero, because of a drain, or
     /// that never reached it, once `wait` passed, or the silo's
     /// [`fenced_retry`](crate::ClusterConfig::fenced_retry) if that is
-    /// longer; or, with [`Loss::Full`], one whose grain was full,
-    /// once it is its turn: through the silo's ingress, wherever its grain
-    /// lives then. The ingress has it from now on, so that a drain waits for
-    /// it. A frame whose time runs out first is given up: a call learns
-    /// it has no reply, and the silo [hears](Silo::undelivered) of it as
-    /// `loss`. So it does at once when the ingress takes nothing any more, as
-    /// the silo stopped.
+    /// longer, unless it goes `at_once`; or, with [`Loss::Full`], one whose
+    /// grain was full, once it is its turn: through the silo's ingress,
+    /// wherever its grain lives then. The ingress has it from now on, so that a
+    /// drain waits for it. A frame whose time runs out first is given up: a
+    /// call learns it has no reply, and the silo [hears](Silo::undelivered) of
+    /// it as `loss`. So it does at once when the ingress takes nothing any
+    /// more, as the silo stopped.
     pub(crate) async fn retry<S>(
         silo: &'static S,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
-        wait: Duration,
+        (wait, at_once): (Duration, bool),
         loss: Loss,
     ) where
         S: Silo,
@@ -298,6 +298,7 @@ impl<F> Delivery<F> {
                 wait,
                 loss,
                 drained,
+                at_once,
             },
             internal,
         )

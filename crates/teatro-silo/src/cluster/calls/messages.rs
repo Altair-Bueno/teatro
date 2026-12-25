@@ -9,6 +9,7 @@ use teatro::SiloOnly;
 use teatro::system::CallId;
 
 use super::Callee;
+use super::Toward;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::Decoder;
@@ -125,8 +126,8 @@ pub enum Sort<S: Silo> {
     /// A one-way message, which takes a place among the requests on their way
     /// to a peer unless it has a turn.
     OneWay {
-        /// The peer it goes to.
-        peer: PeerOf<S>,
+        /// Where it goes.
+        toward: Toward<PeerOf<S>>,
     },
 }
 
@@ -212,17 +213,17 @@ pub struct TimeOut {
 }
 
 /// The outcome of a request, or a call sent on for another silo, asks for a
-/// place among those on their way to `peer`, as `load` says, which it keeps
-/// until that is given back: `grant` hears once it has it. A sender that stops
-/// waiting closes `grant`, and one that was granted a place it does not use
-/// gives it back. Outcomes and calls sent on count apart from requests and from
-/// each other, and wait only while as many places of their kind are out as can
-/// come back.
+/// place among those on their way `toward` a peer, as `load` says, which it
+/// keeps until that is given back: `grant` hears once it has it. A sender that
+/// stops waiting closes `grant`, and one that was granted a place it does not
+/// use gives it back. Outcomes and calls sent on count apart from requests and
+/// from each other, and wait only while as many places of their kind are out as
+/// can come back.
 #[derive(Message)]
 #[message(name = "_teatro.calls.board", reply = ())]
 pub struct Board<S: Silo> {
-    /// The peer it goes to, or came from.
-    pub peer: PeerOf<S>,
+    /// Where it goes to, or came from.
+    pub toward: Toward<PeerOf<S>>,
     /// How it takes the place.
     pub load: Load,
     /// Where the place is granted.
@@ -246,7 +247,7 @@ pub enum Load {
 impl<S: Silo> fmt::Debug for Board<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Board")
-            .field("peer", &self.peer)
+            .field("toward", &self.toward)
             .field("load", &self.load)
             .finish_non_exhaustive()
     }

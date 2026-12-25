@@ -18,6 +18,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::PeerOf;
+use crate::cluster::Toward;
 use crate::context::Client;
 use crate::delivery;
 use crate::delivery::Delivery;
@@ -204,7 +205,7 @@ where
 macro_rules! links_side {
     (
         $receive:ident, $receive_answering:ident, $settle:ident,
-        $settle_answered:ident, $kind:ty,
+        $settle_addressed:ident, $settle_answered:ident, $kind:ty,
         [$($send:tt)*], [$($bounds:tt)*]
     ) => {
         impl<S: Silo> Client<S> {
@@ -339,7 +340,43 @@ macro_rules! links_side {
             where
                 $($bounds)*
             {
-                settled::<$kind, S>(self.silo, to, frame, fate, elapsed)
+                settled::<$kind, S>(self.silo, Carrier::Peer(to), frame, fate, elapsed)
+            }
+
+            /// [`settle`](Self::settle) `frame`, which a link that finds grains
+            /// by name took `elapsed` ago in an
+            /// [`Address`](teatro::system::Address), as it was given. `by` is
+            /// the peer that answered for it, and `None` when none did. Such a
+            /// link calls it once for each frame it took, as other links call
+            /// [`settle`](Self::settle):
+            ///
+            /// - With the answer of a peer, whatever that was. The silo does what
+            ///   it does for a link to that peer.
+            /// - With [`Gone`](teatro::system::Fate::Gone) when nobody listened
+            ///   for the grain, and with
+            ///   [`Unreachable`](teatro::system::Fate::Unreachable) when the
+            ///   frame certainly never left, both without a peer. The silo
+            ///   asks the directory where the grain lives and sends the frame
+            ///   there, over the link to that silo.
+            /// - With [`Unknown`](teatro::system::Fate::Unknown) when a silo may
+            ///   have taken the frame. It is never sent again. What this silo
+            ///   sends to that grain next goes where the directory says, for as
+            ///   long as the silo
+            ///   [remembers](crate::ClusterConfig::location_ttl) a location.
+            ///
+            /// The frame gives its place back to those on their way by name to
+            /// grains of its interface, which all count together.
+            pub fn $settle_addressed(
+                &self,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                by: Option<PeerOf<S>>,
+                fate: teatro::system::Fate,
+                elapsed: Duration,
+            ) -> impl Future<Output = ()> $($send)* + use<S>
+            where
+                $($bounds)*
+            {
+                settled::<$kind, S>(self.silo, Carrier::Name(by), frame, fate, elapsed)
             }
 
             /// [`settle`](Self::settle) the one-way `request` that the peer `to`
@@ -403,11 +440,19 @@ macro_rules! links_side {
     };
 }
 
-/// What [`Client::settle`] and [`Client::settle_local`] do, as a future of
-/// flavour `F`.
+/// The link that settles a frame.
+enum Carrier<P> {
+    /// The one to this peer.
+    Peer(P),
+    /// One that finds grains by name, with the peer that answered, if any did.
+    Name(Option<P>),
+}
+
+/// What [`Client::settle`] and [`Client::settle_addressed`] do, and their local
+/// forms, as a future of flavour `F`.
 fn settled<F, S>(
     silo: &'static S,
-    to: PeerOf<S>,
+    carrier: Carrier<PeerOf<S>>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     fate: teatro::system::Fate,
     elapsed: Duration,
@@ -419,9 +464,12 @@ where
     let mut frame = frame;
     let turn = turn_of_frame(silo, &frame);
     let rider = crate::cluster::boards(silo, &frame).filter(|_| turn.is_none());
-    let boarded = rider.map(|rider| crate::cluster::Berth {
-        peer: to.clone(),
-        rider,
+    let boarded = rider.map(|rider| {
+        let toward = match &carrier {
+            Carrier::Peer(to) => Toward::Peer(to.clone()),
+            Carrier::Name(_) => Toward::Name(frame.header.interface),
+        };
+        crate::cluster::Berth { toward, rider }
     });
     let retried = match fate {
         teatro::system::Fate::Fenced(_)
@@ -442,9 +490,14 @@ where
         frame.header.ttl = frame.header.ttl.or(Some(left));
     }
     let need = crate::cluster::need_of::<S>(&frame);
+    let unheard = matches!(carrier, Carrier::Name(None));
     let aftermath = silo.network().map(|network| {
         let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
-        fate.aftermath(network.me.clone(), to, frame, empty, elapsed)
+        let me = network.me.clone();
+        match carrier {
+            Carrier::Peer(to) => fate.aftermath(me, to, frame, empty, elapsed),
+            Carrier::Name(by) => fate.addressed(me, by, frame, empty, elapsed),
+        }
     });
     async move {
         let returned = aftermath.as_ref().is_some_and(|aftermath| {
@@ -463,7 +516,7 @@ where
             return;
         };
         if let Some((from, frame, wait, loss)) = retry {
-            Delivery::<F>::retry(silo, from, frame, wait, loss).await;
+            Delivery::<F>::retry(silo, from, frame, (wait, unheard), loss).await;
             // The turn comes back as the calls grain hears of the
             // call.
             if let Some(turn) = turn.take() {
@@ -492,6 +545,7 @@ links_side!(
     receive_local,
     receive_answering_local,
     settle_local,
+    settle_addressed_local,
     settle_answered_local,
     Local,
     [],
@@ -502,6 +556,7 @@ links_side!(
     receive,
     receive_answering,
     settle,
+    settle_addressed,
     settle_answered,
     Shared,
     [+ Send],

@@ -437,6 +437,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
                         wait: Duration::ZERO,
                         loss,
                         drained,
+                        at_once: false,
                     };
                     Self::keep_again(silo, retry, times, held, turn).await;
                     return took(receipt);
