@@ -84,7 +84,8 @@ pub fn shard_of(session: &SessionKey, shards: NonZeroU16) -> u16 {
 pub type OutsideFrame = Frame<Vec<u8>, Vec<u8>>;
 
 /// The sessions of peers outside the domain at the border `B`, spread over
-/// pinned shards that [`pin_sessions`] starts. `K` is the channels of the
+/// pinned shards that the part [`Sessions`](crate::part::Sessions), or
+/// [`pin_sessions`], starts. `K` is the channels of the
 /// silo's binding. Only the fronts of the silo itself reach them. See
 /// [handing over a frame](crate::front#handing-over-a-frame).
 #[teatro::interface(
@@ -367,35 +368,31 @@ impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
 ///
 /// ```
 /// # use teatro_router::authenticate::AuthenticateApi;
-/// # use teatro_router::authorize::AuthorizeApi;
+/// # use teatro_router::authorize::{AuthorizeApi, GrantsFromSubject};
 /// # use teatro_router::border::SessionsApi;
 /// # use teatro_router::front::Border;
-/// # use teatro_silo::{Host, Silo, SiloConfig, Standalone, routes};
+/// # use teatro_router::part::Sessions;
+/// # use teatro_router_token::TokenAuthenticator;
+/// # use teatro_silo::part::SiloOf;
 /// # use teatro_tokio::{Tokio, TokioChannels};
 /// struct Plant;
 ///
-/// # pub struct App {
-/// #     binding: Tokio,
-/// #     config: SiloConfig,
-/// #     authenticate: Host<AuthenticateApi<Plant>, App>,
-/// #     authorize: Host<AuthorizeApi<Plant>, App>,
-/// #     sessions: Host<SessionsApi<TokioChannels, Plant>, App>,
+/// teatro_silo::silo! {
+///     struct App on Tokio {
+///         authenticate: pinned AuthenticateApi<Plant> => TokenAuthenticator<Plant>,
+///         authorize: pinned AuthorizeApi<Plant> => GrantsFromSubject<Plant>,
+///         sessions: hosted SessionsApi<TokioChannels, Plant> by Sessions<SiloOf<App>, Plant>,
+///     }
+/// }
+/// # impl teatro::time::Clock for SiloOf<App> {
+/// #     type Instant = core::time::Duration;
+/// #     fn now(&self) -> Self::Instant {
+/// #         std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default()
+/// #     }
 /// # }
-/// # impl Silo for App {
-/// #     type Binding = Tokio;
-/// #     type Flavor = teatro_silo::binding::Shared;
-/// #     type Cluster = Standalone;
-/// #     fn binding(&self) -> &Tokio { &self.binding }
-/// #     fn config(&self) -> &SiloConfig { &self.config }
-/// # }
-/// routes!(App {
-///     AuthenticateApi<Plant> => authenticate,
-///     AuthorizeApi<Plant> => authorize,
-///     SessionsApi<TokioChannels, Plant> => sessions,
-/// });
 ///
 /// fn border<S: Border<Plant>>() {}
-/// const _: fn() = border::<App>;
+/// const _: fn() = border::<SiloOf<App>>;
 /// # fn main() {}
 /// ```
 ///
@@ -403,36 +400,32 @@ impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
 ///
 /// ```compile_fail,E0277
 /// # use teatro_router::authenticate::AuthenticateApi;
-/// # use teatro_router::authorize::AuthorizeApi;
+/// # use teatro_router::authorize::{AuthorizeApi, GrantsFromSubject};
 /// # use teatro_router::border::SessionsApi;
 /// # use teatro_router::front::Border;
-/// # use teatro_silo::{Host, Silo, SiloConfig, Standalone, routes};
+/// # use teatro_router::part::Sessions;
+/// # use teatro_router_token::TokenAuthenticator;
+/// # use teatro_silo::part::SiloOf;
 /// # use teatro_tokio::{Tokio, TokioChannels};
 /// struct Plant;
 /// struct Office;
 ///
-/// # pub struct App {
-/// #     binding: Tokio,
-/// #     config: SiloConfig,
-/// #     authenticate: Host<AuthenticateApi<Plant>, App>,
-/// #     authorize: Host<AuthorizeApi<Office>, App>,
-/// #     sessions: Host<SessionsApi<TokioChannels, Plant>, App>,
+/// teatro_silo::silo! {
+///     struct App on Tokio {
+///         authenticate: pinned AuthenticateApi<Plant> => TokenAuthenticator<Plant>,
+///         authorize: pinned AuthorizeApi<Office> => GrantsFromSubject<Office>,
+///         sessions: hosted SessionsApi<TokioChannels, Plant> by Sessions<SiloOf<App>, Plant>,
+///     }
+/// }
+/// # impl teatro::time::Clock for SiloOf<App> {
+/// #     type Instant = core::time::Duration;
+/// #     fn now(&self) -> Self::Instant {
+/// #         std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default()
+/// #     }
 /// # }
-/// # impl Silo for App {
-/// #     type Binding = Tokio;
-/// #     type Flavor = teatro_silo::binding::Shared;
-/// #     type Cluster = Standalone;
-/// #     fn binding(&self) -> &Tokio { &self.binding }
-/// #     fn config(&self) -> &SiloConfig { &self.config }
-/// # }
-/// routes!(App {
-///     AuthenticateApi<Plant> => authenticate,
-///     AuthorizeApi<Office> => authorize,
-///     SessionsApi<TokioChannels, Plant> => sessions,
-/// });
 ///
 /// fn border<S: Border<Plant>>() {}
-/// const _: fn() = border::<App>;
+/// const _: fn() = border::<SiloOf<App>>;
 /// # fn main() {}
 /// ```
 pub trait Border<B: 'static>:
@@ -896,6 +889,11 @@ impl<S: Silo, B: 'static> Sessions<S, B> {
 /// `0..config.session_shards`, proxying what `exports` lists, for the silo's
 /// route of [`SessionsApi<_, B>`](SessionsApi). `hosted` sets their mailboxes.
 ///
+/// A silo written with [`silo!`](teatro_silo::silo!) hosts them with the part
+/// [`Sessions`](crate::part::Sessions). This function is for a silo written by
+/// hand, as
+/// [`teatro_silo::part`](teatro_silo::part#on-a-silo-written-by-hand) shows.
+///
 /// **Do not export to a peer what this domain
 /// [routes](crate::beyond::Beyond) back to that peer.** See
 /// [trust](crate::border#trust), [limits](crate::border#limits),
@@ -947,7 +945,8 @@ where
 
 /// Have the sessions of `who` at the border `B` of the silo `silo`
 /// authenticate again, to cut a peer off or change what it may do. `router` is
-/// the config its [`pin_sessions`] was given. Change what the plugs read
+/// the config its sessions were given, by
+/// [`Sessions::new`](crate::part::Sessions::new) or [`pin_sessions`]. Change what the plugs read
 /// first, then call this: see
 /// [cutting a peer off](crate::border#cutting-a-peer-off).
 ///

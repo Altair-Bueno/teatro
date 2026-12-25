@@ -1,7 +1,8 @@
 //! Opening a silo to the outside.
 //!
-//! [`Exports`] lists what peers may reach, [`pin_sessions`] keeps a session for
-//! each peer, and [`reauthenticate`] cuts one off. The
+//! [`Exports`] lists what peers may reach, the part
+//! [`Sessions`](crate::part::Sessions) keeps a session for each peer, and
+//! [`reauthenticate`] cuts one off. The
 //! [crate page](crate#a-border-that-reaches-one-grain) shows them together.
 //!
 //! # Trust
@@ -61,28 +62,18 @@
 //! ```
 //! use teatro_postcard::Postcard;
 //! use teatro_router::border::Exports;
-//! # use teatro_silo::{Host, Silo, SiloConfig, Standalone};
+//! use teatro_silo::part::SiloOf;
 //! # use teatro_tokio::Tokio;
 //!
 //! #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere, derive(serde::Serialize, serde::Deserialize))]
 //! trait LampApi {
 //!     fn switch(on: bool);
 //! }
-//! # struct Node {
-//! #     binding: Tokio,
-//! #     config: SiloConfig,
-//! #     lamps: Host<LampApi, Self>,
+//! # teatro_silo::silo! {
+//! #     struct Node on Tokio { lamps: remote LampApi }
 //! # }
-//! # impl Silo for Node {
-//! #     type Binding = Tokio;
-//! #     type Flavor = teatro_silo::binding::Shared;
-//! #     type Cluster = Standalone;
-//! #     fn binding(&self) -> &Tokio { &self.binding }
-//! #     fn config(&self) -> &SiloConfig { &self.config }
-//! # }
-//! # teatro_silo::routes!(Node { LampApi => lamps });
 //! # fn main() {
-//! let exports = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
+//! let exports = Exports::<SiloOf<Node>>::new().send::<LampApi, Switch, _>(Postcard);
 //! # }
 //! ```
 //!
@@ -104,54 +95,34 @@
 //! ```compile_fail,E0080
 //! # use teatro_postcard::Postcard;
 //! # use teatro_router::border::Exports;
-//! # use teatro_silo::{Host, Silo, SiloConfig, Standalone};
+//! # use teatro_silo::part::SiloOf;
 //! # use teatro_tokio::Tokio;
 //! #[teatro::interface(name = "_teatro.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere, derive(serde::Serialize, serde::Deserialize))]
 //! trait LampApi {
 //!     fn switch(on: bool);
 //! }
-//! # struct Node {
-//! #     binding: Tokio,
-//! #     config: SiloConfig,
-//! #     lamps: Host<LampApi, Self>,
+//! # teatro_silo::silo! {
+//! #     struct Node on Tokio { lamps: remote LampApi }
 //! # }
-//! # impl Silo for Node {
-//! #     type Binding = Tokio;
-//! #     type Flavor = teatro_silo::binding::Shared;
-//! #     type Cluster = Standalone;
-//! #     fn binding(&self) -> &Tokio { &self.binding }
-//! #     fn config(&self) -> &SiloConfig { &self.config }
-//! # }
-//! # teatro_silo::routes!(Node { LampApi => lamps });
 //! # fn main() {
-//! let _ = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
+//! let _ = Exports::<SiloOf<Node>>::new().send::<LampApi, Switch, _>(Postcard);
 //! # }
 //! ```
 //!
 //! ```compile_fail,E0080
 //! # use teatro_postcard::Postcard;
 //! # use teatro_router::border::Exports;
-//! # use teatro_silo::{Host, Silo, SiloConfig, Standalone};
+//! # use teatro_silo::part::SiloOf;
 //! # use teatro_tokio::Tokio;
 //! #[teatro::interface(name = "teatro.router.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere, derive(serde::Serialize, serde::Deserialize))]
 //! trait LampApi {
 //!     fn switch(on: bool);
 //! }
-//! # struct Node {
-//! #     binding: Tokio,
-//! #     config: SiloConfig,
-//! #     lamps: Host<LampApi, Self>,
+//! # teatro_silo::silo! {
+//! #     struct Node on Tokio { lamps: remote LampApi }
 //! # }
-//! # impl Silo for Node {
-//! #     type Binding = Tokio;
-//! #     type Flavor = teatro_silo::binding::Shared;
-//! #     type Cluster = Standalone;
-//! #     fn binding(&self) -> &Tokio { &self.binding }
-//! #     fn config(&self) -> &SiloConfig { &self.config }
-//! # }
-//! # teatro_silo::routes!(Node { LampApi => lamps });
 //! # fn main() {
-//! let _ = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
+//! let _ = Exports::<SiloOf<Node>>::new().send::<LampApi, Switch, _>(Postcard);
 //! # }
 //! ```
 //!
@@ -180,24 +151,14 @@
 //! ```compile_fail,E0080
 //! # use teatro_postcard::Postcard;
 //! # use teatro_router::border::Exports;
-//! # use teatro_silo::{Host, Silo, SiloConfig, Standalone};
+//! # use teatro_silo::part::SiloOf;
 //! # use teatro_tokio::Tokio;
 //! use teatro::system::{Silos, StreamApi};
-//! # struct Node {
-//! #     binding: Tokio,
-//! #     config: SiloConfig,
-//! #     streams: Host<StreamApi<Silos<u32>>, Self>,
+//! # teatro_silo::silo! {
+//! #     struct Node on Tokio { streams: remote StreamApi<Silos<u32>> }
 //! # }
-//! # impl Silo for Node {
-//! #     type Binding = Tokio;
-//! #     type Flavor = teatro_silo::binding::Shared;
-//! #     type Cluster = Standalone;
-//! #     fn binding(&self) -> &Tokio { &self.binding }
-//! #     fn config(&self) -> &SiloConfig { &self.config }
-//! # }
-//! # teatro_silo::routes!(Node { StreamApi<Silos<u32>> => streams });
 //! # fn main() {
-//! let _ = Exports::<Node>::new().publish::<Silos<u32>, _>(Postcard);
+//! let _ = Exports::<SiloOf<Node>>::new().publish::<Silos<u32>, _>(Postcard);
 //! # }
 //! ```
 //!

@@ -1,40 +1,75 @@
 //! A border on one thread.
 //!
 //! A silo that keeps its grains on one thread, such as an edge, has no
-//! sessions: [`pin_border`] pins a [`LocalBorder`], which asks the same two
-//! plugs as [any border](crate::border) about every frame.
+//! sessions: the part [`Border`](crate::part::Border) pins a [`LocalBorder`],
+//! which asks the same two plugs as [any border](crate::border) about every
+//! frame.
 //!
 //! ```
+//! use std::time::Duration;
+//! # use std::convert::Infallible;
+//! use teatro::time::Clock;
 //! use teatro_postcard::Postcard;
 //! use teatro_router::authenticate::AuthenticateApi;
-//! use teatro_router::authorize::AuthorizeApi;
-//! use teatro_router::front::ChannelsOf;
-//! use teatro_router::local::{LocalBorderApi, LocalBorderConfig, LocalExports, pin_border};
-//! use teatro_silo::{Boot, Host, HostConfig, Route, Silo, SpawnLocal};
+//! use teatro_router::authorize::{AuthorizeApi, GrantsFromSubject};
+//! use teatro_router::local::{LocalBorderApi, LocalBorderConfig, LocalExports};
+//! use teatro_router::part::Border;
+//! use teatro_router_token::TokenAuthenticator;
+//! use teatro_silo::part::{Pinned, SiloOf};
+//! use teatro_silo::{Binding, Silo};
+//! use teatro_tokio::{TokioChannels, TokioLocal};
 //!
 //! #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere, derive(serde::Serialize, serde::Deserialize))]
 //! trait LampApi {
 //!     fn switch(on: bool);
 //! }
+//! # #[derive(teatro::Dispatch)]
+//! # struct Lamp;
+//! # impl teatro::grain::Grain for Lamp {
+//! #     type Interface = LampApi;
+//! #     type Error = Infallible;
+//! # }
+//! # impl teatro::grain::Pinned for Lamp {}
+//! # impl<C> teatro::grain::Handle<Switch, C> for Lamp {
+//! #     fn handle(&mut self, _: Switch, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
+//! #         std::future::ready(Ok(()))
+//! #     }
+//! # }
 //! /// Names the border.
 //! struct Cloud;
 //!
-//! fn open<S>(boot: &mut Boot<S>) -> Host<LocalBorderApi<ChannelsOf<S>, Cloud>, S>
-//! where
-//!     S: Silo<Binding: SpawnLocal>
-//!         + Route<LampApi>
-//!         + Route<AuthenticateApi<Cloud>>
-//!         + Route<AuthorizeApi<Cloud>>,
-//! {
-//!     let exports = LocalExports::<S>::new().send::<LampApi, Switch, _>(Postcard);
-//!     let config = LocalBorderConfig::builder().build();
-//!     pin_border::<Cloud, S>(boot, HostConfig::default(), config, exports)
+//! teatro_silo::silo! {
+//!     struct Edge on TokioLocal {
+//!         lamps: pinned LampApi => Lamp,
+//!         authenticate: pinned AuthenticateApi<Cloud> => TokenAuthenticator<Cloud>,
+//!         authorize: pinned AuthorizeApi<Cloud> => GrantsFromSubject<Cloud>,
+//!         border: hosted LocalBorderApi<TokioChannels, Cloud> by Border<SiloOf<Edge>, Cloud>,
+//!     }
+//! }
+//!
+//! // Tokens expire, so the authenticator reads the time since the Unix epoch.
+//! impl Clock for SiloOf<Edge> {
+//!     type Instant = Duration;
+//!     fn now(&self) -> Duration {
+//!         self.binding().since_epoch().unwrap_or_default()
+//!     }
+//! }
+//!
+//! fn edge(tokens: TokenAuthenticator<Cloud>) -> Edge {
+//!     let exports = LocalExports::new().send::<LampApi, Switch, _>(Postcard);
+//!     Edge {
+//!         lamps: Pinned::new(Lamp),
+//!         authenticate: Pinned::new(tokens),
+//!         authorize: Pinned::new(GrantsFromSubject::new()),
+//!         border: Border::new(exports).with(LocalBorderConfig::builder().build()),
+//!     }
 //! }
 //! # fn main() {}
 //! ```
 //!
-//! Route the three interfaces the border needs, then serve it with a front,
-//! such as `serve_local` of `teatro-router-tonic`.
+//! Start it and serve it with a front, such as `serve_local` of
+//! `teatro-router-tonic`, which takes the silo that
+//! [`Running::handle`](teatro_silo::Running::handle) gives.
 //!
 //! # Whom to let in
 //!
@@ -309,7 +344,8 @@ impl<K: Channels> Message for Arrived<K> {
 }
 
 /// The border of a silo that keeps its grains on one thread, for the border
-/// named `B`. [`pin_border`] pins it.
+/// named `B`. The part [`Border`](crate::part::Border) pins it, or
+/// [`pin_border`] on a silo written by hand.
 ///
 /// It keeps nothing between two frames: it asks the
 /// [`AuthenticateApi<B>`](AuthenticateApi) and the
@@ -478,8 +514,12 @@ where
 /// `exports` lists and hears of the silo's drains.
 ///
 /// The silo routes [`AuthenticateApi<B>`](AuthenticateApi) and
-/// [`AuthorizeApi<B>`](AuthorizeApi) to grains of its own. See
-/// [the module](crate::local) for an example.
+/// [`AuthorizeApi<B>`](AuthorizeApi) to grains of its own.
+///
+/// A silo written with [`silo!`](teatro_silo::silo!) pins it with the part
+/// [`Border`](crate::part::Border): see [the module](crate::local) for an
+/// example. This function is for a silo written by hand, as
+/// [`teatro_silo::part`](teatro_silo::part#on-a-silo-written-by-hand) shows.
 pub fn pin_border<B: 'static, S>(
     boot: &mut Boot<S>,
     hosted: HostConfig,
