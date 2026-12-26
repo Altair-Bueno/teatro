@@ -1,0 +1,248 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0](https://github.com/Altair-Bueno/teatro/releases/tag/teatro-nats-v0.1.0) - 2026-12-25
+
+### Added
+
+- *(teatro-nats)* [**breaking**] serve a silo by a handle that counts
+- *(teatro-nats)* host a JetStream topic in a sourced field of silo!
+- *(teatro-silo)* write grain links and distributed traces with silo!
+- *(teatro-nats)* reach grains by their names over core NATS
+- *(teatro-silo)* [**breaking**] let a silo name the flavour of its tasks
+- *(silo)* join a cluster with one call and in the head of silo!
+- *(teatro-silo)* [**breaking**] let a binding end the tasks of one silo
+- *(teatro-nats)* send a quick reply in the answer to its call
+- *(teatro-silo)* [**breaking**] tell senders that a grain was full
+- *(teatro-silo)* [**breaking**] keep messages on a silo without a network
+- *(teatro-core)* [**breaking**] say whether a call was refused for want of room
+- *(teatro-nats)* [**breaking**] keep the sharing of advertisements
+- *(teatro-system)* [**breaking**] let a directory answer every silo that serves a grain
+- *(teatro-nats)* keep the items of topics in a JetStream stream
+- *(teatro-nats)* publish the items of a topic to a stream
+- *(teatro-nats)* keep the messages of a channel in a JetStream stream
+- *(teatro-nats)* [**breaking**] frames travel as NATS headers and a body
+- *(teatro-silo)* [**breaking**] limit the requests an ingress holds for its peers
+- *(teatro-silo)* [**breaking**] one-way messages to a full grain elsewhere wait here
+- *(system)* [**breaking**] remind and forget are the one way to schedule a message
+- *(nats)* [**breaking**] the NATS reminder backend goes; a silo's timers over its store remind
+- *(teatro-silo)* [**breaking**] calls to a full grain elsewhere wait on their caller's silo
+- *(teatro-system)* [**breaking**] a call says how long it may wait at a full grain
+- *(teatro-nats)* [**breaking**] advertisements say whether their silo drains
+- *(teatro-system)* [**breaking**] a receipt for a full grain, and how long a caller waits
+- *(teatro-system)* [**breaking**] a clear may expect that nothing is stored
+- [**breaking**] every silo hears of the messages it gave up
+- *(teatro-nats)* [**breaking**] scan the stored grains in pages
+- *(teatro-nats)* [**breaking**] the age of a session decides what a renewal does
+- *(teatro-system)* [**breaking**] a renewal names the lease it renewed
+- *(teatro-nats)* [**breaking**] the marker of a cleared grain expires
+- *(teatro)* [**breaking**] calls tell whether they were refused or got no reply
+- *(teatro-etcd, teatro-nats)* [**breaking**] draw directory ids from the silo's seed
+- *(teatro-tonic, teatro-nats)* [**breaking**] take a listener's incarnation from its seed
+- *(teatro-silo)* [**breaking**] mint call ids in the calls grain from the silo's seed
+- *(teatro-silo)* [**breaking**] a drain takes a DrainConfig with a window and reports how it ended
+- *(teatro-silo)* [**breaking**] drain fenced activations until their claims lapse, and make senders wait out a fence
+- *(teatro-system)* [**breaking**] remove `Kind::Delivery` from the wire
+- *(teatro-silo)* [**breaking**] serve every grain a silo hosts to other silos, without `expose`
+- *(teatro-silo)* [**breaking**] make remote one-way senders wait for room like local ones
+- *(teatro-silo)* [**breaking**] name a topic's subscribers on its builder and store bundles from one source
+- *(teatro-silo)* back off between topic delivery attempts
+- *(teatro-etcd)* [**breaking**] connect to etcd on the silo's binding
+- *(teatro-etcd,teatro-nats)* [**breaking**] jitter retries by default
+- *(teatro-silo)* [**breaking**] take the first encode buffer size from SiloConfig
+- *(teatro-etcd,teatro-nats)* [**breaking**] back off between failed attempts of the supervisory loops
+- *(teatro-silo)* [**breaking**] make a silo's stable name part of its cluster config
+- *(teatro-system)* [**breaking**] end a silo's lease with Leave, not a zero Renew
+- *(teatro-system)* [**breaking**] set reminders only through SetReminder
+- *(teatro-nats)* [**breaking**] check that a known reminder message is one the grain takes
+- *(teatro-nats)* deliver reminders of messages only their grain takes
+- *(teatro-silo)* [**breaking**] type each route's mailboxes by what its grain takes
+- [**breaking**] let a grain implement the lifecycle besides its interface
+- *(teatro-macros)* [**breaking**] derive dispatch from the interface only
+- [**breaking**] let the engine keep the silo's lease and fence on time
+- *(teatro-nats)* tell NATS errors with a tracing feature
+- *(teatro-nats)* announce silos joining and leaving
+- *(teatro-nats)* let drained silos leave the directory at once
+- *(teatro-system)* [**breaking**] let frames carry the identity of their message
+- *(teatro-nats)* keep the cluster directory in NATS
+- *(teatro-nats)* keep grain state in a bucket all silos share
+- *(teatro-nats)* [**breaking**] serve silos that keep their grains on one thread
+- *(teatro-nats)* keep reminders and link silos over NATS
+
+### Fixed
+
+- make the stack of the local handler traits compile
+- *(teatro-nats)* answer a call although its reply does not fit the server
+- *(teatro-nats)* open a stream of topics that another silo creates meanwhile
+- *(teatro-nats)* take no item for refused that may be stored
+- *(teatro-nats)* do not give a topic item back on a late confirmation
+- *(teatro-nats,teatro-turso)* [**breaking**] refuse requests after a renewal until the log is identified
+- *(teatro-nats)* never take a stray entry for an append of the log
+- *(teatro-nats)* take only the mark of a later log for a takeover
+- *(teatro-nats)* expect the log's own mark with each write to its stream
+- *(teatro-nats,teatro-etcd)* [**breaking**] a panic in the upkeep, the presence publishers or the lease watch ends the process
+- *(teatro-silo,teatro-nats,teatro-turso)* [**breaking**] the abort names what panicked
+- *(teatro-nats)* only the leader ends a scan
+- *(teatro-nats,teatro-turso)* [**breaking**] a panic in a backend's loop ends the process
+- *(teatro-nats)* keep a session owed whose first write finds it there
+- *(teatro-nats)* [**breaking**] send a write refused while another is undecided again
+- *(teatro-nats)* claims, releases and lookups end within request_timeout
+- *(teatro-nats)* [**breaking**] a session record carries a mark of its directory
+- [**breaking**] a frame whose task ends unheard may have been taken
+- [**breaking**] whoever made a call learns truthfully whether it may have run
+- *(teatro-system)* [**breaking**] the activator numbers its claims
+- *(teatro-system)* [**breaking**] a release names the claim it gives back
+- *(teatro-nats)* a listener unsubscribes as soon as it is told to stop
+- *(teatro-nats)* [**breaking**] frames waiting for room do not stop the listener
+- *(teatro-nats)* look again after an outdated Joined or Leaving
+- *(teatro-nats)* [**breaking**] the directory refuses nats-server before 2.14
+- *(teatro-nats)* [**breaking**] what the directory ended is marked with a purge
+- *(teatro-nats)* a publisher looks again at a join another one was announcing
+- *(teatro-nats)* a silo standing by to publish forgets earlier failures
+- *(teatro-nats)* [**breaking**] a silo that may have been heard of is announced as it leaves
+- *(teatro-nats)* [**breaking**] the store refuses nats-server before 2.14
+- *(teatro-silo)* [**breaking**] silos that only call a grain fail its messages as hosts do
+- *(teatro-silo)* [**breaking**] senders of a grain no silo may host wait only while a silo drains
+- *(teatro-silo)* [**breaking**] senders of a grain no silo may host wait for one until their deadline
+- *(teatro-nats)* [**breaking**] carry each frame's sender in its subject, and take it from there
+- *(teatro-nats)* [**breaking**] answer an advertisement under a lapsed session with NoReply, as the other directories do
+- *(teatro-etcd,teatro-nats)* [**breaking**] refuse a lapsed silo's withdrawal, as the in-memory directory does
+- *(teatro-nats,teatro-etcd)* [**breaking**] refuse a silo that left behind one guard, the same in both
+- *(teatro-system)* forget a peer that may never have received a request
+- *(teatro-silo)* report one-way messages to a crashed silo as lost
+- *(teatro-silo)* [**breaking**] deliver stored messages with their time to live
+- *(teatro-nats)* wait for the test cluster's servers to listen
+
+### Other
+
+- order the dependencies, and say why dev-dependencies name paths
+- [**breaking**] call the silo's handle SiloHandle
+- *(teatro-nats)* start silos by value
+- borrow the clients of the tests and benchmarks
+- [**breaking**] a handle in place of the leaked silo in the engine
+- give each crate a version, changelog and tag of its own
+- make twenty crates publishable to crates.io
+- show the clock's silo with silo! and mend what reviews found
+- *(teatro-nats)* show the directory, log and store with silo!
+- [**breaking**] give the Local traits the plain names
+- [**breaking**] leave the last users of the Send traits for the Local ones
+- *(teatro-nats)* write the link's handler once, and the test grains against the local traits
+- *(teatro-nats)* name the grains of the silos that reach grains by name
+- *(teatro-nats)* write the handlers of the directory, the store, the log and the grain link once
+- *(teatro-nats)* write the topic's publisher once, and host it without a word of the silo
+- *(teatro-nats,teatro-etcd)* name the grains of silos written by hand
+- say what finding grains by name costs, and close its item
+- name the codec that keeps a channel's messages, and sends a drain keeps
+- hold every directory and the engine to sets of silos
+- *(teatro-nats)* say on the page of the log what a renewal does
+- *(teatro-nats)* mend what the review of the topics page found
+- *(teatro-nats)* give the topics a page of their own
+- *(teatro-nats)* [**breaking**] move the topics into the module topic
+- *(teatro-nats)* mend what the review of the pages found
+- *(teatro-nats)* give each part a page and the crate page one silo
+- *(teatro-nats)* [**breaking**] group the items in a module per part
+- *(nats)* probe the server only for what topics rely on
+- *(nats)* notice missing progress, silent losses and a full silo
+- *(teatro-nats)* say what a topic on a stream costs and when it repeats
+- *(nats)* ask a server what topics kept in a stream promise
+- *(nats)* ask a server what topics on JetStream assume
+- a channel limits its appends and asks after any failed request
+- *(teatro-nats)* name the items of a log by their modules
+- *(teatro-nats)* say when two logs may take each other's writes
+- *(teatro-nats)* what a log on JetStream needs from the server
+- *(teatro)* [**breaking**] show the modules of teatro-core and the macros
+- *(teatro)* [**breaking**] drop the feature testing
+- [**breaking**] the postcard codec is a crate of its own, teatro-postcard
+- [**breaking**] what teatro schedules is a reminder
+- *(teatro-silo)* [**breaking**] the grain Timers is ReminderFront
+- *(teatro-system)* [**breaking**] TimerApi is SetReminderApi
+- *(teatro-silo)* [**breaking**] prefer_local is prefer_own_silo
+- *(teatro-core)* [**breaking**] call_local is call_on_silo
+- *(teatro-macros)* [**breaking**] #[local] is #[silo_only]
+- *(teatro-nats)* [**breaking**] ask for SharedSilo to serve a listener
+- *(teatro-nats)* a running silo rides out an outage of NATS with timers due
+- *(teatro-nats)* a silo fires the timers of one that died
+- *(teatro-nats)* test silos can keep timers in their NATS store
+- *(teatro-nats)* hang up in a function of its own
+- *(teatro-nats)* name why a silo refused a test's request
+- *(teatro-nats)* [**breaking**] ask for SharedSilo and SharedRoute instead of naming the ends
+- *(teatro-nats)* the turn to sweep is pinned as the upkeep writes it
+- *(teatro-nats)* the records and link messages written to NATS are pinned
+- *(teatro-nats)* the gate is full before a frame is held at it
+- *(teatro-conformance)* [**breaking**] the conformance suite has a crate of its own
+- what bounds the frames a NATS listener holds
+- *(teatro-nats)* keep the futures of two edge tests on the heap
+- a stalled machine no longer has reminders delivered twice
+- *(teatro-nats)* only a join still to announce owes a departure
+- *(teatro-nats)* pin the stored bytes of a member
+- *(teatro-nats)* say that nothing is announced without a leader
+- *(teatro-nats)* wait for a leader before a silo is told to have left
+- a shared reminder store needs every message known; file item 113
+- *(teatro-nats)* only an expired session counts as ended
+- *(teatro-nats)* soak members with nextest, not a test of its own
+- *(teatro-nats)* ask etcd itself whether a dead silo still holds its grain
+- *(teatro-nats)* silos reach for NATS again within the tests' patience
+- *(teatro-nats)* callers of a drained last host wait until their deadline
+- *(teatro-nats)* callers wait while the only host drains, with both directories
+- *(teatro-tonic,teatro-nats)* fill the full grain's mailbox from its own silo
+- *(teatro-nats)* refused calls are told apart from calls without a reply
+- *(teatro-silo, teatro-etcd)* a second silo with a present identity is refused
+- *(teatro-silo, teatro-tonic, teatro-nats)* call ids count up, and stale replies never answer
+- *(teatro-silo, teatro-etcd, teatro-nats)* directories take their ids from the seed
+- *(teatro-tonic, teatro-nats)* listeners take their incarnation from their seed
+- *(teatro-nats)* clone the dead silo's peer, which is no longer Copy
+- *(teatro-nats)* crash NATS before the one-shot falls due, or try again
+- *(teatro-nats)* reason about sessions from confirmed renewals in the members test
+- *(teatro-nats)* check a dead silo's grain moves only once the directory let go of it
+- *(teatro-nats)* a moved notice spoofed as the holder is refused
+- *(teatro-nats)* frames sent as another silo, and frames read by another user
+- *(teatro-nats)* keep the silo's session through the thousand adverts the lookup limit test writes
+- *(teatro-silo)* say what a stored grain's state does on another silo
+- *(teatro-nats)* build the left-silo test's cluster through its constructor
+- *(teatro-silo,teatro-nats)* hold every directory to what a silo that left is answered
+- *(teatro-silo)* [**breaking**] check that claims outlive the last renewal by lease and renewal period
+- *(teatro-nats)* a grain that clears itself leaves nothing in the bucket to reload
+- *(teatro-tonic,teatro-nats)* a fenced silo's refusal crosses the wire and the call waits
+- *(teatro-tonic,teatro-nats)* messages for a silo that cannot be reached wait for its grain to move on
+- *(teatro-tonic,teatro-nats)* fenced silos tell over the wire when their claims lapse
+- send only messages their grains decode to grains on other silos
+- *(teatro-nats)* name the host config of the bundled spawner
+- *(teatro-nats)* host bundled grains and topics on a NatsStore
+- *(teatro-nats)* say how to run the soak test
+- *(teatro-nats)* derive Clone and Default with derive-where
+- poll with the patience of teatro-fixtures instead of pasted loops
+- use the postcard codec of teatro-core instead of a pasted copy
+- *(teatro-silo)* refuse the silos of the in-memory directory like a real one does
+- *(teatro-silo)* hold directories to the rules of lapsed and ended leases
+- *(teatro-nats)* bound session and reminder checks on one side
+- *(teatro-nats)* hold silos that lose NATS to nothing served once their claims lapse
+- *(teatro-nats)* measure elapsed time on the binding's clock
+- *(teatro-nats)* [**breaking**] wait on the binding's clock in the directory
+- *(teatro-system)* share the frame builders and what a failed send means
+- *(teatro-nats)* watch a silo whose NATS hangs side by side
+- *(teatro-nats)* silos whose NATS hangs stop serving before their session ends
+- *(teatro-system)* promise that claims fail once a lease ended
+- *(teatro-nats)* hold departures to less than any session outlives
+- give upper time bounds the margin their claim allows
+- unit-test the pure parts of the etcd and NATS directories
+- hold the etcd and NATS directories to one contract
+- *(teatro-nats)* start each test's nats cluster through an rstest fixture
+- *(teatro-nats)* start each test's nats-server through an rstest fixture
+- *(teatro-nats)* ask the store and the directory on stages
+- *(teatro-system)* [**breaking**] declare the topic interfaces with the macro
+- *(teatro-system)* [**breaking**] declare DirectoryApi, LinkApi and IngressApi with the macro
+- *(teatro-system)* [**breaking**] declare ReminderApi with the interface macro
+- *(teatro-system, teatro-turso)* [**breaking**] declare StoreApi and DatabaseApi with the macro
+- *(teatro-nats, teatro-turso)* serve the test grains through the dispatch derives
+- *(teatro-nats)* list the messages tallies are reminded of once
+- implement the test interfaces by hand
+- *(teatro-nats)* use the teatro macros, routes! and duplicate!
+- format TOML and Markdown with oxfmt
+- [**breaking**] read settings from plain config structs
+- sort dependencies and share the paths of workspace crates
