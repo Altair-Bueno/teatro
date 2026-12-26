@@ -14,7 +14,7 @@ cargo-deny = "0.22"
 "github:taiki-e/cargo-hack" = "0.6"
 typos = "1.53"
 ast-grep = "0.51"
-pitchfork = "2.39"
+pitchfork = "2.41.0"
 "cargo:critcmp" = "0.1.8"
 "aqua:mstange/samply" = "0.13"
 
