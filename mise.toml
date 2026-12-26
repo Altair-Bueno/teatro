@@ -9,7 +9,7 @@ min_version = "2026.12"
 # Builds etcd-client, which compiles its proto files.
 "aqua:protocolbuffers/protobuf/protoc" = "37"
 cargo-nextest = "0.9"
-mr-boxington = "2.5"
+mr-boxington = "v2.6.0"
 cargo-deny = "0.22"
 "github:taiki-e/cargo-hack" = "0.6"
 typos = "1.53"
