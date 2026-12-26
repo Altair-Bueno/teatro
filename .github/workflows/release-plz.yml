@@ -62,7 +62,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # etcd-client compiles its proto files with it.
       - name: Install protoc
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: protoc
       - name: Run release-plz
@@ -128,7 +128,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # etcd-client compiles its proto files with it.
       - name: Install protoc
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: protoc
       - name: Run release-plz
