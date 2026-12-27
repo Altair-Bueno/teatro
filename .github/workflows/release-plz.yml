@@ -68,7 +68,7 @@ jobs:
       - name: Run release-plz
         id: release
         continue-on-error: true
-        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
+        uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5
         with:
           command: release
         env:
@@ -132,7 +132,7 @@ jobs:
         with:
           tool: protoc
       - name: Run release-plz
-        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
+        uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5
         with:
           command: release-pr
         env:
